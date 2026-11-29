@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.84.0 "1984" — STABLE (2026-11-29)
+
+You now hear everyone in a call. A person who is not allowed to send video in a conversation (a
+moderator switched video off for them, so their Talk app joins with sound only) was silent in TalQ:
+their tile showed the camera as off and nothing played.
+
+Everyone on 0.82.0 gets this. There was no 0.83 beta.
+
+### Fixed
+* **Calls: people who join with sound only are heard.** TalQ now plays their sound as soon as they
+  join, for the whole call. Their tile shows the camera as off.
+
+### Good to know
+* Someone who simply has their camera switched off was never affected.
+* **What was checked.** Against a real server, with a participant whose video was switched off by
+  the conversation: 0.82.0 never played their sound, this release played it from the moment they
+  joined until the call ended.
+* **Not checked yet:** a phone that is given video back in the middle of a call.
+
 ## v0.82.0 "Andreevden" — STABLE (2026-11-23)
 
 Promotes the 0.81.x line: you can silence a chat or a single topic so it stops popping up, send several

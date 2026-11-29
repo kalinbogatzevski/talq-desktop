@@ -89,6 +89,13 @@ inline QString codenameBlurb(const QString &verName)
             "after Pentecost. A name over a release that shows what is behind a "
             "link before you click it, and that gives the incoming sound more room "
             "to ride out a bad stretch of the connection.").arg(verName);
+    if (verName == QStringLiteral("1984"))
+        return QObject::tr("Codename \"%1\" — George Orwell's Nineteen "
+            "Eighty-Four: the 1949 story of Winston Smith, and the film made in the "
+            "year itself, with John Hurt as Winston and Richard Burton, in his last "
+            "screen role, as O'Brien. In Oceania, Big Brother hears everything. "
+            "TalQ settles for hearing everyone in the call: people who join with "
+            "sound only are now heard.").arg(verName);
     if (verName == QStringLiteral("Andreevden"))
         return QObject::tr("Codename \"%1\" — Андреевден, St Andrew's Day, 30 "
             "November. Bulgarian folk tradition also calls it Mechkinden, Bear Day: "

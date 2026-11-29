@@ -41,6 +41,7 @@
 #pragma comment(lib, "dbghelp.lib")
 #ifdef TALQ_BRANDED
 #include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
+#include "core/OrgHandoff.h"     // handoff record the unified app reads
 #endif
 #include "core/CrashDumpFlags.h"
 #endif
@@ -918,6 +919,13 @@ int main(int argc, char *argv[])
         }
         window.openConversation(QString());
     });
+
+#ifdef TALQ_BRANDED
+    // The handoff record for the unified TalQ app (core/OrgHandoff.h): the
+    // organisation code and where this install keeps everything. Kept off the
+    // startup path; it is a few registry reads and one small file.
+    QTimer::singleShot(5000, &app, [] { talq::orghandoff::writeRecord(); });
+#endif
 
     // Custom notification popup
     // Notification stack — multiple toasts stack at the bottom-right,

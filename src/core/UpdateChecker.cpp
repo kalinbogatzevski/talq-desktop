@@ -246,13 +246,20 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
         m.notes       = root.value(QStringLiteral("notes")).toString();
 
         QString brand = brandKeyForThisBuild();
-        m.assetFilename = root.value(QStringLiteral("assets")).toObject()
-                              .value(brand).toString();
+        const QString asset = root.value(QStringLiteral("assets")).toObject()
+                                  .value(brand).toString();
         m.assetSha256   = root.value(QStringLiteral("sha256")).toObject()
                               .value(brand).toString();
-        if (!m.assetFilename.isEmpty())
-            m.assetUrl = QString::fromLatin1(TalQUpdates::kAssetBaseUrl)
-                         + m.assetFilename;
+        // An asset is a file name on the update share, or a full https:// URL
+        // (the public release of the unified app, which a branded install moves
+        // to). For a URL the file name is its last path segment.
+        if (asset.startsWith(QLatin1String("https://"))) {
+            m.assetUrl      = asset;
+            m.assetFilename = QUrl(asset).fileName();
+        } else if (!asset.isEmpty()) {
+            m.assetFilename = asset;
+            m.assetUrl      = QString::fromLatin1(TalQUpdates::kAssetBaseUrl) + asset;
+        }
     }
 
     if (m.version.isEmpty() || m.assetUrl.isEmpty()) {
@@ -421,7 +428,12 @@ void UpdateChecker::startDownload()
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
-    if (!TalQUpdates::kUseGithub) {
+    // The update share's credentials go to the update share only, never to a
+    // host a manifest names in a full asset URL.
+    if (!TalQUpdates::kUseGithub
+        && QUrl(m_lastManifest.assetUrl).host().compare(
+               QUrl(QString::fromLatin1(TalQUpdates::kManifestUrl)).host(),
+               Qt::CaseInsensitive) == 0) {
         QString creds = QStringLiteral("%1:%2")
                             .arg(QString::fromLatin1(TalQUpdates::kShareToken),
                                  QString::fromLatin1(TalQUpdates::kSharePassword));

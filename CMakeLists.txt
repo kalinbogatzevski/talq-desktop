@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 0.82.0 LANGUAGES CXX)
+project(talq VERSION 0.84.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -413,6 +413,18 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # STABLE line: it promotes the 0.81.x beta and adds the phone code, folders A to Z and a
 # long list of small repairs. Sources (BNR English): bnr.bg/en/post/100902884
 # (st-andrews-day-legends-beliefs-customs) and bnr.bg/en/post/101565179.
+#
+# 0.83.x was built as the "Nikulden" beta on 2026-11-29 and never published: its one fix
+# (people who join a call with sound only are heard) went straight to the stable line
+# instead, so the name is free again.
+#
+# 0.84.x IS "1984" -- George Orwell's Nineteen Eighty-Four: the 1949 novel, and the film
+# made in the year itself, written and directed by Michael Radford, with John Hurt as
+# Winston Smith and Richard Burton, in his last screen role, as O'Brien. Kalin's pick,
+# 2026-11-29 ("based on the movie and story"); it leaves the calendar thread. It is even,
+# so it is the STABLE line: it promotes 0.82.0 with the sound-only fix, and a branded build
+# starts writing the handoff record the unified app takes an install over from
+# (src/core/OrgHandoff.h). Source: en.wikipedia.org/wiki/Nineteen_Eighty-Four_(1984_film).
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -421,7 +433,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Andreevden\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"1984\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

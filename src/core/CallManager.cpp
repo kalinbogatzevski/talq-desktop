@@ -6767,20 +6767,24 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
         return;
     }
 
-    // Data-only subscriber offer (m=application/datachannel only, NO m=video)
-    // means the remote publisher's media is not registered in Janus yet -- we
-    // requested the offer before their camera feed came up (a race when joining
-    // a call where the peer is already present, e.g. an open room). Building a
-    // subscriber from it yields a permanently video-less "waiting for video"
-    // tile, AND stops the requestoffer retry (m_subscribePipelines then
-    // contains the sid). Instead drop this offer and keep re-requesting until
-    // the MCU returns a real audio/video offer -- exactly what the official
-    // Talk client does (gate on flags + retry on its requestoffer timer).
-    // Verified against spreed: a correct requestoffer returns full a/v/data in
-    // one shot; data-only == publisher not yet publishing media.
-    if (!sdp.contains("m=video")) {
+    // Data-only subscriber offer (m=application/datachannel only, NO m=audio and
+    // NO m=video) means the remote publisher's media is not registered in Janus
+    // yet -- we requested the offer before their media came up (a race when
+    // joining a call where the peer is already present, e.g. an open room).
+    // Building a subscriber from it yields a permanently media-less tile, AND
+    // stops the requestoffer retry (m_subscribePipelines then contains the sid).
+    // Instead drop this offer and keep re-requesting until the MCU returns a
+    // real offer -- exactly what the official Talk client does (gate on flags +
+    // retry on its requestoffer timer). Verified against spreed: a correct
+    // requestoffer returns full a/v/data in one shot; data-only == publisher not
+    // yet publishing media.
+    // An offer with m=audio and no m=video IS real media: a publisher that may
+    // not send video in this conversation (the signaling server refuses a
+    // video section without the publish-video permission, so TalQ for Android
+    // then publishes audio only). Dropping it left that person unheard.
+    if (!sdp.contains("m=video") && !sdp.contains("m=audio")) {
         qInfo() << "CallManager: subscriber offer from" << fromSessionId.left(20)
-                << "is data-only (no m=video) -- publisher media not ready, re-requesting";
+                << "is data-only (no m=audio, no m=video) -- publisher media not ready, re-requesting";
         if (!m_pendingRequestOffers.contains(fromSessionId)) {
             m_pendingRequestOffers.insert(fromSessionId);
             m_requestOfferAttempts[fromSessionId] = 0;
