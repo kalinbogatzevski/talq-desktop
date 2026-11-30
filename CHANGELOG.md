@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.0.0 "ONE" — STABLE (2026-11-29)
+
+TalQ 1.0 is one app for everyone. An organisation that hands its people an invite code now gets
+its own look inside the same TalQ: its name and logo, its server, and its phone and update
+settings, as in TalQ for phones.
+
+### New
+* **Use TalQ with an organisation.** On the sign-in screen choose **Use with an organisation** and
+  type the invite code you received (the same code TalQ for phones takes). TalQ shows the
+  organisation's card; after **Use this organisation** the sign-in screen, the window title, the
+  tray, pop-ups and the greeting show its name and logo, and its server is fixed. If your network
+  blocks public websites, also fill in your organisation's server in the optional field.
+* **Moving from an organisation's own TalQ happens by itself.** When an organisation's own TalQ
+  updates to 1.0 you stay signed in and keep your chats, folders, chosen headset, microphone and
+  camera, your phone pairing and your other settings. The organisation's own TalQ is then removed,
+  and starting with Windows and the taskbar pin move over to TalQ.
+* **A new icon**, the same as on TalQ for phones.
+
+### Good to know
+* Nothing needs administrator rights: TalQ installs and updates for your own user, as before.
+* **Use without an organisation** on the sign-in screen (while signed out) goes back to plain TalQ.
+* Not in this release yet: the organisation's colour in TalQ's themes.
+
 ## v0.84.0 "1984" — STABLE (2026-11-29)
 
 You now hear everyone in a call. A person who is not allowed to send video in a conversation (a

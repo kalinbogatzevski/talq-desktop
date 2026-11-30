@@ -2,6 +2,7 @@
 #include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
 #endif
 #include "SettingsDialog.h"
+#include "core/Organisation.h"
 
 #include "core/CtiService.h"
 
@@ -1836,7 +1837,10 @@ QWidget *SettingsDialog::buildGeneralTab()
 #ifdef TALQ_BRANDED
             text += QStringLiteral("Brand:    " TALQ_BRAND_SHORT_NAME "\n");
 #else
-            text += QStringLiteral("Brand:    generic\n");
+            if (Organisation *org = Organisation::instance(); org && org->isActive())
+                text += QStringLiteral("Organisation: %1 (%2)\n").arg(org->displayName(), org->payload()->id);
+            else
+                text += QStringLiteral("Brand:    generic\n");
 #endif
             text += "\n";
             text += talq::collectSystemDiagnostics();

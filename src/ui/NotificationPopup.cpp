@@ -1,4 +1,5 @@
 #include "NotificationPopup.h"
+#include "core/Organisation.h"
 #include <QEvent>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -20,7 +21,7 @@ NotificationPopup::NotificationPopup(QWidget *parent)
     layout->setSpacing(12);
 
     auto *iconLabel = new QLabel(this);
-    QPixmap icon(":/logo.png");
+    QPixmap icon = Organisation::instance() ? Organisation::instance()->logo() : QPixmap(":/logo.png");
     iconLabel->setPixmap(icon.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     iconLabel->setFixedSize(40, 40);
     iconLabel->setAttribute(Qt::WA_TranslucentBackground);

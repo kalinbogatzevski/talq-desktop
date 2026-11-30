@@ -41,8 +41,9 @@ public:
 
     // Opt-in pre-release (beta) channel. Generic build: query GitHub
     // /releases (newest incl. prereleases) instead of /releases/latest.
-    // Branded build: try talq-beta-latest.json, fall back to the stable
-    // manifest. Off by default; persisted in QSettings updates/betaChannel.
+    // Branded build, and an organisation's manifest: try talq-beta-latest.json,
+    // fall back to the stable manifest. Off by default; persisted in QSettings
+    // updates/betaChannel.
     bool betaChannelEnabled() const;
     void setBetaChannelEnabled(bool on);
 
@@ -92,6 +93,16 @@ private:
     // InstallerSweep.h takes it.
     static std::string installerChannel();
     static bool versionNewer(const QString &candidate, const QString &current);
+#ifndef TALQ_BRANDED
+    // Organisation mode: the brand file's "updates" manifest replaces GitHub, read
+    // without credentials of any kind; its installer is assets.generic.
+    static QString organisationManifestUrl();
+    void watchOrganisation();
+    void onOrganisationChanged();
+    void applyPollInterval();
+    void fetchOrgManifest();
+    void onOrgManifestFetched(QNetworkReply *reply, const QString &url, quint64 gen);
+#endif
 
     QNetworkAccessManager *m_nam;
     QTimer m_pollTimer;
@@ -115,6 +126,10 @@ private:
     // before a stable fallback fetch so a missing/!valid beta manifest
     // transparently degrades to the stable channel (no infinite retry).
     bool m_betaAttempt = false;
+#ifndef TALQ_BRANDED
+    // The organisation manifest the current check reads; "" while it reads GitHub.
+    QString m_orgManifestUrl;
+#endif
     // In-flight asset fetch handles. Cleared by onDownloadFinished. Used
     // by startDownload to abort a still-running prior download (e.g.
     // self-heal retry called before the first reply finished) without

@@ -342,10 +342,11 @@ void SignalingClient::onSettingsFetched(bool ok, const QJsonObject &data)
     qDebug() << "Signaling: server at" << m_signalingUrl;
     // Automatic nearest-HPB selection: unless a server is pinned manually,
     // probe the candidate pool (Nextcloud-assigned server + the branded
-    // build's regional pool) and connect to the NEAREST reachable one — a
-    // short, stable WebSocket path is what prevents the long-haul
-    // socket-death disconnects. Runs on every (re)connect, so a dead HPB
-    // (fails the probe) is naturally skipped on reconnect = failover.
+    // build's or the organisation's regional pool) and connect to the
+    // NEAREST reachable one — a short, stable WebSocket path is what
+    // prevents the long-haul socket-death disconnects. Runs on every
+    // (re)connect, so a dead HPB (fails the probe) is naturally skipped on
+    // reconnect = failover.
     if (manualHpbPin()) {
         m_rehomeReturnUrl.clear();
         connectWebSocket();
@@ -384,6 +385,9 @@ QStringList SignalingClient::hpbCandidateUrls() const
     urls << m_discoveredHpbPool;                          // server-discovered pool (both builds)
     for (const char *const *p = TalQHpb::kPool; *p; ++p)  // branded static pool (empty on generic)
         urls << QString::fromLatin1(*p);
+#ifndef TALQ_BRANDED
+    urls << TalQHpb::organisationPool(m_api ? m_api->serverUrl() : QString());  // organisation's pool
+#endif
 
     QStringList cands; QSet<QString> seen;
     for (const QString &u : urls) {

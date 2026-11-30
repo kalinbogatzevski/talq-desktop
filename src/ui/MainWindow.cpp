@@ -2,6 +2,8 @@
 #include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
 #endif
 #include "MainWindow.h"
+#include "core/InstanceProfile.h"
+#include "core/Organisation.h"
 #include "CallWindow.h"
 #include "SettingsDialog.h"
 #include "CodenameBlurb.h"
@@ -340,17 +342,9 @@ MainWindow::MainWindow(
     // suffix in the title bar so beta testers always know which channel
     // they're on (gated by the TALQ_PRERELEASE compile define that
     // build-release.sh --beta sets).
-    QString winTitle =
-#ifdef TALQ_BRANDED
-        TALQ_BRAND_APP_NAME " "
-#else
-        "TalQ "
-#endif
-        + QApplication::applicationVersion();
-#ifdef TALQ_PRERELEASE
-    winTitle += QStringLiteral(" — PRE-RELEASE");
-#endif
-    setWindowTitle(winTitle);
+    updateWindowTitle();
+    if (Organisation *org = Organisation::instance())
+        connect(org, &Organisation::changed, this, &MainWindow::applyOrgLook);
     setWindowIcon(QIcon(":/logo.png"));
     setMinimumSize(380, 400);
     resize(380, 420);
@@ -4152,6 +4146,10 @@ void MainWindow::buildWelcomeContent()
 #endif
 #ifdef TALQ_BRANDED
     cmdBar->addWidget(makeTag(QStringLiteral(TALQ_BRAND_SHORT_NAME)));
+#else
+    m_orgTag = makeTag(QString());   // the organisation's name; set by applyOrgLook()
+    m_orgTag->hide();
+    cmdBar->addWidget(m_orgTag);
 #endif
     // Per-release codename pill. A celebratory moment, so it wears the warm
     // amber (secondary), not the accent (the accent stays the one "needs
@@ -4202,16 +4200,21 @@ void MainWindow::buildWelcomeContent()
 #ifdef TALQ_BRANDED
         QPixmap lp(QStringLiteral(TALQ_BRAND_LOGO_RESOURCE));
 #else
-        QPixmap lp(QStringLiteral(":/logo.png"));
+        Organisation *org = Organisation::instance();
+        QPixmap lp = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
 #endif
         if (!lp.isNull()) {
             auto *brandLogo = new QLabel(root);
             // Match the two-line greeting height (25px name + 14px sub + gap).
             brandLogo->setPixmap(lp.scaledToHeight(56, Qt::SmoothTransformation));
             greetRow->addWidget(brandLogo, 0, Qt::AlignRight | Qt::AlignVCenter);
+#ifndef TALQ_BRANDED
+            m_greetLogo = brandLogo;
+#endif
         }
     }
     welcomeLayout->addLayout(greetRow);
+    applyOrgLook();
 
     // ── Phone screen-pop: configured, but this device was never paired ──────
     // Deliberately NOT gated on the brand ifdef. The real question is "is a
@@ -7607,4 +7610,38 @@ void MainWindow::openSettingsToPhone()
     m_welcomeDirty = true;
     if (m_welcomeWidget && m_welcomeWidget->isVisible())
         buildWelcomeContent();
+}
+
+void MainWindow::updateWindowTitle()
+{
+    QString t =
+#ifdef TALQ_BRANDED
+        QStringLiteral(TALQ_BRAND_APP_NAME)
+#else
+        talq::appDisplayName()
+#endif
+        + QLatin1Char(' ') + QApplication::applicationVersion();
+#ifdef TALQ_PRERELEASE
+    t += QStringLiteral(" — PRE-RELEASE");
+#endif
+    if (talq::profile::kSideBySide)
+        t += QStringLiteral(" — TEST (side by side)");
+    setWindowTitle(t);
+}
+
+void MainWindow::applyOrgLook()
+{
+    updateWindowTitle();
+#ifndef TALQ_BRANDED
+    Organisation *org = Organisation::instance();
+    const bool active = org && org->isActive();
+    if (m_orgTag) {
+        m_orgTag->setText(active ? org->displayName() : QString());
+        m_orgTag->setVisible(active);
+    }
+    if (m_greetLogo) {
+        const QPixmap lp = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
+        m_greetLogo->setPixmap(lp.scaledToHeight(56, Qt::SmoothTransformation));
+    }
+#endif
 }

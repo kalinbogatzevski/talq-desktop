@@ -48,6 +48,10 @@ constexpr auto kKeyEnabled   = "cti/enabled";
 constexpr auto kKeyServer    = "cti/serverUrl";
 constexpr auto kKeyErpBase   = "cti/erpBaseUrl";
 constexpr auto kKeyToken     = "cti/token";
+#ifndef TALQ_BRANDED
+constexpr auto kKeyTokenErp  = "cti/tokenErpHost";   // the ERP host the token was paired with
+constexpr auto kKeyTokenCti  = "cti/tokenServerHost"; // the CTI server host it was paired with
+#endif
 
 constexpr int kCardGap    = 8;
 constexpr int kEdgeMargin = 16;
@@ -56,6 +60,67 @@ constexpr int kEdgeMargin = 16;
 // the browser, read the prompt, click Approve".
 constexpr int kPairPollMs    = 2000;
 constexpr int kPairMaxPolls  = 90;
+
+// Defaults for a setting never stored: compiled in, or in the generic build the
+// active organisation's (CtiDefaults.h).
+bool enabledByDefault()
+{
+#ifndef TALQ_BRANDED
+    if (TalQCti::orgEnablesCti())
+        return true;
+#endif
+    return TalQCti::kEnabledByDefault;
+}
+
+QUrl defaultServerUrl()
+{
+#ifndef TALQ_BRANDED
+    if (const QUrl org = TalQCti::orgServerUrl(); !org.isEmpty())
+        return org;
+#endif
+    return QUrl(QString::fromUtf8(TalQCti::kServerUrl));
+}
+
+QUrl defaultErpBaseUrl()
+{
+#ifndef TALQ_BRANDED
+    if (const QUrl org = TalQCti::orgErpBaseUrl(); !org.isEmpty())
+        return org;
+#endif
+    return QUrl(QString::fromUtf8(TalQCti::kErpBaseUrl));
+}
+
+#ifndef TALQ_BRANDED
+// A token stored without its hosts belongs to the ERP and CTI server it is used with, once there are some.
+void adoptTokenBinding(QSettings &s)
+{
+    if (s.value(kKeyToken).toString().isEmpty())
+        return;
+    if (!s.contains(kKeyTokenErp)) {
+        const QString host = CtiService::erpBaseUrl().host();
+        if (!host.isEmpty())
+            s.setValue(kKeyTokenErp, host);
+    }
+    if (!s.contains(kKeyTokenCti)) {
+        const QString host = CtiService::serverUrl().host();
+        if (!host.isEmpty())
+            s.setValue(kKeyTokenCti, host);
+    }
+}
+
+// A stored address equal to its default is dropped, so the default can still move.
+void dropDefaultPins()
+{
+    QSettings s;
+    adoptTokenBinding(s);
+    const QUrl server = s.value(kKeyServer).toUrl();
+    if (s.contains(kKeyServer) && (server.isEmpty() || server == defaultServerUrl()))
+        s.remove(kKeyServer);
+    const QUrl erp = s.value(kKeyErpBase).toUrl();
+    if (s.contains(kKeyErpBase) && (erp.isEmpty() || erp == defaultErpBaseUrl()))
+        s.remove(kKeyErpBase);
+}
+#endif
 
 } // namespace
 
@@ -81,6 +146,9 @@ CtiService::CtiService(QObject *parent)
         TLOG_NET("CTI ready on extension" << ext);
         emit statusChanged();
     });
+#ifndef TALQ_BRANDED
+    watchOrganisation();
+#endif
 }
 
 CtiService::~CtiService() = default;
@@ -92,24 +160,75 @@ bool CtiService::enabledSetting()
     // Branded builds default ON. An explicit off is remembered, because
     // QSettings tells "never set" apart from "set to false" -- otherwise
     // turning it off would silently revert on the next launch.
-    return QSettings().value(kKeyEnabled, TalQCti::kEnabledByDefault).toBool();
+    return QSettings().value(kKeyEnabled, enabledByDefault()).toBool();
 }
 void CtiService::setEnabledSetting(bool on) { QSettings().setValue(kKeyEnabled, on); }
 QUrl CtiService::serverUrl()
 {
     const QUrl set = QSettings().value(kKeyServer).toUrl();
-    return set.isEmpty() ? QUrl(QString::fromUtf8(TalQCti::kServerUrl)) : set;
+    return set.isEmpty() ? defaultServerUrl() : set;
 }
-void CtiService::setServerUrl(const QUrl &u) { QSettings().setValue(kKeyServer, u); }
+void CtiService::setServerUrl(const QUrl &u)
+{
+#ifndef TALQ_BRANDED
+    if (u.isEmpty() || u == defaultServerUrl()) {
+        QSettings().remove(kKeyServer);
+        return;
+    }
+#endif
+    QSettings().setValue(kKeyServer, u);
+}
 QUrl CtiService::erpBaseUrl()
 {
     const QUrl set = QSettings().value(kKeyErpBase).toUrl();
-    return set.isEmpty() ? QUrl(QString::fromUtf8(TalQCti::kErpBaseUrl)) : set;
+    return set.isEmpty() ? defaultErpBaseUrl() : set;
 }
-void CtiService::setErpBaseUrl(const QUrl &u) { QSettings().setValue(kKeyErpBase, u); }
-QString CtiService::token()             { return QSettings().value(kKeyToken).toString(); }
-void CtiService::setToken(const QString &t)  { QSettings().setValue(kKeyToken, t); }
-void CtiService::clearToken()           { QSettings().remove(kKeyToken); }
+void CtiService::setErpBaseUrl(const QUrl &u)
+{
+#ifndef TALQ_BRANDED
+    if (u.isEmpty() || u == defaultErpBaseUrl()) {
+        QSettings().remove(kKeyErpBase);
+        return;
+    }
+#endif
+    QSettings().setValue(kKeyErpBase, u);
+}
+QString CtiService::token()
+{
+    QSettings s;
+    const QString t = s.value(kKeyToken).toString();
+#ifndef TALQ_BRANDED
+    if (t.isEmpty())
+        return t;
+    // Sent only to the ERP that issued it and its call service; kept for when that ERP is back.
+    adoptTokenBinding(s);
+    if (!s.contains(kKeyTokenErp)
+        || s.value(kKeyTokenErp).toString().compare(erpBaseUrl().host(), Qt::CaseInsensitive) != 0)
+        return QString();
+    if (s.contains(kKeyTokenCti)
+        && s.value(kKeyTokenCti).toString().compare(serverUrl().host(), Qt::CaseInsensitive) != 0)
+        return QString();
+#endif
+    return t;
+}
+void CtiService::setToken(const QString &t)
+{
+    QSettings s;
+    s.setValue(kKeyToken, t);
+#ifndef TALQ_BRANDED
+    s.setValue(kKeyTokenErp, erpBaseUrl().host());
+    s.setValue(kKeyTokenCti, serverUrl().host());
+#endif
+}
+void CtiService::clearToken()
+{
+    QSettings s;
+    s.remove(kKeyToken);
+#ifndef TALQ_BRANDED
+    s.remove(kKeyTokenErp);
+    s.remove(kKeyTokenCti);
+#endif
+}
 
 bool CtiService::isEnabled() const   { return enabledSetting(); }
 bool CtiService::isConnected() const { return m_client && m_client->isConnected(); }
@@ -153,6 +272,13 @@ QString CtiService::extension() const { return m_client ? m_client->extension() 
 
 void CtiService::start()
 {
+#ifndef TALQ_BRANDED
+    watchOrganisation();
+    dropDefaultPins();
+    m_startedEnabled = enabledSetting();
+    m_startedServer = serverUrl();
+    m_startedWithToken = !token().isEmpty();
+#endif
     if (!enabledSetting() || serverUrl().isEmpty() || token().isEmpty()) {
         stop();
         return;
@@ -182,6 +308,27 @@ void CtiService::stop()
         m_client->stop();
     onDisconnectedFromDaemon();
 }
+
+#ifndef TALQ_BRANDED
+void CtiService::watchOrganisation()
+{
+    if (!m_organisationWatch)
+        m_organisationWatch = TalQOrg::onChanged(this, [this]() { onOrganisationChanged(); });
+}
+
+// The organisation's defaults may have moved. Reconnect only when what start()
+// connects with changed; the stored token is kept either way.
+void CtiService::onOrganisationChanged()
+{
+    dropDefaultPins();
+    const bool withToken = !token().isEmpty();
+    if (enabledSetting() != m_startedEnabled || serverUrl() != m_startedServer
+        || withToken != m_startedWithToken)
+        start();
+    else
+        emit statusChanged();
+}
+#endif
 
 void CtiService::setTheme(PainterTheme::Theme theme)
 {
@@ -467,7 +614,7 @@ void CtiService::lookupCustomer(const QString &callId, const QString &caller)
         return;
 
     const QUrl base = erpBaseUrl();
-    if (base.isEmpty() || caller.isEmpty()) {
+    if (base.isEmpty() || caller.isEmpty() || token().isEmpty()) {
         card->applyUnknownCaller();
         return;
     }

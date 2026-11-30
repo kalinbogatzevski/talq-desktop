@@ -1,4 +1,5 @@
 #include "core/NotificationManager.h"
+#include "core/Organisation.h"
 #include "core/NotificationEnabledStore.h"
 #include "core/ShutdownWatchdog.h"
 #include "core/MicInUse.h"
@@ -128,7 +129,7 @@ void NotificationManager::setupTrayIcon()
 
     m_trayIcon = new QSystemTrayIcon(this);
     m_trayIcon->setIcon(QIcon(":/logo.png"));
-    m_trayIcon->setToolTip("TalQ");
+    m_trayIcon->setToolTip(talq::appDisplayName());
 
     m_trayMenu = new QMenu();
 
@@ -317,7 +318,7 @@ void NotificationManager::clearNotifications()
 {
     m_unreadCount = 0;
     if (m_trayIcon) {
-        m_trayIcon->setToolTip("TalQ");
+        m_trayIcon->setToolTip(talq::appDisplayName());
     }
 }
 
@@ -358,7 +359,7 @@ void NotificationManager::refreshTrayIcon()
 
     const bool hasBadge = m_unreadCount > 0;
     if (!hasBadge && !m_connectionAlarm) {
-        m_trayIcon->setToolTip("TalQ");
+        m_trayIcon->setToolTip(talq::appDisplayName());
         m_trayIcon->setIcon(QIcon(":/logo.png"));
         return;
     }
@@ -419,11 +420,11 @@ void NotificationManager::refreshTrayIcon()
     // Tooltip: the fault outranks the unread count. A user hovering a tray icon
     // that has turned red is asking "what is wrong", not "how many messages".
     if (m_connectionAlarm && !m_alarmReason.isEmpty())
-        m_trayIcon->setToolTip(QStringLiteral("TalQ — %1").arg(m_alarmReason));
+        m_trayIcon->setToolTip(talq::appDisplayName() + QStringLiteral(" — %1").arg(m_alarmReason));
     else if (m_connectionAlarm)
-        m_trayIcon->setToolTip(QStringLiteral("TalQ — connection problem"));
+        m_trayIcon->setToolTip(talq::appDisplayName() + QStringLiteral(" — connection problem"));
     else
-        m_trayIcon->setToolTip(QString("TalQ — %1 unread").arg(m_unreadCount));
+        m_trayIcon->setToolTip(talq::appDisplayName() + QString(" — %1 unread").arg(m_unreadCount));
 }
 
 #ifdef Q_OS_WIN

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 0.84.0 LANGUAGES CXX)
+project(talq VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -124,6 +124,8 @@ qt_add_executable(talq
     src/core/AppSettings.cpp
     src/core/UpdateChecker.h
     src/core/UpdateChecker.cpp
+    src/core/Organisation.cpp
+    src/core/Takeover.cpp
     src/core/AudioPlayer.h
     src/core/AudioPlayer.cpp
     src/core/VoiceRecorder.h
@@ -140,6 +142,7 @@ qt_add_executable(talq
     src/ui/MainWindow.cpp
     src/ui/ComposerWidget.cpp
     src/ui/LoginWidget.cpp
+    src/ui/OrganisationDialog.cpp
     src/ui/SettingsDialog.cpp
     src/ui/BgPreviewSource.cpp
     src/ui/BgPreviewSource.h
@@ -425,6 +428,10 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # so it is the STABLE line: it promotes 0.82.0 with the sound-only fix, and a branded build
 # starts writing the handoff record the unified app takes an install over from
 # (src/core/OrgHandoff.h). Source: en.wikipedia.org/wiki/Nineteen_Eighty-Four_(1984_film).
+#
+# 1.0.x IS "ONE" -- Metallica's "One" (...And Justice for All, 1988): their first music video
+# and, in 1990, their first Grammy. The first official version: one app for everyone, an
+# organisation applied from its invite code. Kalin's pick, 2026-11-29. Even minor: stable.
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -433,7 +440,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"1984\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"ONE\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it
@@ -460,6 +467,21 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 else()
     set(_talq_selftest_default OFF)
 endif()
+# Organisation mode: brand files are AES-256-GCM + Ed25519 (src/core/org), via libcrypto,
+# which the app already ships for GStreamer.
+file(GLOB TALQ_ORG_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/core/org/*.cpp")
+target_sources(talq PRIVATE ${TALQ_ORG_SOURCES})
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+target_link_libraries(talq PRIVATE OpenSSL::Crypto)
+
+# Side-by-side test build: runs next to an installed TalQ without touching it
+# (src/core/InstanceProfile.h). Never set for a release.
+option(TALQ_SIDE_BY_SIDE "Build a side-by-side test version (never ship)" OFF)
+if(TALQ_SIDE_BY_SIDE)
+    target_compile_definitions(talq PRIVATE TALQ_SIDE_BY_SIDE)
+    message(STATUS "TalQ: SIDE-BY-SIDE test build")
+endif()
+
 option(TALQ_SELFTEST "Build the hidden --selftest-call mode (test seam, never ship)"
        ${_talq_selftest_default})
 if(TALQ_SELFTEST)

@@ -2,6 +2,7 @@
 #include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
 #endif
 #include "UpdateChecker.h"
+#include "InstanceProfile.h"
 
 #include "AppSettings.h"
 #include "ChecksumAsset.h"
@@ -26,6 +27,72 @@
 #include <QDebug>
 #include <QVector>
 
+#ifndef TALQ_BRANDED
+#include "core/Organisation.h"
+
+#include <QRandomGenerator>
+
+namespace {
+
+constexpr int kGithubPollMs = 5 * 60 * 1000;    // as the constructor sets it
+constexpr int kOrgPollMs    = 30 * 60 * 1000;   // organisation mode: its own server
+constexpr int kOrgJitterMs  = 5 * 60 * 1000;    // plus 0-5 min, drawn again each time
+
+// The organisation hooks of AppSettings.h, which CTI and the HPB pool read. Set here
+// because this file is linked into the app only, never into a test program.
+[[maybe_unused]] const bool kOrganisationHooksSet = [] {
+    TalQOrg::hooks.payload = []() -> const talq::org::BrandPayload * {
+        const Organisation *o = Organisation::instance();
+        return o ? o->payload() : nullptr;
+    };
+    TalQOrg::hooks.onChanged = [](QObject *context, std::function<void()> slot) {
+        Organisation *o = Organisation::instance();
+        return o ? QObject::connect(o, &Organisation::changed, context, std::move(slot))
+                 : QMetaObject::Connection();
+    };
+    return true;
+}();
+
+// No Authorization header, cookie or cached sign-in: an organisation's manifest may
+// sit on its Nextcloud host, whose session lives in the same network manager.
+void withoutCredentials(QNetworkRequest &req)
+{
+    req.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
+    req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+}
+
+// ".../talq-beta-latest.json" beside ".../talq-latest.json"; "" for any other file name.
+QString betaSiblingOf(const QString &stableUrl)
+{
+    static const QString kStable = QStringLiteral("talq-latest.json");
+    QUrl url(stableUrl);
+    if (url.fileName() != kStable)
+        return QString();
+    QString path = url.path(QUrl::FullyEncoded);
+    path.chop(kStable.size());
+    url.setPath(path + QStringLiteral("talq-beta-latest.json"), QUrl::TolerantMode);
+    return url.toString(QUrl::FullyEncoded);
+}
+
+// An asset given as a bare file name sits in the manifest's folder; "" for anything else.
+QString assetBesideManifest(const QString &manifestUrl, const QString &fileName)
+{
+    static const QRegularExpression kBareName(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]*$"));
+    if (!kBareName.match(fileName).hasMatch())
+        return QString();
+    QUrl url(manifestUrl);
+    QString path = url.path(QUrl::FullyEncoded);
+    path.truncate(path.lastIndexOf(QLatin1Char('/')) + 1);
+    url.setPath(path + fileName, QUrl::TolerantMode);
+    url.setQuery(QString());
+    url.setFragment(QString());
+    return url.toString(QUrl::FullyEncoded);
+}
+
+} // namespace
+#endif
+
 UpdateChecker::UpdateChecker(QNetworkAccessManager *nam, QObject *parent)
     : QObject(parent), m_nam(nam)
 {
@@ -35,16 +102,28 @@ UpdateChecker::UpdateChecker(QNetworkAccessManager *nam, QObject *parent)
     // without restarting the app.
     m_pollTimer.setInterval(5 * 60 * 1000);
     connect(&m_pollTimer, &QTimer::timeout, this, &UpdateChecker::checkNow);
+#ifndef TALQ_BRANDED
+    // After each poll: organisation mode draws its jitter again.
+    connect(&m_pollTimer, &QTimer::timeout, this, &UpdateChecker::applyPollInterval);
+    watchOrganisation();
+#endif
 }
 
 void UpdateChecker::start()
 {
-    if (!TalQUpdates::kEnabled) return;   // no updater in the generic/OSS build
+    if (!TalQUpdates::kEnabled) return;   // updater compiled out
+    // A side-by-side test build never updates: an installer would taskkill every
+    // talq.exe, the real app next to it included (core/InstanceProfile.h).
+    if (talq::profile::kSideBySide) return;
     if (!autoCheckEnabled()) return;
     // First check shortly after launch (the network stack and main window are
     // up by ~3 s; the manifest GET is a sub-1KB JSON on the network thread so
     // it never competes with the UI). Was 30 s, which felt unresponsive.
     QTimer::singleShot(3 * 1000, this, &UpdateChecker::checkNow);
+#ifndef TALQ_BRANDED
+    watchOrganisation();
+    applyPollInterval();
+#endif
     m_pollTimer.start();
 }
 
@@ -79,9 +158,15 @@ void UpdateChecker::setBetaChannelEnabled(bool on)
 
 void UpdateChecker::checkNow()
 {
-    if (!TalQUpdates::kEnabled) return;   // OSS build: no branded update endpoint
+    if (!TalQUpdates::kEnabled) return;   // updater compiled out
+    if (talq::profile::kSideBySide) return;   // see start()
     ++m_checkGen;   // supersede any in-flight async checksum continuation
     m_betaAttempt = betaChannelEnabled();
+#ifndef TALQ_BRANDED
+    m_orgManifestUrl = organisationManifestUrl();
+    if (!m_orgManifestUrl.isEmpty() && betaSiblingOf(m_orgManifestUrl).isEmpty())
+        m_betaAttempt = false;   // no beta manifest beside this one
+#endif
     fetchManifest();
 }
 
@@ -126,6 +211,12 @@ bool UpdateChecker::versionNewer(const QString &candidate, const QString &curren
 void UpdateChecker::fetchManifest()
 {
     if (!m_nam) return;
+#ifndef TALQ_BRANDED
+    if (!m_orgManifestUrl.isEmpty()) {
+        fetchOrgManifest();
+        return;
+    }
+#endif
     QNetworkRequest req;
     if (TalQUpdates::kUseGithub) {
         // GitHub: /releases/latest excludes prereleases & drafts; /releases
@@ -282,6 +373,130 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
         finalizeManifest(m);
 }
 
+#ifndef TALQ_BRANDED
+QString UpdateChecker::organisationManifestUrl()
+{
+    const Organisation *o = Organisation::instance();
+    const talq::org::BrandPayload *p = o ? o->payload() : nullptr;
+    return p ? p->updates : QString();
+}
+
+void UpdateChecker::watchOrganisation()
+{
+    if (Organisation *o = Organisation::instance())
+        connect(o, &Organisation::changed, this, &UpdateChecker::onOrganisationChanged,
+                Qt::UniqueConnection);
+}
+
+void UpdateChecker::onOrganisationChanged()
+{
+    // Only a moved manifest matters, and only while polling: start() holds the
+    // kEnabled, side-by-side and auto-check gates.
+    const QString url = organisationManifestUrl();
+    if (url == m_orgManifestUrl || !m_pollTimer.isActive())
+        return;
+    qInfo() << "UpdateChecker: updates now come from"
+            << (url.isEmpty() ? "GitHub" : "the organisation's server");
+    applyPollInterval();
+    checkNow();
+}
+
+void UpdateChecker::applyPollInterval()
+{
+    const int ms = organisationManifestUrl().isEmpty()
+        ? kGithubPollMs
+        : kOrgPollMs + QRandomGenerator::global()->bounded(kOrgJitterMs + 1);
+    if (m_pollTimer.interval() != ms)
+        m_pollTimer.setInterval(ms);
+}
+
+void UpdateChecker::fetchOrgManifest()
+{
+    QString url = m_orgManifestUrl;
+    if (m_betaAttempt)
+        url = betaSiblingOf(m_orgManifestUrl);
+    QNetworkRequest req{QUrl(url)};
+    req.setRawHeader("Accept", "application/json");
+    req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
+    withoutCredentials(req);
+    req.setTransferTimeout(30 * 1000);
+
+    const quint64 gen = m_checkGen;
+    QNetworkReply *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, url, gen]() {
+        onOrgManifestFetched(reply, url, gen);
+    });
+}
+
+// The branded manifest's shape: {version, releaseDate, notes, assets{generic}, sha256{generic}, pin}.
+void UpdateChecker::onOrgManifestFetched(QNetworkReply *reply, const QString &url, quint64 gen)
+{
+    reply->deleteLater();
+    if (gen != m_checkGen)
+        return;   // a newer check (another organisation, the beta switch) supersedes this one
+
+    // As on the branded channel: a beta manifest that fails in any way falls back to stable once.
+    auto tryStableFallback = [this]() -> bool {
+        if (!m_betaAttempt) return false;
+        qInfo() << "UpdateChecker: beta channel unavailable — using stable";
+        m_betaAttempt = false;
+        fetchManifest();
+        return true;
+    };
+
+    if (reply->error() != QNetworkReply::NoError) {
+        if (tryStableFallback()) return;
+        qWarning() << "UpdateChecker: organisation manifest fetch failed" << reply->errorString();
+        return;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+    if (!doc.isObject()) {
+        if (tryStableFallback()) return;
+        qWarning() << "UpdateChecker: organisation manifest not a JSON object";
+        return;
+    }
+    const QJsonObject root = doc.object();
+    const QString key = brandKeyForThisBuild();
+
+    Manifest m;
+    m.version     = root.value(QStringLiteral("version")).toString();
+    m.releaseDate = root.value(QStringLiteral("releaseDate")).toString();
+    m.notes       = root.value(QStringLiteral("notes")).toString();
+    m.assetSha256 = root.value(QStringLiteral("sha256")).toObject().value(key).toString();
+    // A full https URL on the manifest's own server, or a bare file name in its folder.
+    const QString asset = root.value(QStringLiteral("assets")).toObject().value(key).toString();
+    if (asset.startsWith(QLatin1String("https://"))) {
+        const QUrl u(asset, QUrl::StrictMode);
+        const QUrl from(url);
+        if (u.isValid() && !u.host().isEmpty()
+            && u.host().compare(from.host(), Qt::CaseInsensitive) == 0 && u.port(443) == from.port(443)) {
+            m.assetUrl      = asset;
+            m.assetFilename = u.fileName();
+        }
+    } else if (!asset.isEmpty()) {
+        m.assetUrl = assetBesideManifest(url, asset);
+        if (!m.assetUrl.isEmpty())
+            m.assetFilename = asset;
+    }
+
+    if (m.version.isEmpty() || m.assetUrl.isEmpty()) {
+        if (tryStableFallback()) return;
+        qWarning() << "UpdateChecker: organisation manifest missing version or a usable asset";
+        return;
+    }
+    // The digest is required: the manifest is the only thing vouching for the installer.
+    static const QRegularExpression kSha256(QStringLiteral("^[0-9a-fA-F]{64}$"));
+    if (!kSha256.match(m.assetSha256).hasMatch()) {
+        if (tryStableFallback()) return;
+        qWarning() << "UpdateChecker: organisation manifest has no usable sha256";
+        return;
+    }
+    m.prerelease = m_betaAttempt || root.value(QStringLiteral("prerelease")).toBool();
+    m.pin = root.value(QStringLiteral("pin")).toBool();
+    finalizeManifest(m);
+}
+#endif
+
 void UpdateChecker::fetchChecksumThenFinalize(Manifest m, const QString &checksumUrl)
 {
     const quint64 gen = m_checkGen;   // snapshot: a newer checkNow() supersedes us
@@ -428,6 +643,9 @@ void UpdateChecker::startDownload()
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
+#ifndef TALQ_BRANDED
+    withoutCredentials(req);
+#endif
     // The update share's credentials go to the update share only, never to a
     // host a manifest names in a full asset URL.
     if (!TalQUpdates::kUseGithub
@@ -466,6 +684,8 @@ std::string UpdateChecker::installerChannel()
 
 void UpdateChecker::sweepSpentInstallers(const QString &waitingInstaller)
 {
+    // %TEMP% is shared with the installed app, whose waiting installer this could remove.
+    if (talq::profile::kSideBySide) return;
     // m_downloadPath is the installer being downloaded, or the last one downloaded, which is
     // what readyToLaunch handed out: kept, as is the one an install is waiting on.
     const talq::InstallerSweepResult r = talq::sweepSpentInstallers(

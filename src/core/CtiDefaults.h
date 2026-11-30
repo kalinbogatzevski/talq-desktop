@@ -12,6 +12,13 @@
 // from "set to false", so turning the feature off does not silently revert on
 // the next launch.
 
+#ifndef TALQ_BRANDED
+#include "core/AppSettings.h"
+#include "core/org/BrandPayload.h"
+
+#include <QUrl>
+#endif
+
 namespace TalQCti {
 
 #ifdef TALQ_BRANDED
@@ -26,6 +33,31 @@ namespace TalQCti {
 constexpr auto kServerUrl        = "";
 constexpr auto kErpBaseUrl       = "";
 constexpr bool kEnabledByDefault = false;
+
+// An active organisation's brand file supplies the defaults instead: its "cti"
+// turns the feature on and names the call service, its "erp" the ERP base.
+inline bool orgEnablesCti()
+{
+    const talq::org::BrandPayload *p = TalQOrg::payload();
+    return p && !p->cti.isEmpty();
+}
+
+// "cti" is an https address; the call service is reached over wss at the same place.
+inline QUrl orgServerUrl()
+{
+    const talq::org::BrandPayload *p = TalQOrg::payload();
+    if (!p || p->cti.isEmpty())
+        return QUrl();
+    QUrl url(p->cti);
+    url.setScheme(QStringLiteral("wss"));
+    return url;
+}
+
+inline QUrl orgErpBaseUrl()
+{
+    const talq::org::BrandPayload *p = TalQOrg::payload();
+    return p && !p->erp.isEmpty() ? QUrl(p->erp) : QUrl();
+}
 #endif
 
 } // namespace TalQCti

@@ -167,6 +167,10 @@ void talqTerminateHandler()
 #ifdef TALQ_SELFTEST
 #include "core/CallSelfTest.h"       // hidden headless CallManager self-test (--selftest-call)
 #endif
+#include "core/InstanceProfile.h"   // side-by-side test builds
+#include "core/Organisation.h"
+#include "core/Takeover.h"
+#include <QNetworkAccessManager>
 
 // B4 (0.60.2 — REMOVED, it was a FALSE POSITIVE that crippled hardware decode).
 //
@@ -213,6 +217,13 @@ int main(int argc, char *argv[])
     // must be set before any GLib/GStreamer thread exists, so: here, before the
     // probe branch too (the probe child runs real pipelines).
     TalqGLibLog::install();
+
+    // A side-by-side test build keeps all of HKCU in its own sandbox (core/InstanceProfile.h).
+    // First, before anything below reads a setting.
+    if (!talq::profile::enterSideBySideHive()) {
+        std::fputs("side-by-side: could not redirect HKEY_CURRENT_USER -- refusing to touch the real settings\n", stderr);
+        return 65;
+    }
 
     // #74 — hidden hardware-encoder probe entry point. When launched with
     // --probe-hwcodec this process is a short-lived CHILD spawned by a running
@@ -306,7 +317,7 @@ int main(int argc, char *argv[])
     // but later — after QApplication exists (QLocalSocket needs it) — at the
     // guard below. The lock must outlive the whole run, so it is declared in
     // main()'s scope.
-    QSharedMemory singleInstance("TalQ_SingleInstance_Lock");
+    QSharedMemory singleInstance(talq::profile::singleInstanceLock());
     singleInstance.attach();
     singleInstance.detach();
     const bool isPrimary = singleInstance.create(1);
@@ -344,7 +355,8 @@ int main(int argc, char *argv[])
         // app. A diagnosis aid for one machine; unset, behaviour is exactly as before.
         if (qEnvironmentVariableIsSet("TALQ_GST_DEBUG"))
             qputenv("GST_DEBUG", qgetenv("TALQ_GST_DEBUG"));
-        logPath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/talq_debug.log";
+        logPath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                  + (talq::profile::kSideBySide ? "/TalQ-SideBySide" : "") + "/talq_debug.log";
         QDir().mkpath(QFileInfo(logPath).absolutePath());
         // Publish the resolved path so Settings can offer "Save a copy" / "Open
         // log folder" without recomputing it (this runs before the app/org name
@@ -635,7 +647,7 @@ int main(int argc, char *argv[])
         // running instance stays hidden and only the tray icon can restore it.
         qWarning() << "TalQ is already running — signaling it to show.";
         QLocalSocket sock;
-        sock.connectToServer(QStringLiteral("TalQ_SingleInstance_Pipe"));
+        sock.connectToServer(talq::profile::singleInstancePipe());
         if (sock.waitForConnected(800)) {
             sock.write("SHOW");
             sock.flush();
@@ -649,9 +661,18 @@ int main(int argc, char *argv[])
     app.setOrganizationName(TALQ_BRAND_ORG_NAME);
 #else
     app.setApplicationName("TalQ");
-    app.setOrganizationName("TalQ");
+    app.setOrganizationName(talq::profile::organizationName());
 #endif
     app.setWindowIcon(QIcon(":/logo.png"));
+
+    // Organisation mode: read before the splash so the first frame shows the organisation.
+    Organisation organisation(new QNetworkAccessManager(&app));
+#ifndef TALQ_BRANDED
+    organisation.loadAtStart();
+    organisation.adoptFromHandoff();
+    // A branded install's settings and data, copied in before any service reads them.
+    talq::takeover::runAtStart(organisation);
+#endif
 
     // 0.48.0 -- one-time: force auto-install of updates ON for ALL existing
     // users (including anyone who had explicitly disabled it), so the whole
@@ -731,7 +752,7 @@ int main(int argc, char *argv[])
 #ifdef TALQ_BRANDED
         QPixmap logoPix(TALQ_BRAND_LOGO_RESOURCE);
 #else
-        QPixmap logoPix(":/logo.png");
+        QPixmap logoPix = organisation.logo();
 #endif
         // Create a dark splash canvas
         QPixmap splashCanvas(380, 280);
@@ -750,7 +771,11 @@ int main(int argc, char *argv[])
         nameFont.setWeight(QFont::DemiBold);
         p.setFont(nameFont);
         p.setPen(QColor("#e4e0da"));
+#ifdef TALQ_BRANDED
         p.drawText(QRect(0, 170, 380, 30), Qt::AlignCenter, app.applicationName());
+#else
+        p.drawText(QRect(0, 170, 380, 30), Qt::AlignCenter, talq::appDisplayName());
+#endif
 
         // Version
         QFont verFont;
@@ -907,9 +932,9 @@ int main(int argc, char *argv[])
     // surface via openConversation("") which un-hides, restores the prior
     // fullscreen/maximized state, raises, and does the Windows
     // SetForegroundWindow focus-steal bypass.
-    QLocalServer::removeServer(QStringLiteral("TalQ_SingleInstance_Pipe"));
+    QLocalServer::removeServer(talq::profile::singleInstancePipe());
     QLocalServer ipcServer;
-    if (!ipcServer.listen(QStringLiteral("TalQ_SingleInstance_Pipe")))
+    if (!ipcServer.listen(talq::profile::singleInstancePipe()))
         qWarning() << "TalQ: single-instance IPC listen failed:"
                    << ipcServer.errorString();
     QObject::connect(&ipcServer, &QLocalServer::newConnection, &window, [&ipcServer, &window]() {

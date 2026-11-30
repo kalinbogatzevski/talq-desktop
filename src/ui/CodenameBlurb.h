@@ -89,6 +89,11 @@ inline QString codenameBlurb(const QString &verName)
             "after Pentecost. A name over a release that shows what is behind a "
             "link before you click it, and that gives the incoming sound more room "
             "to ride out a bad stretch of the connection.").arg(verName);
+    if (verName == QStringLiteral("ONE"))
+        return QObject::tr("Codename \"%1\" — Metallica's \"One\", from ...And Justice "
+            "for All (1988): the band's first music video and, in 1990, its first "
+            "Grammy. A name for the first official TalQ: one app for everyone, "
+            "with each organisation's own look.").arg(verName);
     if (verName == QStringLiteral("1984"))
         return QObject::tr("Codename \"%1\" — George Orwell's Nineteen "
             "Eighty-Four: the 1949 story of Winston Smith, and the film made in the "

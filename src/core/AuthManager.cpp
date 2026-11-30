@@ -1,4 +1,7 @@
 #include "core/AuthManager.h"
+#include "core/InstanceProfile.h"
+#include "core/Organisation.h"
+#include "core/org/OrgLogin.h"
 #include <QDesktopServices>
 #include <QNetworkRequest>
 #include <QNetworkReply>
@@ -15,7 +18,9 @@
 
 // --- Secure credential storage via Windows Credential Manager ---
 
-static const wchar_t *CRED_TARGET = L"TalQ/NextcloudAppPassword";
+// A side-by-side test build keeps its own target (core/InstanceProfile.h).
+static const wchar_t *CRED_TARGET = talq::profile::kSideBySide
+    ? L"TalQ-SideBySide/NextcloudAppPassword" : L"TalQ/NextcloudAppPassword";
 
 static void savePasswordSecure(const QString &password)
 {
@@ -184,6 +189,22 @@ void AuthManager::initiateLoginFlow()
             return;
         }
 
+        // With an organisation, every address of the flow stays on its server.
+        Organisation *org = Organisation::instance();
+        if (org && org->isActive() && !talq::org::orgFlowAllowed(org->server(), loginUrl, m_pollEndpoint)) {
+            m_pollToken.clear();
+            m_pollEndpoint.clear();
+            setError("This server does not belong to the organisation.");
+            setStatus({});
+            return;
+        }
+        const QString scheme = QUrl(loginUrl).scheme();
+        if (scheme != QLatin1String("https") && scheme != QLatin1String("http")) {
+            setError("Server returned invalid login flow response.");
+            setStatus({});
+            return;
+        }
+
         // Step 3: Open login URL in system browser
         QDesktopServices::openUrl(QUrl(loginUrl));
         setStatus("Waiting for login in your browser...");
@@ -244,6 +265,13 @@ void AuthManager::pollForCredentials()
         if (server.isEmpty() || loginName.isEmpty() || appPassword.isEmpty()) {
             setWaiting(false);
             setError("Invalid credentials received from server.");
+            setStatus({});
+            return;
+        }
+        if (Organisation *org = Organisation::instance();
+            org && org->isActive() && !talq::org::sameServer(org->server(), server)) {
+            setWaiting(false);
+            setError("This server does not belong to the organisation.");
             setStatus({});
             return;
         }

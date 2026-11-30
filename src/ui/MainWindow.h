@@ -464,6 +464,10 @@ private:
     QLabel *m_toast = nullptr;              // transient confirmation pill (showToast)
     QTimer *m_toastHideTimer = nullptr;     // restarted per toast, so a new one gets its full time
     QLabel *m_welcomeNameLabel = nullptr;
+    QPointer<QLabel> m_orgTag;       // organisation name in the command bar (generic build)
+    QPointer<QLabel> m_greetLogo;    // organisation logo beside the greeting
+    void updateWindowTitle();
+    void applyOrgLook();
     QLabel *m_welcomeServerLabel = nullptr;     // Mission Control tile values
     QLabel *m_welcomeNcLabel = nullptr;
     QLabel *m_welcomeTalkLabel = nullptr;

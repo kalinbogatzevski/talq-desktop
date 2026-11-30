@@ -1,5 +1,7 @@
 #include "LoginWidget.h"
 #include "core/AuthManager.h"
+#include "core/Organisation.h"
+#include "ui/OrganisationDialog.h"
 #include <QLineEdit>
 #include <QPushButton>
 #include <QLabel>
@@ -7,6 +9,7 @@
 #include <QPainter>
 #include <QApplication>
 #include <QPixmap>
+#include <QUrl>
 
 LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     : QWidget(parent)
@@ -23,12 +26,8 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_brandName = "TalQ";
     const char *const kLogoResource = ":/logo.png";
 #endif
-    // The logo path is resolved at COMPILE time, not with a ternary on
-    // m_isBranded. A ternary reads identically but emits BOTH string literals
-    // into every binary, so the generic open-source build shipped the brand's
-    // asset path in its .rdata — visible to anyone running `strings` on it —
-    // even though that branch could never execute. Guarding it here keeps the
-    // brand entirely out of the generic build.
+    // Resolved at compile time, not with a ternary: a ternary would put the brand's
+    // asset path into the generic binary too.
 
     auto *outerLayout = new QVBoxLayout(this);
     outerLayout->setAlignment(Qt::AlignCenter);
@@ -39,39 +38,41 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     layout->setAlignment(Qt::AlignCenter);
     layout->setSpacing(8);
 
-    // Logo
-    auto *logoLabel = new QLabel(centerWidget);
-    QPixmap logo(QString::fromLatin1(kLogoResource));
-    logoLabel->setPixmap(logo.scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    logoLabel->setAlignment(Qt::AlignCenter);
-    layout->addWidget(logoLabel);
+    m_logoLabel = new QLabel(centerWidget);
+    m_logoLabel->setPixmap(QPixmap(QString::fromLatin1(kLogoResource))
+                               .scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    m_logoLabel->setAlignment(Qt::AlignCenter);
+    layout->addWidget(m_logoLabel);
 
-    // Brand sub-logo (show TalQ logo below brand logo)
-    if (m_isBranded) {
-        auto *subLogoLabel = new QLabel(centerWidget);
-        QPixmap subLogo(":/logo.png");
-        subLogoLabel->setPixmap(subLogo.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        subLogoLabel->setAlignment(Qt::AlignCenter);
-        layout->addWidget(subLogoLabel);
-    }
+    // The TalQ logo under the organisation's.
+    m_subLogoLabel = new QLabel(centerWidget);
+    m_subLogoLabel->setPixmap(QPixmap(QStringLiteral(":/logo.png"))
+                                  .scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    m_subLogoLabel->setAlignment(Qt::AlignCenter);
+    m_subLogoLabel->setVisible(m_isBranded);
+    layout->addWidget(m_subLogoLabel);
 
-    // Brand name
-    auto *nameLabel = new QLabel(m_brandName, centerWidget);
-    nameLabel->setAlignment(Qt::AlignCenter);
+    m_nameLabel = new QLabel(m_brandName, centerWidget);
+    m_nameLabel->setAlignment(Qt::AlignCenter);
     QFont nameFont;
     nameFont.setPixelSize(28);
     nameFont.setWeight(QFont::DemiBold);
-    nameLabel->setFont(nameFont);
-    layout->addWidget(nameLabel);
+    m_nameLabel->setFont(nameFont);
+    layout->addWidget(m_nameLabel);
+
+    m_welcomeLabel = new QLabel(centerWidget);
+    m_welcomeLabel->setAlignment(Qt::AlignCenter);
+    m_welcomeLabel->setWordWrap(true);
+    m_welcomeLabel->setProperty("role", "secondary");
+    m_welcomeLabel->hide();
+    layout->addWidget(m_welcomeLabel);
     layout->addSpacing(20);
 
-    // Server URL input (hidden for branded)
-    if (!m_isBranded) {
-        auto *serverLabel = new QLabel(tr("Server address"), centerWidget);
-        QFont sf; sf.setPixelSize(11); sf.setWeight(QFont::DemiBold);
-        serverLabel->setFont(sf);
-        layout->addWidget(serverLabel);
-    }
+    m_serverCaption = new QLabel(tr("Server address"), centerWidget);
+    QFont sf; sf.setPixelSize(11); sf.setWeight(QFont::DemiBold);
+    m_serverCaption->setFont(sf);
+    m_serverCaption->setVisible(!m_isBranded);
+    layout->addWidget(m_serverCaption);
 
     m_serverInput = new QLineEdit(centerWidget);
     m_serverInput->setText(m_isBranded ? m_brandServer : "");
@@ -82,7 +83,13 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_serverInput->setMinimumHeight(36);
     layout->addWidget(m_serverInput);
 
-    // Status
+    // An organisation fixes the server; it is shown, not edited.
+    m_fixedServerLabel = new QLabel(centerWidget);
+    m_fixedServerLabel->setAlignment(Qt::AlignCenter);
+    m_fixedServerLabel->setProperty("role", "muted");
+    m_fixedServerLabel->hide();
+    layout->addWidget(m_fixedServerLabel);
+
     m_statusLabel = new QLabel(centerWidget);
     m_statusLabel->setProperty("role", "secondary");
     m_statusLabel->setAlignment(Qt::AlignCenter);
@@ -90,7 +97,6 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_statusLabel->hide();
     layout->addWidget(m_statusLabel);
 
-    // Error
     m_errorLabel = new QLabel(centerWidget);
     m_errorLabel->setProperty("role", "danger");
     m_errorLabel->setAlignment(Qt::AlignCenter);
@@ -100,7 +106,6 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
 
     layout->addSpacing(8);
 
-    // Connect / Cancel button
     m_connectBtn = new QPushButton(tr("Connect"), centerWidget);
     m_connectBtn->setProperty("variant", "primary");
     m_connectBtn->setMinimumHeight(40);
@@ -108,9 +113,14 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_connectBtn->setFont(btnFont);
     layout->addWidget(m_connectBtn);
 
+    m_orgButton = new QPushButton(centerWidget);
+    m_orgButton->setFlat(true);
+    m_orgButton->setCursor(Qt::PointingHandCursor);
+    m_orgButton->setVisible(!m_isBranded);
+    layout->addWidget(m_orgButton, 0, Qt::AlignCenter);
+
     layout->addSpacing(24);
 
-    // Version
     m_versionLabel = new QLabel("v" + QApplication::applicationVersion(), centerWidget);
     m_versionLabel->setProperty("role", "muted");
     m_versionLabel->setAlignment(Qt::AlignCenter);
@@ -120,12 +130,11 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
 
     outerLayout->addWidget(centerWidget);
 
-    // Connections
     connect(m_connectBtn, &QPushButton::clicked, this, [this]() {
         if (m_auth->isWaitingForBrowser()) {
             m_auth->cancelLogin();
         } else {
-            QString url = m_isBranded ? m_brandServer : m_serverInput->text().trimmed();
+            const QString url = loginServer();
             if (!url.isEmpty())
                 m_auth->startLogin(url);
         }
@@ -133,11 +142,55 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
 
     connect(m_serverInput, &QLineEdit::returnPressed, m_connectBtn, &QPushButton::click);
 
+    connect(m_orgButton, &QPushButton::clicked, this, [this]() {
+        Organisation *org = Organisation::instance();
+        if (!org)
+            return;
+        if (org->isActive()) {
+            org->clear();
+            return;
+        }
+        OrganisationDialog dlg(org, m_serverInput->text().trimmed(), this);
+        dlg.exec();
+    });
+    if (Organisation *org = Organisation::instance())
+        connect(org, &Organisation::changed, this, &LoginWidget::applyLook);
+
     connect(m_auth, &AuthManager::waitingChanged, this, &LoginWidget::updateState);
     connect(m_auth, &AuthManager::errorChanged, this, &LoginWidget::updateState);
     connect(m_auth, &AuthManager::statusChanged, this, &LoginWidget::updateState);
 
+    applyLook();
     updateState();
+}
+
+QString LoginWidget::loginServer() const
+{
+    if (m_isBranded)
+        return m_brandServer;
+    if (Organisation *org = Organisation::instance(); org && org->isActive())
+        return org->server();
+    return m_serverInput->text().trimmed();
+}
+
+void LoginWidget::applyLook()
+{
+    if (m_isBranded)
+        return;
+    Organisation *org = Organisation::instance();
+    const bool active = org && org->isActive();
+    const QPixmap logo = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
+    m_logoLabel->setPixmap(logo.scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    m_subLogoLabel->setVisible(active);
+    m_nameLabel->setText(active ? org->appTitle() : QStringLiteral("TalQ"));
+    const QString welcome = active ? org->welcome() : QString();
+    m_welcomeLabel->setText(welcome);
+    m_welcomeLabel->setVisible(!welcome.isEmpty());
+    m_serverCaption->setVisible(!active);
+    m_serverInput->setVisible(!active);
+    m_fixedServerLabel->setText(active ? tr("Server: %1").arg(QUrl(org->server()).host()) : QString());
+    m_fixedServerLabel->setVisible(active);
+    m_orgButton->setText(active ? tr("Use without an organisation") : tr("Use with an organisation"));
 }
 
 void LoginWidget::paintEvent(QPaintEvent *)
@@ -152,6 +205,7 @@ void LoginWidget::updateState()
     bool waiting = m_auth->isWaitingForBrowser();
     m_connectBtn->setText(waiting ? tr("Cancel") : tr("Connect"));
     m_serverInput->setEnabled(!waiting && !m_isBranded);
+    m_orgButton->setEnabled(!waiting);
 
     if (!m_auth->statusMessage().isEmpty() && !waiting) {
         m_statusLabel->setText(m_auth->statusMessage());

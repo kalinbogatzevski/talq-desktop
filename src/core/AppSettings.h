@@ -25,7 +25,8 @@ namespace TalQUpdates {
 #else
     // Open-source build: auto-update from public GitHub Releases. No
     // credentials, no private infrastructure — the GitHub API and the
-    // public repo are not sensitive.
+    // public repo are not sensitive. An active organisation whose brand
+    // file names an "updates" manifest is updated from that instead.
     constexpr bool kEnabled       = true;
     constexpr bool kUseGithub     = true;
     constexpr auto kGithubApi     =
@@ -42,6 +43,33 @@ namespace TalQUpdates {
         "Scan with your phone's camera and download the newest APK.");
 #endif
 }
+
+#ifndef TALQ_BRANDED
+#include <functional>
+
+namespace talq::org { struct BrandPayload; }
+
+// The active organisation, for code that test programs also link without
+// Organisation.cpp. UpdateChecker.cpp sets the hooks in the app; unset means none.
+namespace TalQOrg {
+struct Hooks {
+    const talq::org::BrandPayload *(*payload)() = nullptr;
+    QMetaObject::Connection (*onChanged)(QObject *context, std::function<void()> slot) = nullptr;
+};
+inline Hooks hooks;
+
+inline const talq::org::BrandPayload *payload()
+{
+    return hooks.payload ? hooks.payload() : nullptr;
+}
+
+// Connects slot to Organisation::changed; an invalid connection when there is no organisation.
+inline QMetaObject::Connection onChanged(QObject *context, std::function<void()> slot)
+{
+    return hooks.onChanged ? hooks.onChanged(context, std::move(slot)) : QMetaObject::Connection();
+}
+} // namespace TalQOrg
+#endif
 
 class AppSettings : public QObject
 {
