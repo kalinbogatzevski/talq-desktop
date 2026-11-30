@@ -721,6 +721,15 @@ bool ScreenSharePipeline::start(const QString &stunServer, const QList<TurnServe
                 "clock-rate=90000,payload=96"
               : "application/x-rtp,media=video,encoding-name=VP8,"
                 "clock-rate=90000,payload=96");
+        // Same H264 fmtp as the camera (PublishPipeline): strict libwebrtc receivers
+        // (Android) assume packetization-mode 0 without it, cannot unpack our FU-A
+        // packets and show an empty tile.
+        if (useH264)
+            gst_caps_set_simple(vc,
+                "packetization-mode",      G_TYPE_STRING, "1",
+                "profile-level-id",        G_TYPE_STRING, "42e01f",
+                "level-asymmetry-allowed", G_TYPE_STRING, "1",
+                nullptr);
         // webrtcbin builds a=extmap from these caps, not the payloader —
         // put TWCC here so Janus negotiates transport-wide-cc and feeds
         // GCC. Only if the payloader actually writes it (twccActive).

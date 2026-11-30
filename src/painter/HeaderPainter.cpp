@@ -899,16 +899,17 @@ void HeaderPainter::paintCallButton(QPainter *p, const QRectF &rect, const QColo
         return;
     }
     if (icon == QStringLiteral("\uE721")) {
-        // Search was still a Segoe Fluent codepoint alongside bell/info,
-        // half-migrated relative to phone/video's glyph-fallback-safe paths
-        // above. VectorIcons already has "search" (used elsewhere in the
-        // app) -- route it through the same drawn-path system instead of
-        // adding a third icon-rendering mechanism. Bell/info stay on Segoe
-        // Fluent below: VectorIcons has no "bell" (only "belloff") or "info"
-        // id yet, so migrating those needs a new icon drawn first, out of
-        // scope here.
-        const QRectF ib(c.x() - kSvgH / 2, c.y() - kSvgH / 2, kSvgH, kSvgH);
-        VectorIcons::draw(*p, QStringLiteral("search"), ib, drawColor);
+        static QHash<QString, QByteArray> searchCache;
+        // A cropped SVG like phone and video: the shared VectorIcons magnifier
+        // fills only ~70% of its box and read smaller than its neighbours.
+        // Stroke 1.6 in an 18-unit box lands at ~1.4 px, as phone and video do.
+        static const QByteArray searchSvg = QByteArrayLiteral(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='3 3 18 18' "
+            "fill='none' stroke='#e0e0e0' stroke-width='1.6' "
+            "stroke-linecap='round' stroke-linejoin='round'>"
+            "<circle cx='10' cy='10' r='6'/>"
+            "<line x1='14.5' y1='14.5' x2='20' y2='20'/></svg>");
+        renderTintedSvg(searchSvg, nullptr, &searchCache, kSvgH);
         return;
     }
 

@@ -67,6 +67,7 @@
 #include "ui/AppStyle.h"
 #include "ui/SearchFieldClear.h"
 #include "ui/WindowOnScreen.h"
+#include "ui/FlowLayout.h"
 #include "core/DebugMonitor.h"
 #include "core/AppSettings.h"
 #include "core/MediaDeviceManager.h"
@@ -823,24 +824,15 @@ void MainWindow::buildChatPage()
     sidebarLayout->addWidget(profileBar);
     sidebarLayout->addWidget(searchRow);
 
-    // People from the server's directory who have no one-to-one chat yet, under the search.
-    m_peopleList = new QListWidget(sidebarCol);
-    m_peopleList->setObjectName(QStringLiteral("sbPeople"));
-    m_peopleList->setFrameShape(QFrame::NoFrame);
-    m_peopleList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_peopleList->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_peopleList->setCursor(Qt::PointingHandCursor);
-    m_peopleList->hide();
-    sidebarLayout->addWidget(m_peopleList);
-    connect(m_peopleList, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) {
-        const QString id = it->data(Qt::UserRole).toString();
-        if (!id.isEmpty())
-            startChatWith(id);
-    });
+    // People from the server's directory who have no one-to-one chat yet: the
+    // sidebar shows them as a "Start a new chat" section while a search is on.
     m_peopleTimer.setSingleShot(true);
     m_peopleTimer.setInterval(250);
     connect(&m_peopleTimer, &QTimer::timeout, this, &MainWindow::runPeopleSearch);
-    connect(m_searchField, &QLineEdit::textChanged, this, [this]() { m_peopleTimer.start(); });
+    connect(m_searchField, &QLineEdit::textChanged, this, [this]() {
+        ++m_peopleGen;   // a reply still on its way answers an older query: drop it
+        m_peopleTimer.start();
+    });
 
     m_profileAvatarLabel = profileAvatar;
     m_profileAvatarLabel->setCursor(Qt::PointingHandCursor);
@@ -887,6 +879,7 @@ void MainWindow::buildChatPage()
     m_sidebar->setShiftStatus(m_shiftStatus);
     m_sidebar->setTheme(m_themeId);
     sidebarLayout->addWidget(m_sidebar, 1);
+    connect(m_sidebar, &SidebarPainter::personClicked, this, &MainWindow::startChatWith);
 
     // Re-declare who is on screen whenever the list changes. observe() dedupes,
     // clamps and skips anything still fresh, so this is cheap to call often.
@@ -3288,7 +3281,6 @@ void MainWindow::sidebarSqueezedChanged()
 
     // In squeezed mode: hide search and settings, keep avatar only
     m_searchField->setVisible(!m_sidebarSqueezed);
-    if (m_sidebarSqueezed && m_peopleList) m_peopleList->hide();
     if (m_homeBtn) m_homeBtn->setVisible(!m_sidebarSqueezed);
     m_settingsBtn->setVisible(!m_sidebarSqueezed);
     m_profileNameLabel->setVisible(!m_sidebarSqueezed);
@@ -4362,9 +4354,9 @@ void MainWindow::buildWelcomeContent()
         strip->setStyleSheet(QString(
             "QFrame#mcStrip{background:%1;border:1px solid %2;border-radius:13px;}")
             .arg(wcss(wt.bgSurface), wcss(wt.divider)));
-        auto *sl = new QHBoxLayout(strip);
+        // Wraps onto a second line instead of widening the page past the window.
+        auto *sl = new FlowLayout(strip, 13, 8);
         sl->setContentsMargins(16, 12, 16, 12);
-        sl->setSpacing(13);
         auto *sk = new QLabel(QStringLiteral("SUBSYSTEMS"), strip);
         sk->setStyleSheet(QString(
             "color:%1;font-size:10px;font-weight:bold;letter-spacing:2px;")
@@ -4387,7 +4379,6 @@ void MainWindow::buildWelcomeContent()
                      wcss(ok ? wt.online : wt.danger)));
             sl->addWidget(chip);
         }
-        sl->addStretch();
         welcomeLayout->addWidget(strip);
     }
 
@@ -4605,14 +4596,6 @@ void MainWindow::restyleChrome()
         m_searchField->setStyleSheet(talq::searchclear::sidebarPillStyleSheet(t));
         talq::searchclear::retint(m_searchField, t);   // the clear "x"
     }
-    if (m_peopleList)
-        m_peopleList->setStyleSheet(QStringLiteral(
-            "QListWidget#sbPeople { background: transparent; border: none; color: %1; }"
-            "QListWidget#sbPeople::item { padding: 5px 16px; }"
-            "QListWidget#sbPeople::item:disabled { color: %2; font-size: 11px; font-weight: 600; }"
-            "QListWidget#sbPeople::item:hover { background: %3; }")
-            .arg(hx(t.textPrimary), hx(t.textMuted), hx(t.bgHover)));
-
     if (m_searchResults)
         m_searchResults->setStyleSheet(QStringLiteral(
             "QListWidget { background: %1; color: %2; border: 1px solid %3; border-radius: 6px; }"
@@ -4760,6 +4743,8 @@ void MainWindow::restyleChrome()
 void MainWindow::switchToLogin()
 {
     m_chatMode = false;
+    if (m_searchField)
+        m_searchField->clear();   // also drops the people found for it
     showNormal();
     setMinimumWidth(380);
     resize(460, 520);
@@ -7679,51 +7664,46 @@ void MainWindow::runPeopleSearch()
     const QString q = m_searchField ? m_searchField->text().trimmed() : QString();
     const quint64 gen = ++m_peopleGen;
     if (q.size() < 2 || !m_api || m_sidebarSqueezed) {
-        m_peopleList->clear();
-        m_peopleList->hide();
+        m_sidebar->setPeople({});
         return;
     }
     m_api->searchNcUsers(q, this, [this, gen](bool ok, const QVector<NcUser> &users) {
         if (gen != m_peopleGen)
             return;   // a newer search is on its way
-        m_peopleList->clear();
         const QSet<QString> partners = m_conversations->oneToOnePartnerIds();
         const QString self = m_auth ? m_auth->userId() : QString();
-        int shown = 0;
+        QVector<SidebarPainter::Person> people;
         if (ok) {
             for (const NcUser &u : users) {
                 if (u.source != QLatin1String("users") || u.id == self || partners.contains(u.id))
                     continue;
-                auto *it = new QListWidgetItem(u.displayName.isEmpty() ? u.id : u.displayName, m_peopleList);
-                it->setData(Qt::UserRole, u.id);
-                it->setToolTip(talq::plainTooltipHtml(tr("Start a chat with %1").arg(it->text())));
-                if (++shown == 5)
+                people.append({u.id, u.displayName.isEmpty() ? u.id : u.displayName});
+                if (people.size() == 5)
                     break;
             }
         }
-        if (shown > 0) {
-            auto *head = new QListWidgetItem(tr("People"));
-            head->setFlags(Qt::NoItemFlags);
-            m_peopleList->insertItem(0, head);
-            m_peopleList->setFixedHeight((shown + 1) * m_peopleList->sizeHintForRow(1) + 6);
-        }
-        m_peopleList->setVisible(shown > 0);
+        m_sidebar->setPeople(people);
     });
 }
 
 void MainWindow::startChatWith(const QString &userId)
 {
+    if (!m_api || m_startingChatWith == userId)
+        return;   // already on its way: a repeated click must not start it twice
+    m_startingChatWith = userId;
+    const QString search = m_searchField->text();
     // A one-to-one chat that already exists is answered with that chat.
     m_api->createRoom(1, QString(), userId, this,
-        [this](bool ok, const QString &token, const QString &error) {
+        [this, userId, search](bool ok, const QString &token, const QString &error) {
+            if (m_startingChatWith == userId)
+                m_startingChatWith.clear();
             if (!ok || token.isEmpty()) {
-                m_peopleList->clear();
-                auto *it = new QListWidgetItem(
-                    error.isEmpty() ? tr("The chat could not be started.") : error, m_peopleList);
-                it->setFlags(Qt::NoItemFlags);
-                m_peopleList->setFixedHeight(m_peopleList->sizeHintForRow(0) + 6);
+                // Only over the search the click came from, and not after a logout.
+                if (m_chatMode && m_searchField->text() == search)
+                    m_sidebar->setPeopleNotice(error.isEmpty() ? tr("The chat could not be started.") : error);
                 return;
             }
+            m_sidebar->setPeople({});
             m_searchField->clear();
             m_conversations->refresh();
             QTimer::singleShot(300, this, [this, token]() { openConversation(token); });

@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.2 "ONE" — STABLE (2026-11-30)
+
+### Changed
+* **People in search are easier to tell apart from your chats.** While you search, your matching
+  chats come first; below them a **Start a new chat** section lists the people you have no chat
+  with yet, each with their picture, name and user name. Click anywhere on a person to start the
+  chat.
+* **Built on the current Windows runtime (UCRT)** with newer Qt, GStreamer and OpenSSL. Nothing
+  to do: TalQ updates as before, and files from the previous version are cleaned up.
+
+### Fixed
+* **A shared screen shows on TalQ for phones.** The phone showed an empty tile for it.
+* **The chat list's scrollbar can be dragged.** Pressing it picked up the chat under it instead.
+* **The search icon** in a conversation's header is the same size as the icons beside it.
+
 ## v1.0.1 "ONE" — STABLE (2026-11-30)
 
 ### New

@@ -173,6 +173,11 @@ void SidebarPainter::setFilterText(const QString &text)
 {
     if (m_filterText == text) return;
     m_filterText = text;
+    if (text.trimmed().size() < 2) {   // too short to search: drop the last results now
+        m_people.clear();
+        m_peopleNotice.clear();
+        m_hoveredPerson = -1;
+    }
     rebuildLayouts();
 }
 
@@ -694,9 +699,12 @@ void SidebarPainter::refreshHover()
     // the rows in the middle of a drag).
     if (m_dragInProgress || !underMouse()) {
         m_hoveredRow = -1;
+        m_hoveredPerson = -1;
         return;
     }
-    m_hoveredRow = rowAtY(mapFromGlobal(QCursor::pos()).y());
+    const qreal y = mapFromGlobal(QCursor::pos()).y();
+    m_hoveredRow = rowAtY(y);
+    m_hoveredPerson = personAtY(y);
 }
 
 void SidebarPainter::revealToken(const QString &token)
@@ -726,9 +734,30 @@ void SidebarPainter::revealToken(const QString &token)
     }
 }
 
+namespace {
+constexpr qreal kScrollHitWidth = 12;   // the grab strip at the right edge
+}
+
+QRectF SidebarPainter::scrollThumbRect() const
+{
+    const qreal contentH = contentHeight();
+    const qreal viewH = height();
+    if (contentH <= viewH)
+        return QRectF();
+    const qreal thumbH = qMax(20.0, (viewH / contentH) * viewH);
+    const qreal thumbY = (m_scrollY / (contentH - viewH)) * (viewH - thumbH);
+    const qreal w = (m_scrollDragging || m_scrollHover) ? 6 : 4;
+    return QRectF(width() - w - 1, thumbY, w, thumbH);
+}
+
+bool SidebarPainter::scrollbarHit(const QPointF &pos) const
+{
+    return pos.x() >= width() - kScrollHitWidth && contentHeight() > height();
+}
+
 void SidebarPainter::clampScroll()
 {
-    qreal contentH = talq::totalHeight(m_rows);
+    qreal contentH = contentHeight();
     qreal maxScroll = qMax(0.0, contentH - height());
     m_scrollY = qBound(0.0, m_scrollY, maxScroll);
 }
@@ -755,6 +784,12 @@ bool SidebarPainter::event(QEvent *e)
 {
     if (e->type() == QEvent::ToolTip) {
         auto *he = static_cast<QHelpEvent *>(e);
+        const int person = personAtY(he->pos().y());
+        if (person >= 0) {
+            QToolTip::showText(he->globalPos(), talq::plainTooltipHtml(
+                tr("Start a chat with %1").arg(m_people[person].displayName)), this);
+            return true;
+        }
         int row = rowAtY(he->pos().y());
         if (row >= 0 && row < static_cast<int>(m_rows.size())
             && !m_rows[row].isHeader()) {
@@ -771,16 +806,22 @@ bool SidebarPainter::event(QEvent *e)
     if (e->type() == QEvent::HoverMove) {
         auto *he = static_cast<QHoverEvent *>(e);
         // Replicate hoverMoveEvent
-        int row = rowAtY(he->position().y());
-        if (row != m_hoveredRow) {
+        const bool onBar = scrollbarHit(he->position());
+        int row = onBar ? -1 : rowAtY(he->position().y());
+        const int person = onBar ? -1 : personAtY(he->position().y());
+        if (row != m_hoveredRow || person != m_hoveredPerson || onBar != m_scrollHover) {
             m_hoveredRow = row;
+            m_hoveredPerson = person;
+            m_scrollHover = onBar;
             update();
         }
         return true;
     }
     if (e->type() == QEvent::HoverLeave) {
-        if (m_hoveredRow != -1) {
+        if (m_hoveredRow != -1 || m_hoveredPerson != -1 || m_scrollHover) {
             m_hoveredRow = -1;
+            m_hoveredPerson = -1;
+            m_scrollHover = false;
             update();
         }
         return true;
@@ -805,6 +846,7 @@ void SidebarPainter::wheelEvent(QWheelEvent *event)
 void SidebarPainter::clearPressState()
 {
     m_pressRow = -1;
+    m_pressPersonId.clear();
     m_pressButton = Qt::NoButton;
     m_pressToken.clear();
 }
@@ -818,8 +860,31 @@ void SidebarPainter::mousePressEvent(QMouseEvent *event)
     // refresh can re-lay the rows between press and move.
     m_swallowRelease = false;   // a stale flag must never eat a later click
     m_lastReleaseWasHeader = false;
+    m_lastReleaseWasPerson = false;
+    // The scrollbar strip: grab the thumb (a press on the track jumps there first),
+    // never a conversation to drag.
+    if (event->button() == Qt::LeftButton && scrollbarHit(event->position())) {
+        clearPressState();
+        const QRectF thumb = scrollThumbRect();
+        const qreal y = event->position().y();
+        if (y < thumb.top() || y > thumb.bottom()) {
+            const qreal travel = height() - thumb.height();
+            if (travel > 0)
+                m_scrollY = (y - thumb.height() / 2) / travel * (contentHeight() - height());
+            clampScroll();
+        }
+        m_scrollDragging = true;
+        m_scrollDragStartY = y;
+        m_scrollDragStartScroll = m_scrollY;
+        update();
+        event->accept();
+        return;
+    }
     m_pressPos = event->position().toPoint();
     m_pressRow = rowAtY(event->position().y());
+    // By user id, not row: a search reply can replace the people before the release.
+    const int pressedPerson = personAtY(event->position().y());
+    m_pressPersonId = pressedPerson >= 0 ? m_people[pressedPerson].userId : QString();
     m_pressButton = event->button();
     m_pressToken.clear();
     if (event->button() == Qt::LeftButton && m_pressRow >= 0
@@ -831,6 +896,17 @@ void SidebarPainter::mousePressEvent(QMouseEvent *event)
 
 void SidebarPainter::mouseMoveEvent(QMouseEvent *event)
 {
+    if (m_scrollDragging) {
+        const qreal travel = height() - scrollThumbRect().height();
+        if (travel > 0) {
+            m_scrollY = m_scrollDragStartScroll
+                + (event->position().y() - m_scrollDragStartY) * (contentHeight() - height()) / travel;
+            clampScroll();
+            update();
+        }
+        event->accept();
+        return;
+    }
     // Mouse tracking is on, so this also sees plain hovering (no button); that
     // is handled by the HoverMove branch of event() and must still reach the
     // base class exactly as before.
@@ -887,8 +963,9 @@ void SidebarPainter::mouseDoubleClickEvent(QMouseEvent *event)
     // tag headers alike. Decided by what the FIRST click did, not by where this
     // one landed: that click may have closed a section and scrolled a
     // different row under the pointer.
-    if (m_lastReleaseWasHeader) {
+    if (m_lastReleaseWasHeader || m_lastReleaseWasPerson) {
         m_lastReleaseWasHeader = false;
+        m_lastReleaseWasPerson = false;
         clearPressState();
         m_swallowRelease = true;
         event->accept();
@@ -899,13 +976,34 @@ void SidebarPainter::mouseDoubleClickEvent(QMouseEvent *event)
 
 void SidebarPainter::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (m_scrollDragging) {
+        m_scrollDragging = false;
+        clearPressState();
+        m_swallowRelease = false;
+        update();
+        event->accept();
+        return;
+    }
     // The press state is consumed by its release, whatever the release does.
     const int pressRow = m_pressRow;
+    const QString pressPersonId = m_pressPersonId;
     const bool swallow = m_swallowRelease;
     m_swallowRelease = false;
     m_lastReleaseWasHeader = false;
+    m_lastReleaseWasPerson = false;
     clearPressState();
     if (swallow) {          // the tail of a drag, or the 2nd click of a double-click
+        event->accept();
+        return;
+    }
+
+    // A person in the "Start a new chat" section: press and release on the same one.
+    const int person = personAtY(event->position().y());
+    if (person >= 0) {
+        // Its double-click must not reach the list that replaces the people.
+        m_lastReleaseWasPerson = true;
+        if (event->button() == Qt::LeftButton && m_people[person].userId == pressPersonId)
+            emit personClicked(m_people[person].userId);
         event->accept();
         return;
     }
@@ -1142,7 +1240,7 @@ void SidebarPainter::paintEvent(QPaintEvent *)
         return;
     }
 
-    if (m_listEmpty) {
+    if (m_listEmpty && !peopleShown()) {
         // Name the reason the panel is bare — a text search finding nothing
         // reads differently from a filter (Unread/Favorites/Direct/Groups)
         // hiding everything, which reads differently from a genuinely empty
@@ -1212,6 +1310,8 @@ void SidebarPainter::paintEvent(QPaintEvent *)
             paintRowNormal(&p, cl, vi);
     }
 
+    if (peopleShown())
+        paintPeople(&p);
     paintScrollbar(&p);
 }
 
@@ -1651,6 +1751,186 @@ void SidebarPainter::paintUnreadBadge(QPainter *p, int count, bool mention, bool
 // Scrollbar
 // ═══════════════════════════════════════════════════════
 
+// ═══════════════════════════════════════════════════════
+// "Start a new chat" section (people without a chat, search only)
+// ═══════════════════════════════════════════════════════
+
+namespace {
+constexpr int kPeopleGap = 10;        // space above the section (holds the hairline)
+constexpr int kNoMatchHeight = 40;    // the "no chats match" line when only people match
+}
+
+void SidebarPainter::setPeople(const QVector<Person> &people)
+{
+    m_people = people;
+    m_peopleNotice.clear();
+    m_hoveredPerson = -1;
+    clampScroll();
+    update();
+}
+
+void SidebarPainter::setPeopleNotice(const QString &text)
+{
+    m_people.clear();
+    m_peopleNotice = text;
+    m_hoveredPerson = -1;
+    clampScroll();
+    update();
+}
+
+bool SidebarPainter::peopleShown() const
+{
+    return !m_squeezed && !m_filterText.isEmpty()
+        && (!m_people.isEmpty() || !m_peopleNotice.isEmpty());
+}
+
+qreal SidebarPainter::rowsHeight() const
+{
+    if (m_rows.empty())
+        return peopleShown() ? kNoMatchHeight : 0;
+    return talq::totalHeight(m_rows);
+}
+
+qreal SidebarPainter::contentHeight() const
+{
+    if (!peopleShown())
+        return talq::totalHeight(m_rows);
+    const int lines = m_people.isEmpty() ? 1 : int(m_people.size());
+    return rowsHeight() + kPeopleGap + HeaderHeight + lines * RowHeight + PainterTheme::spacingSmall;
+}
+
+int SidebarPainter::personAtY(qreal viewportY) const
+{
+    if (!peopleShown() || m_people.isEmpty())
+        return -1;
+    const qreal y = viewportY + m_scrollY - (rowsHeight() + kPeopleGap + HeaderHeight);
+    if (y < 0)
+        return -1;
+    const int i = int(y / RowHeight);
+    return i < m_people.size() ? i : -1;
+}
+
+void SidebarPainter::paintPersonAvatar(QPainter *p, const Person &person, const QRectF &rect)
+{
+    const int size = int(rect.width());
+    const QImage img = fetchAvatar(person.userId, QString(), 1, size);
+    if (!img.isNull()) {
+        p->drawImage(rect, img);
+        return;
+    }
+    const QColor bg = PainterTheme::authorColor(person.userId);
+    p->setPen(Qt::NoPen);
+    p->setBrush(bg);
+    p->drawEllipse(rect);
+    QFont f;
+    f.setPixelSize(size / 2);
+    f.setWeight(QFont::DemiBold);
+    p->setPen(m_theme.inkOn(bg));
+    p->setFont(f);
+    const QChar initial = person.displayName.isEmpty() ? QChar('?') : person.displayName.at(0).toUpper();
+    p->drawText(rect, Qt::AlignCenter, QString(initial));
+}
+
+void SidebarPainter::paintPeople(QPainter *p)
+{
+    const qreal w = width();
+    const qreal padX = PainterTheme::spacingLarge;
+    p->save();
+
+    QFont smallFont = m_theme.bodyFont();
+    smallFont.setPixelSize(m_theme.fontSizeSmall);
+    const QFontMetrics smallFM(smallFont);
+
+    // No chat matched: say so on one line, above the people.
+    if (m_rows.empty()) {
+        p->setFont(smallFont);
+        p->setPen(m_theme.textSecondary);
+        p->drawText(QRectF(padX, -m_scrollY, w - 2 * padX, kNoMatchHeight),
+                    Qt::AlignLeft | Qt::AlignVCenter,
+                    smallFM.elidedText(tr("No chats match \"%1\"").arg(m_filterText),
+                                       Qt::ElideRight, int(w - 2 * padX)));
+    }
+
+    qreal top = rowsHeight() + kPeopleGap - m_scrollY;
+    // A hairline: what follows are people, not chats.
+    p->setPen(QPen(m_theme.divider, 1));
+    p->drawLine(QPointF(padX, top - kPeopleGap / 2.0), QPointF(w - padX, top - kPeopleGap / 2.0));
+
+    // Eyebrow header, as on the tag and folder sections.
+    p->setFont(headerLabelFont());
+    p->setPen(m_theme.textSecondary);
+    p->drawText(QRectF(padX, top, w - 2 * padX, HeaderHeight), Qt::AlignLeft | Qt::AlignVCenter,
+                tr("Start a new chat"));
+    top += HeaderHeight;
+
+    if (m_people.isEmpty()) {
+        p->setFont(smallFont);
+        p->setPen(m_theme.danger);
+        p->drawText(QRectF(padX, top, w - 2 * padX, RowHeight), Qt::AlignLeft | Qt::AlignVCenter,
+                    smallFM.elidedText(m_peopleNotice, Qt::ElideRight, int(w - 2 * padX)));
+        p->restore();
+        return;
+    }
+
+    QFont nameFont;
+    nameFont.setPixelSize(m_theme.fontSizeNormal);
+    const QFontMetrics nameFM(nameFont);
+    QFont pillFont;
+    pillFont.setPixelSize(m_theme.fontSizeSmall);
+    pillFont.setWeight(QFont::DemiBold);
+    const QString pillText = tr("Chat");
+    const qreal pillW = QFontMetrics(pillFont).horizontalAdvance(pillText) + 20;
+    const qreal pillH = m_theme.fontSizeSmall + 10;
+    const qreal textLeft = padX + AvatarSize + PainterTheme::spacingNormal;
+    const qreal textRight = w - PainterTheme::spacingNormal;
+    const qreal nameH = m_theme.fontSizeNormal + 6;
+    const qreal subH = m_theme.fontSizeSmall + 4;
+    const qreal blockH = nameH + 3 + subH;
+    // From the pointer now: scrolling and a rebuild move the section under a still pointer.
+    const int hoveredIdx = (!m_dragInProgress && underMouse())
+        ? personAtY(mapFromGlobal(QCursor::pos()).y()) : -1;
+
+    for (int i = 0; i < m_people.size(); ++i) {
+        const Person &person = m_people[i];
+        const qreal rowTop = top + i * RowHeight;
+        if (rowTop + RowHeight < 0 || rowTop > height())
+            continue;
+        const bool hovered = (i == hoveredIdx);
+        if (hovered)
+            p->fillRect(QRectF(0, rowTop, w, RowHeight), m_theme.bgHover);
+
+        paintPersonAvatar(p, person, QRectF(padX, rowTop + (RowHeight - AvatarSize) / 2.0,
+                                            AvatarSize, AvatarSize));
+
+        // On hover, say what a click does.
+        qreal right = textRight;
+        if (hovered) {
+            const QRectF pill(textRight - pillW, rowTop + (RowHeight - pillH) / 2.0, pillW, pillH);
+            p->setPen(Qt::NoPen);
+            p->setBrush(m_theme.accentSoft);
+            p->drawRoundedRect(pill, pillH / 2, pillH / 2);
+            p->setPen(m_theme.accentSoftInk);
+            p->setFont(pillFont);
+            p->drawText(pill, Qt::AlignCenter, pillText);
+            right = pill.left() - PainterTheme::spacingSmall;
+        }
+
+        const qreal nameY = rowTop + (RowHeight - blockH) / 2.0;
+        const int textW = int(qMax(0.0, right - textLeft));
+        p->setFont(nameFont);
+        p->setPen(m_theme.textPrimary);
+        p->drawText(QRectF(textLeft, nameY, textW, nameH), Qt::AlignLeft | Qt::AlignVCenter,
+                    nameFM.elidedText(person.displayName, Qt::ElideRight, textW));
+        const QString sub = person.userId == person.displayName
+            ? tr("No chat yet") : tr("No chat yet · %1").arg(person.userId);
+        p->setFont(smallFont);
+        p->setPen(m_theme.textSecondary);
+        p->drawText(QRectF(textLeft, nameY + nameH + 3, textW, subH), Qt::AlignLeft | Qt::AlignVCenter,
+                    smallFM.elidedText(sub, Qt::ElideRight, textW));
+    }
+    p->restore();
+}
+
 QFont SidebarPainter::headerLabelFont() const
 {
     // Shrunk in PIXELS: bodyFont() is pixel-sized, and pointSizeF() is -1 for
@@ -1809,23 +2089,15 @@ void SidebarPainter::paintFolderHeader(QPainter *p, const talq::SidebarRow &row,
 
 void SidebarPainter::paintScrollbar(QPainter *p)
 {
-    qreal contentH = talq::totalHeight(m_rows);
-    if (contentH <= height())
+    const QRectF thumb = scrollThumbRect();
+    if (thumb.isNull())
         return; // no scrollbar needed
-
-    qreal viewH = height();
-    qreal thumbH = qMax(20.0, (viewH / contentH) * viewH);
-    qreal maxScroll = contentH - viewH;
-    qreal thumbY = (m_scrollY / maxScroll) * (viewH - thumbH);
-
-    qreal scrollbarW = 4;
-    qreal scrollbarX = width() - scrollbarW - 1;
 
     p->setPen(Qt::NoPen);
     QColor thumbColor = m_theme.textMuted;
-    thumbColor.setAlphaF(0.3f);
+    thumbColor.setAlphaF((m_scrollDragging || m_scrollHover) ? 0.55f : 0.3f);
     p->setBrush(thumbColor);
-    p->drawRoundedRect(QRectF(scrollbarX, thumbY, scrollbarW, thumbH), 2, 2);
+    p->drawRoundedRect(thumb, thumb.width() / 2, thumb.width() / 2);
 }
 
 // ═══════════════════════════════════════════════════════

@@ -114,6 +114,13 @@ public:
     QString filterText() const { return m_filterText; }
     void setFilterText(const QString &text);
 
+    // People the directory search found who have no one-to-one chat yet. While a
+    // search is on they are shown as a "Start a new chat" section after the chats.
+    struct Person { QString userId; QString displayName; };
+    void setPeople(const QVector<Person> &people);
+    // One line in that section instead of the people (the chat could not be started).
+    void setPeopleNotice(const QString &text);
+
     // ── Sort / filter modes (F1) ──
     enum SortMode  { SortRecent = 0, SortUnread = 1, SortName = 2 };
     enum FilterMode { FilterAll = 0, FilterUnread = 1, FilterFavorites = 2,
@@ -203,6 +210,8 @@ signals:
                              const QString &statusMessage,
                              const QString &statusIcon);
 
+    void personClicked(const QString &userId);
+
     void contextMenuRequested(int modelIndex, int notificationLevel, qreal globalX, qreal globalY);
 
     void homeRequested();
@@ -272,6 +281,16 @@ private:
     void paintFolderHeader(QPainter *p, const talq::SidebarRow &row, int visibleIdx);
     // The eyebrow label font shared by the tag and the folder header.
     QFont headerLabelFont() const;
+    // The "Start a new chat" section after the rows (search only).
+    bool peopleShown() const;
+    qreal rowsHeight() const;       // the rows, or the no-match line above the people
+    qreal contentHeight() const;    // rows + people section
+    int personAtY(qreal viewportY) const;   // index into m_people, or -1
+    // The scrollbar at the right edge: its thumb, and whether a point is in its strip.
+    QRectF scrollThumbRect() const;
+    bool scrollbarHit(const QPointF &pos) const;
+    void paintPeople(QPainter *p);
+    void paintPersonAvatar(QPainter *p, const Person &person, const QRectF &rect);
     // Builds m_rows from m_layouts: flat when grouping is off (identical to
     // 0.64 behaviour), grouped into tag sections when tag grouping is on, or
     // into folder sections (buildFolderRows) when folder grouping is on.
@@ -338,6 +357,14 @@ private:
     QString m_tagFilterName; // display name of the above, for the empty state
     qreal m_scrollY = 0;
     int m_hoveredRow = -1;  // visible row index
+    QVector<Person> m_people;
+    QString m_peopleNotice;
+    int m_hoveredPerson = -1;   // index into m_people
+    // Scrollbar thumb drag.
+    bool m_scrollDragging = false;
+    bool m_scrollHover = false;
+    qreal m_scrollDragStartY = 0;
+    qreal m_scrollDragStartScroll = 0;
 
     PainterTheme m_theme;
 
@@ -388,6 +415,7 @@ private:
     // drag needs to know where and on what the button went DOWN.
     QPoint m_pressPos;
     int m_pressRow = -1;                // visible-row index at press
+    QString m_pressPersonId;            // user id of the person row pressed
     Qt::MouseButton m_pressButton = Qt::NoButton;
     QString m_pressToken;               // token of the conversation row pressed (left button only)
     // The next release belongs to a drag that just ended, or to the second click
@@ -400,6 +428,7 @@ private:
     // row under the still pointer, and a hit-test would send the second click
     // to a chat (or another header).
     bool m_lastReleaseWasHeader = false;
+    bool m_lastReleaseWasPerson = false;   // the 2nd click of a double-click on a person is swallowed
     // QDrag::exec() is running (started from this widget). Hover is meaningless
     // for the whole drag, and a model refresh in the middle must not paint one.
     bool m_dragInProgress = false;

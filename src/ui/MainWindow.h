@@ -469,7 +469,7 @@ private:
     void updateWindowTitle();
     void runPeopleSearch();
     void startChatWith(const QString &userId);
-    class QListWidget *m_peopleList = nullptr;   // directory matches without a chat, under the search
+    QString m_startingChatWith;   // the user a "Start a new chat" request is on its way for
     QTimer m_peopleTimer;
     quint64 m_peopleGen = 0;
     void applyOrgLook();
