@@ -33,10 +33,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # UCRT64: MSYS2 no longer builds Qt 6 Multimedia/WebSockets or the GStreamer
+      # plugin sets for the old MINGW64 environment. This job is only a build check.
       - name: Set up MSYS2
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           # update:false -- no full `pacman -Syu` of the base image (a huge tree that
           # kept hitting a slow mirror). The packages come in the next step.
           update: false
@@ -47,28 +49,28 @@ jobs:
           # -Sy refreshes the package list first: the image's own list goes stale and
           # then cannot find current package names ("target not found").
           pacman -Sy --noconfirm --needed \
-            mingw-w64-x86_64-toolchain \
-            mingw-w64-x86_64-cmake \
-            mingw-w64-x86_64-ninja \
-            mingw-w64-x86_64-qt6-base \
-            mingw-w64-x86_64-qt6-declarative \
-            mingw-w64-x86_64-qt6-svg \
-            mingw-w64-x86_64-qt6-multimedia \
-            mingw-w64-x86_64-qt6-websockets \
-            mingw-w64-x86_64-qt6-shadertools \
-            mingw-w64-x86_64-qt6-tools \
-            mingw-w64-x86_64-gstreamer \
-            mingw-w64-x86_64-gst-plugins-base \
-            mingw-w64-x86_64-gst-plugins-good \
-            mingw-w64-x86_64-gst-plugins-bad \
-            mingw-w64-x86_64-gst-plugins-rs \
-            mingw-w64-x86_64-libnice \
-            mingw-w64-x86_64-openssl \
-            mingw-w64-x86_64-md4c
+            mingw-w64-ucrt-x86_64-toolchain \
+            mingw-w64-ucrt-x86_64-cmake \
+            mingw-w64-ucrt-x86_64-ninja \
+            mingw-w64-ucrt-x86_64-qt6-base \
+            mingw-w64-ucrt-x86_64-qt6-declarative \
+            mingw-w64-ucrt-x86_64-qt6-svg \
+            mingw-w64-ucrt-x86_64-qt6-multimedia \
+            mingw-w64-ucrt-x86_64-qt6-websockets \
+            mingw-w64-ucrt-x86_64-qt6-shadertools \
+            mingw-w64-ucrt-x86_64-qt6-tools \
+            mingw-w64-ucrt-x86_64-gstreamer \
+            mingw-w64-ucrt-x86_64-gst-plugins-base \
+            mingw-w64-ucrt-x86_64-gst-plugins-good \
+            mingw-w64-ucrt-x86_64-gst-plugins-bad \
+            mingw-w64-ucrt-x86_64-gst-plugins-rs \
+            mingw-w64-ucrt-x86_64-libnice \
+            mingw-w64-ucrt-x86_64-openssl \
+            mingw-w64-ucrt-x86_64-md4c
 
       - name: Configure + build
         run: |
-          export PATH="/mingw64/bin:$PATH"
+          export PATH="/ucrt64/bin:$PATH"
           # TALQ_BG_ORT=OFF: the ONNX selfie-segmentation runtime + model live in
           # third_party/onnxruntime, which is NOT in the public repo — so the
           # public build stubs background blur/replace (everything else is full).
@@ -76,13 +78,13 @@ jobs:
           # doesn't exist on the runner — point it at the CI MSYS2 prefix so the
           # gstreamer/glib include + lib dirs resolve (fatal error: gst/gst.h).
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH=/mingw64 -DTALQ_BG_ORT=OFF \
-            -DGSTREAMER_ROOT="$(cygpath -m /mingw64)"
+            -DCMAKE_PREFIX_PATH=/ucrt64 -DTALQ_BG_ORT=OFF \
+            -DGSTREAMER_ROOT="$(cygpath -m /ucrt64)"
           cmake --build build --target talq
 
       - name: Deploy runtime (Qt + GStreamer + plugin scanner) next to talq.exe
         run: |
-          export PATH="/mingw64/bin:$PATH"
+          export PATH="/ucrt64/bin:$PATH"
           cd build
           # Qt deploy
           windeployqt6 --release --no-translations talq.exe
@@ -94,9 +96,9 @@ jobs:
                    srtp wasapi wasapi2 webrtc webrtcdsp app level vpx openh264 \
                    videoconvertscale videorate sctp jpeg winks mediafoundation winscreencap \
                    d3d11 nvcodec qsv x264 videoparsersbad rsrtp rswebrtc; do
-            cp "/mingw64/lib/gstreamer-1.0/libgst${p}.dll" gst-plugins/ 2>/dev/null || true
+            cp "/ucrt64/lib/gstreamer-1.0/libgst${p}.dll" gst-plugins/ 2>/dev/null || true
           done
-          cp /mingw64/libexec/gstreamer-1.0/gst-plugin-scanner.exe . 2>/dev/null || true
+          cp /ucrt64/libexec/gstreamer-1.0/gst-plugin-scanner.exe . 2>/dev/null || true
           # WGC single-window capture helper (native/wgc is now public) — without
           # it, window app-sharing falls back to full-monitor capture.
           cp ../native/wgc/talq_wgc.dll . 2>/dev/null || true
@@ -106,7 +108,7 @@ jobs:
           for d in libstdc++-6 libgcc_s_seh-1 libwinpthread-1 liborc-0.4-0 \
                    libnice-10 libsrtp2-1 libopus-0 libssl-3-x64 libcrypto-3-x64 \
                    libjpeg-8 libopenh264-7 libvpx-1 libz; do
-            cp "/mingw64/bin/${d}.dll" . 2>/dev/null || true
+            cp "/ucrt64/bin/${d}.dll" . 2>/dev/null || true
           done
 
       - name: Build installer (Inno Setup)
