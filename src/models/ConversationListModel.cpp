@@ -896,3 +896,12 @@ void ConversationListModel::updateLastMessage(const QString &token, const QStrin
     m_conversations[i].lastMessageAuthor = author;
     emit dataChanged(index(i), index(i), {LastMessageRole, LastAuthorRole});
 }
+
+QSet<QString> ConversationListModel::oneToOnePartnerIds() const
+{
+    QSet<QString> ids;
+    for (const Conversation &c : m_conversations)
+        if (c.type == Conversation::OneToOne && !c.name.isEmpty())
+            ids.insert(c.name);
+    return ids;
+}

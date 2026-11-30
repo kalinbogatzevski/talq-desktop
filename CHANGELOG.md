@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.1 "ONE" — STABLE (2026-11-30)
+
+### New
+* **Search finds people too.** Typing two or more letters in **Search conversations** also lists
+  people from your server's directory you have no chat with yet. Click one to start a chat.
+
+### Fixed
+* **TalQ for your phone** opens the list of phone releases. It could open a page that did not exist.
+
 ## v1.0.0 "ONE" — STABLE (2026-11-29)
 
 TalQ 1.0 is one app for everyone. An organisation that hands its people an invite code now gets

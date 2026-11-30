@@ -38,7 +38,7 @@ namespace TalQUpdates {
     // "TalQ for your phone" (Settings > Account): the QR code's one link, the
     // Android app's public releases. Empty hides the entry.
     constexpr auto kPhoneAppUrl   =
-        "https://github.com/kalinbogatzevski/talq-android/releases/latest";
+        "https://github.com/kalinbogatzevski/talq-android/releases";   // newest first, pre-releases too
     constexpr auto kPhoneAppHint  = QT_TRANSLATE_NOOP("PhoneAppDialog",
         "Scan with your phone's camera and download the newest APK.");
 #endif

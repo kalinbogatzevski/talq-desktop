@@ -2,6 +2,7 @@
 #include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
 #endif
 #include "MainWindow.h"
+#include "core/TooltipText.h"
 #include "core/InstanceProfile.h"
 #include "core/Organisation.h"
 #include "CallWindow.h"
@@ -821,6 +822,25 @@ void MainWindow::buildChatPage()
 
     sidebarLayout->addWidget(profileBar);
     sidebarLayout->addWidget(searchRow);
+
+    // People from the server's directory who have no one-to-one chat yet, under the search.
+    m_peopleList = new QListWidget(sidebarCol);
+    m_peopleList->setObjectName(QStringLiteral("sbPeople"));
+    m_peopleList->setFrameShape(QFrame::NoFrame);
+    m_peopleList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_peopleList->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_peopleList->setCursor(Qt::PointingHandCursor);
+    m_peopleList->hide();
+    sidebarLayout->addWidget(m_peopleList);
+    connect(m_peopleList, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) {
+        const QString id = it->data(Qt::UserRole).toString();
+        if (!id.isEmpty())
+            startChatWith(id);
+    });
+    m_peopleTimer.setSingleShot(true);
+    m_peopleTimer.setInterval(250);
+    connect(&m_peopleTimer, &QTimer::timeout, this, &MainWindow::runPeopleSearch);
+    connect(m_searchField, &QLineEdit::textChanged, this, [this]() { m_peopleTimer.start(); });
 
     m_profileAvatarLabel = profileAvatar;
     m_profileAvatarLabel->setCursor(Qt::PointingHandCursor);
@@ -3268,6 +3288,7 @@ void MainWindow::sidebarSqueezedChanged()
 
     // In squeezed mode: hide search and settings, keep avatar only
     m_searchField->setVisible(!m_sidebarSqueezed);
+    if (m_sidebarSqueezed && m_peopleList) m_peopleList->hide();
     if (m_homeBtn) m_homeBtn->setVisible(!m_sidebarSqueezed);
     m_settingsBtn->setVisible(!m_sidebarSqueezed);
     m_profileNameLabel->setVisible(!m_sidebarSqueezed);
@@ -4584,6 +4605,13 @@ void MainWindow::restyleChrome()
         m_searchField->setStyleSheet(talq::searchclear::sidebarPillStyleSheet(t));
         talq::searchclear::retint(m_searchField, t);   // the clear "x"
     }
+    if (m_peopleList)
+        m_peopleList->setStyleSheet(QStringLiteral(
+            "QListWidget#sbPeople { background: transparent; border: none; color: %1; }"
+            "QListWidget#sbPeople::item { padding: 5px 16px; }"
+            "QListWidget#sbPeople::item:disabled { color: %2; font-size: 11px; font-weight: 600; }"
+            "QListWidget#sbPeople::item:hover { background: %3; }")
+            .arg(hx(t.textPrimary), hx(t.textMuted), hx(t.bgHover)));
 
     if (m_searchResults)
         m_searchResults->setStyleSheet(QStringLiteral(
@@ -7644,4 +7672,60 @@ void MainWindow::applyOrgLook()
         m_greetLogo->setPixmap(lp.scaledToHeight(56, Qt::SmoothTransformation));
     }
 #endif
+}
+
+void MainWindow::runPeopleSearch()
+{
+    const QString q = m_searchField ? m_searchField->text().trimmed() : QString();
+    const quint64 gen = ++m_peopleGen;
+    if (q.size() < 2 || !m_api || m_sidebarSqueezed) {
+        m_peopleList->clear();
+        m_peopleList->hide();
+        return;
+    }
+    m_api->searchNcUsers(q, this, [this, gen](bool ok, const QVector<NcUser> &users) {
+        if (gen != m_peopleGen)
+            return;   // a newer search is on its way
+        m_peopleList->clear();
+        const QSet<QString> partners = m_conversations->oneToOnePartnerIds();
+        const QString self = m_auth ? m_auth->userId() : QString();
+        int shown = 0;
+        if (ok) {
+            for (const NcUser &u : users) {
+                if (u.source != QLatin1String("users") || u.id == self || partners.contains(u.id))
+                    continue;
+                auto *it = new QListWidgetItem(u.displayName.isEmpty() ? u.id : u.displayName, m_peopleList);
+                it->setData(Qt::UserRole, u.id);
+                it->setToolTip(talq::plainTooltipHtml(tr("Start a chat with %1").arg(it->text())));
+                if (++shown == 5)
+                    break;
+            }
+        }
+        if (shown > 0) {
+            auto *head = new QListWidgetItem(tr("People"));
+            head->setFlags(Qt::NoItemFlags);
+            m_peopleList->insertItem(0, head);
+            m_peopleList->setFixedHeight((shown + 1) * m_peopleList->sizeHintForRow(1) + 6);
+        }
+        m_peopleList->setVisible(shown > 0);
+    });
+}
+
+void MainWindow::startChatWith(const QString &userId)
+{
+    // A one-to-one chat that already exists is answered with that chat.
+    m_api->createRoom(1, QString(), userId, this,
+        [this](bool ok, const QString &token, const QString &error) {
+            if (!ok || token.isEmpty()) {
+                m_peopleList->clear();
+                auto *it = new QListWidgetItem(
+                    error.isEmpty() ? tr("The chat could not be started.") : error, m_peopleList);
+                it->setFlags(Qt::NoItemFlags);
+                m_peopleList->setFixedHeight(m_peopleList->sizeHintForRow(0) + 6);
+                return;
+            }
+            m_searchField->clear();
+            m_conversations->refresh();
+            QTimer::singleShot(300, this, [this, token]() { openConversation(token); });
+        });
 }

@@ -154,6 +154,8 @@ public:
     // fields at once (composer, info dialog, notice bar). False for an unknown
     // token, in which case `out` is left untouched and callers behave as before.
     bool conversationForToken(const QString &token, Conversation *out) const;
+    // User ids of the people the user already has a one-to-one chat with.
+    QSet<QString> oneToOnePartnerIds() const;
     // The user's "hide message content" switch for this room; false if unknown.
     bool isSensitiveForToken(const QString &token) const;
     // The user's notification level for this room (0 default .. 3 never); 0 if unknown.

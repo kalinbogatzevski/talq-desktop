@@ -467,6 +467,11 @@ private:
     QPointer<QLabel> m_orgTag;       // organisation name in the command bar (generic build)
     QPointer<QLabel> m_greetLogo;    // organisation logo beside the greeting
     void updateWindowTitle();
+    void runPeopleSearch();
+    void startChatWith(const QString &userId);
+    class QListWidget *m_peopleList = nullptr;   // directory matches without a chat, under the search
+    QTimer m_peopleTimer;
+    quint64 m_peopleGen = 0;
     void applyOrgLook();
     QLabel *m_welcomeServerLabel = nullptr;     // Mission Control tile values
     QLabel *m_welcomeNcLabel = nullptr;
