@@ -721,13 +721,21 @@ bool ScreenSharePipeline::start(const QString &stunServer, const QList<TurnServe
                 "clock-rate=90000,payload=96"
               : "application/x-rtp,media=video,encoding-name=VP8,"
                 "clock-rate=90000,payload=96");
-        // Same H264 fmtp as the camera (PublishPipeline): strict libwebrtc receivers
-        // (Android) assume packetization-mode 0 without it, cannot unpack our FU-A
-        // packets and show an empty tile.
+        // H264 fmtp: strict libwebrtc receivers (Android) assume packetization-mode 0
+        // without it, cannot unpack our FU-A packets and show an empty tile.
+        // NO profile-level-id here, unlike the camera (PublishPipeline): rtph264pay
+        // turns its level into the encoder's allowed levels AND then needs the
+        // encoder's SPS to match it. The camera's 42e01f (level 3.1, at most 720p)
+        // made every share of 1080p or more fail (1.0.2/1.0.3: x264enc "Frame size
+        // larger than level 31 allows", nvh264enc and qsvh264enc not-negotiated), and
+        // a higher fixed level fails too ("failed to set sps/pps": the encoder writes
+        // the level it needs, x264 with constraint flags c0, not the declared one).
+        // The profile stays pinned to constrained-baseline by profileCaps above, and
+        // libwebrtc reads a missing profile-level-id as Constrained Baseline 3.1;
+        // level-asymmetry-allowed lets it take the higher level we actually send.
         if (useH264)
             gst_caps_set_simple(vc,
                 "packetization-mode",      G_TYPE_STRING, "1",
-                "profile-level-id",        G_TYPE_STRING, "42e01f",
                 "level-asymmetry-allowed", G_TYPE_STRING, "1",
                 nullptr);
         // webrtcbin builds a=extmap from these caps, not the payloader —
@@ -1264,6 +1272,11 @@ void ScreenSharePipeline::onOfferCreated(GstPromise *promise, gpointer userData)
     g_free(sdpText);
     gst_webrtc_session_description_free(offer);
     gst_promise_unref(promise);
+    // The fmtp is what a receiver depacketizes and decodes by (an Android viewer
+    // shows an empty tile without packetization-mode=1): keep it in the log.
+    for (const QString &line : sdp.split(QStringLiteral("\r\n")))
+        if (line.startsWith(QLatin1String("a=fmtp:")))
+            qInfo().noquote() << "ScreenSharePipeline: offer" << line;
 
     QPointer<ScreenSharePipeline> guard(self);
     QMetaObject::invokeMethod(self, [guard, sdp]() {

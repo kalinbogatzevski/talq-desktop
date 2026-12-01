@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.4 "ONE" — STABLE (2026-12-01)
+
+### Fixed
+* **Sharing your screen works again.** Since 1.0.2 a share sent no picture on most PCs, and TalQ
+  could close about ten seconds after it started. Shares now go out at their full size with every
+  graphics card and with the software encoder, and still show on TalQ for phones.
+* **A chat's notification setting takes effect.** Right-click a chat, Notifications: Default, All
+  messages, Mentions only and Never changed nothing, because the server refused the request.
+
 ## v1.0.3 "ONE" — STABLE (2026-12-01)
 
 ### New

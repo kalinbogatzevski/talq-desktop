@@ -483,8 +483,12 @@ void ConversationListModel::setNotificationLevel(int idx, int level)
     if (idx < 0 || idx >= m_conversations.size()) return;
     QString token = m_conversations[idx].token;
     m_api->setNotificationLevel(token, level,
-        [this, token, level](bool success, const QJsonObject &, int) {
-            if (!success) return;
+        [this, token, level](bool success, const QJsonObject &, int status) {
+            if (!success) {
+                qWarning() << "ConversationListModel: notification level" << level
+                           << "refused, HTTP" << status;
+                return;
+            }
             int i = indexOfToken(token);
             if (i < 0) return;
             m_conversations[i].notificationLevel = level;

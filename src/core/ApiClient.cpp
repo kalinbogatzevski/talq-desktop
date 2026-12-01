@@ -1795,14 +1795,13 @@ void ApiClient::trackReply(QNetworkReply *reply)
 
 void ApiClient::setNotificationLevel(const QString &token, int level, Callback callback)
 {
+    // POST, not PUT: Talk 24's route is #[ApiRoute(verb: 'POST', url: '/api/{apiVersion}/room/{token}/notify')]
+    // (RoomController::setNotificationLevel). A PUT matched no route and was refused, so from March
+    // to 1.0.4 the Notifications menu (Default / All messages / Mentions only / Never) changed nothing.
     QJsonObject body;
     body["level"] = level;
-    QString path = "/apps/spreed/api/v4/room/" + token + "/notify";
-    if (callback) {
-        put(path, body, callback);
-    } else {
-        put(path, body, [](bool, const QJsonObject &, int) {});
-    }
+    const QString path = QStringLiteral("apps/spreed/api/v4/room/") + token + QStringLiteral("/notify");
+    post(path, body, callback ? callback : Callback([](bool, const QJsonObject &, int) {}));
 }
 
 // --- 0.65.3 room + chat endpoints ----------------------------------------
