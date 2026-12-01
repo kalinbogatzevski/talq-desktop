@@ -1,4 +1,5 @@
 #include "core/ApiClient.h"
+#include "core/ClientRef.h"
 #include "core/OcsErrorBody.h"
 #include "core/PendingReplyDrain.h"
 #include "core/RestReachabilityPolicy.h"
@@ -152,6 +153,8 @@ QNetworkRequest ApiClient::makeRequest(const QString &path, const QUrlQuery &par
 
 void ApiClient::applyBasicAuth(QNetworkRequest &req) const
 {
+    // Every signed-in request says which app and version it is (server logs; Qt's default is a bare "Mozilla/5.0").
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("TalQ/") + talq::clientref::appVersion());
     if (m_user.isEmpty()) return;
     QString credentials = m_user + ":" + m_password;
     req.setRawHeader("Authorization", "Basic " + credentials.toUtf8().toBase64());
@@ -1077,6 +1080,7 @@ void ApiClient::shareNextcloudFileToChat(const QString &token, const QString &pa
     body["path"]      = path;
     body["shareType"] = 10;
     body["shareWith"] = token;
+    body["referenceId"] = talq::clientref::make();   // which app sent it (core/ClientRef.h)
 
     auto req = makeRequest(QStringLiteral("apps/files_sharing/api/v1/shares"));
     QNetworkReply *reply = m_nam.post(req, QJsonDocument(body).toJson());
@@ -1751,8 +1755,8 @@ void ApiClient::sendChatMessage(const QString &token, const QString &text,
     // #80 -- a locale-independent marker so a TalQ recipient can recognise a
     // machine-sent message (e.g. the "on another call" busy reply) regardless
     // of the sender's UI language. Talk echoes referenceId back on the message.
-    if (!referenceId.isEmpty())
-        body["referenceId"] = referenceId;
+    // Without one, the message still says which app sent it (core/ClientRef.h).
+    body["referenceId"] = referenceId.isEmpty() ? talq::clientref::make() : referenceId;
     // Talk's send-message takes `threadTitle` as a top-level form/JSON field
     // on the original POST. When non-empty (and replyTo == 0), the server's
     // ChatController creates a brand-new thread rooted at this message in

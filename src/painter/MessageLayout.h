@@ -62,6 +62,7 @@ struct MessageLayout
     QString timeString;
     qint64 timestamp = 0;
     qint64 lastEditTimestamp = 0;
+    QString sentWith;       // the app that sent it ("TalQ desktop 1.0.3"), empty when it does not say
     QString dateString;
     QString sendStatus;
     bool isRead = false;

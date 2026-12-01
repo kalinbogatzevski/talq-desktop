@@ -1484,6 +1484,10 @@ bool ChatPainter::event(QEvent *e)
                                    .toString(QStringLiteral("dddd, d MMMM yyyy 'at' HH:mm"));
                 full += QStringLiteral("\nedited ") + edited;
             }
+            // Which app sent it. Older TalQ versions did not say, so "another app" may be one of those.
+            full += QStringLiteral("\n") + (ml.sentWith.isEmpty()
+                ? tr("Sent with another app or an older TalQ")
+                : tr("Sent with %1").arg(ml.sentWith));
             QToolTip::showText(he->globalPos(), full, this);
             return true;
         }
@@ -2855,9 +2859,11 @@ void ChatPainter::paintOtherMessage(QPainter *p, const MessageLayout &ml, qreal 
         p->setFont(m_theme.nameFont());
         p->drawText(nr, Qt::AlignLeft | Qt::AlignVCenter, ml.actorName);
 
-        if (m_signaling && !ml.actorId.isEmpty()) {
-            const QString info = m_signaling->peerClientInfo(ml.actorId);
-            if (info.startsWith("TalQ")) {
+        // The app this message was sent with (its own stamp, core/ClientRef.h), not the
+        // person's last TalQ hello: that one would label a message from another app too.
+        {
+            const QString info = ml.sentWith;
+            if (!info.isEmpty()) {
                 QFontMetricsF fm(m_theme.nameFont());
                 qreal nameW = fm.horizontalAdvance(ml.actorName);
                 // In pixels: nameFont() is pixel-sized, so pointSizeF() is -1

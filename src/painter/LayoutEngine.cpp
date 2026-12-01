@@ -1,4 +1,5 @@
 #include "LayoutEngine.h"
+#include "core/ClientRef.h"
 #include "BodyDoc.h"
 #include "core/EmojiData.h"
 #include "models/MessageListModel.h"
@@ -66,6 +67,7 @@ MessageLayout LayoutEngine::computeLayout(
     ml.timeString          = model->data(idx, MessageListModel::TimeStringRole).toString();
     ml.timestamp           = model->data(idx, MessageListModel::TimestampRole).toLongLong();
     ml.lastEditTimestamp   = model->data(idx, MessageListModel::LastEditTimestampRole).toLongLong();
+    ml.sentWith            = talq::clientref::label(model->data(idx, MessageListModel::ReferenceIdRole).toString());
     ml.isSystem     = model->data(idx, MessageListModel::IsSystemRole).toBool();
     ml.showDateSep  = model->data(idx, MessageListModel::ShowDateSeparatorRole).toBool();
     ml.dateString   = model->data(idx, MessageListModel::DateStringRole).toString();

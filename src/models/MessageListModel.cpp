@@ -1,3 +1,4 @@
+#include "core/ClientRef.h"
 #include "core/DownloadMark.h"
 #include "core/ForwardLogic.h"
 #include "core/LocalFileName.h"
@@ -2261,12 +2262,8 @@ void MessageListModel::sendMessage(const QString &text, int replyToId, bool sile
     // It identifies our message; it does NOT make a second POST harmless -- Talk
     // 24 stores a duplicate (no server-side dedup). A re-send therefore goes
     // through the outbox's history check first (see the header).
-    const QByteArray refSeed = QByteArray("talq-")
-        + QByteArray::number(QDateTime::currentMSecsSinceEpoch())
-        + QByteArray("-")
-        + QByteArray::number(tempId);
-    const QString referenceId = QString::fromLatin1(
-        QCryptographicHash::hash(refSeed, QCryptographicHash::Sha256).toHex());
+    // It also says which app sent the message (core/ClientRef.h).
+    const QString referenceId = talq::clientref::make();
 
     // Everything needed to send this message again, exactly as it is sent now.
     OutboxEntry entry;
@@ -3213,6 +3210,7 @@ void MessageListModel::shareExistingFile(const QString &path, const QString &tok
     body["shareWith"]   = token;
     body["path"]        = path;
     body["permissions"] = 1;           // read-only for recipients
+    body["referenceId"] = talq::clientref::make();   // which app sent it (core/ClientRef.h)
     m_api->post("apps/files_sharing/api/v1/shares", body,
         [this, token](bool ok, const QJsonObject &, int) {
             if (!ok) {
@@ -3233,6 +3231,9 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
     body["shareWith"] = token;
     body["path"] = attachmentFolder() + "/" + fileName;
     body["permissions"] = 1;  // read permission for recipients
+    // Which app sent it (core/ClientRef.h). A share takes it as a top-level field, not in
+    // talkMetaData (Chat/SystemMessage/Listener.php reads the request parameter).
+    body["referenceId"] = talq::clientref::make();
 
     // talkMetaData carries everything about the share that is not the file
     // itself. Until 0.65.3 only the caption was sent, so attaching a file while

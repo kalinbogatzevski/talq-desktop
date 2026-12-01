@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.0.3 "ONE" — STABLE (2026-12-01)
+
+### New
+* **See which app sent a message.** Hover a message's time: under the date it says which app sent
+  it, for example "Sent with TalQ desktop 1.0.3" or "Sent with TalQ Android 0.13.1". Messages from
+  other apps, and from TalQ before this version, say "Sent with another app or an older TalQ".
+
+### Changed
+* **The app next to a name in group chats is that message's own.** It used to show the app the
+  person had last used, on all of their messages. Now it shows only on a message that says which
+  app sent it, so older messages and messages from other apps have none.
+* **TalQ names itself to your server.** Its requests carry "TalQ" and its version, so the server's
+  logs can tell TalQ apart from a browser.
+
 ## v1.0.2 "ONE" — STABLE (2026-11-30)
 
 ### Changed
