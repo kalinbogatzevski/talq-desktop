@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QObject>
+#include <memory>
+#include <mutex>
 #include <gst/gst.h>
 #include <gst/sdp/sdp.h>
 #include <gst/webrtc/webrtc.h>
@@ -26,6 +28,21 @@ public:
     bool start(const QString &stunServer, const QList<TurnServer> &turnServers = {},
                const QString &audioOutputDeviceId = {});
     void stop();
+
+    // Move this peer's audio playback to another output endpoint without tearing the subscription down.
+    // Empty = the system default. Returns false when no audio sink is live yet (the next audio pad then opens deviceId).
+    // Also false when the live sink cannot switch in place (not a wasapi2sink): it plays on where it is.
+    bool setAudioOutputDevice(const QString &deviceId);
+
+    // Where this peer's audio should play, shared with the GStreamer pool-thread task that
+    // moves a live sink (it holds its own shared_ptr, never `this`). Same as
+    // SubscribeWebrtcSrc::AudioOutputCell. Public only so the .cpp's helper can name it.
+    struct AudioOutputCell {
+        std::mutex wantedMx;   // guards `wanted`; never held while calling into a sink
+        QByteArray wanted;     // WASAPI endpoint id; empty = the system default
+        std::mutex applyMx;    // one device set at a time
+    };
+
     void setRemoteOffer(const QString &sdp);
     void addIceCandidate(const QString &candidate, int sdpMLineIndex, const QString &sdpMid);
     QString remoteSessionId() const { return m_remoteSessionId; }
@@ -52,7 +69,11 @@ private:
     GstElement *m_pipeline = nullptr;
     GstElement *m_webrtcbin = nullptr;
     QString m_remoteSessionId;
-    QString m_audioOutputDeviceId;
+    std::shared_ptr<AudioOutputCell> m_audioOutput{std::make_shared<AudioOutputCell>()};
+    // The audio playback sink createAudioChain built, with OUR ref. createAudioChain runs
+    // on a streaming thread and setAudioOutputDevice on the Qt thread, hence the mutex.
+    GstElement *m_audioSink = nullptr;
+    std::mutex  m_audioSinkMutex;
     bool m_running = false;
     bool m_remoteDescSet = false;
     QList<QPair<int, QString>> m_pendingCandidates;

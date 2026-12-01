@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.0.5 "ONE" — STABLE (2026-12-01)
+
+### New
+* **Switch your microphone, speaker or camera during a call.** In the call window, click the small
+  arrow next to the microphone or camera button and pick another device; the speaker is in the
+  microphone's menu. The call reconnects to a new microphone or camera within a few seconds, and
+  the sound moves to a new speaker without one. Changing them in Settings during a call now
+  reaches the call too; before, it waited for the next call.
+* **Muted messages have a grey count.** Beside a chat's unread number, a grey one counts what you
+  muted: a chat set to Never, or its topics set to Never. A closed folder adds them up the same
+  way, and a muted topic's tab shows its number in grey. Only the coloured number calls for you.
+
 ## v1.0.4 "ONE" — STABLE (2026-12-01)
 
 ### Fixed

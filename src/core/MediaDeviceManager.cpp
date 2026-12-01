@@ -415,12 +415,26 @@ void MediaDeviceManager::refreshAsync()
     }).detach();
 }
 
+// A pick of "system default" (-1) names no device, so saveDevices() writes
+// nothing for it -- and the device picked before stays saved, to be re-selected
+// by restoreDevices() on the next rescan (any hotplug). Forget it instead. Only
+// for a pick the user made: restoreDevices() also falls back to -1 when the saved
+// device is missing, and must keep the pick for when that device returns.
+static void forgetSavedDevice(QSettings &s, const QString &key)
+{
+    s.remove(QStringLiteral("Devices/") + key + QStringLiteral("Name"));
+    s.remove(QStringLiteral("Devices/") + key + QStringLiteral("Id"));
+}
+
 void MediaDeviceManager::setSelectedAudioInput(int idx)
 {
     if (m_selectedInput != idx) {
         m_selectedInput = idx;
         emit selectedChanged();
-        if (!m_restoring) saveDevices();
+        if (!m_restoring) {
+            if (idx < 0) forgetSavedDevice(m_settings, QStringLiteral("audioInput"));
+            saveDevices();
+        }
     }
 }
 
@@ -429,7 +443,10 @@ void MediaDeviceManager::setSelectedAudioOutput(int idx)
     if (m_selectedOutput != idx) {
         m_selectedOutput = idx;
         emit selectedChanged();
-        if (!m_restoring) saveDevices();
+        if (!m_restoring) {
+            if (idx < 0) forgetSavedDevice(m_settings, QStringLiteral("audioOutput"));
+            saveDevices();
+        }
     }
 }
 
@@ -439,10 +456,41 @@ void MediaDeviceManager::setSelectedVideoInput(int idx)
         m_selectedVideo = idx;
         emit selectedChanged();
         if (!m_restoring) {
+            if (idx < 0) forgetSavedDevice(m_settings, QStringLiteral("videoInput"));
             saveDevices();
             resolveAndPersistCameraSrcCaps();
         }
     }
+}
+
+// The call window's picks. setSelected*() return early on an unchanged index,
+// which is right for restoreDevices() and Settings but made "System default"
+// (when the selection was already -1 after an unplug) and a re-pick of the
+// ticked device do nothing. These always save and always emit. They save
+// before emitting, so a listener reading the settings sees the new pick.
+void MediaDeviceManager::pickAudioInput(int idx)
+{
+    m_selectedInput = idx;
+    if (idx < 0) forgetSavedDevice(m_settings, QStringLiteral("audioInput"));
+    saveDevices();
+    emit selectedChanged();
+}
+
+void MediaDeviceManager::pickAudioOutput(int idx)
+{
+    m_selectedOutput = idx;
+    if (idx < 0) forgetSavedDevice(m_settings, QStringLiteral("audioOutput"));
+    saveDevices();
+    emit selectedChanged();
+}
+
+void MediaDeviceManager::pickVideoInput(int idx)
+{
+    m_selectedVideo = idx;
+    if (idx < 0) forgetSavedDevice(m_settings, QStringLiteral("videoInput"));
+    saveDevices();
+    resolveAndPersistCameraSrcCaps();
+    emit selectedChanged();
 }
 
 QVector<CameraMode> MediaDeviceManager::cameraModes(int videoIdx) const
@@ -590,26 +638,25 @@ void MediaDeviceManager::restoreDevices()
         return -1;
     };
 
+    // A saved device that is gone (unplugged) falls back to the system default
+    // (-1, matchDevice's "not found"). Keeping the old index instead left it
+    // pointing at whichever device now sits at that position in the rescanned
+    // list. The saved pick itself stays (nothing is saved while restoring), so
+    // it is selected again when the device comes back.
     QString inName = m_settings.value("audioInputName").toString();
     QString inId = m_settings.value("audioInputId").toString();
-    if (!inName.isEmpty()) {
-        int idx = matchDevice(m_audioInputs, inName, inId);
-        if (idx >= 0) setSelectedAudioInput(idx);
-    }
+    if (!inName.isEmpty())
+        setSelectedAudioInput(matchDevice(m_audioInputs, inName, inId));
 
     QString outName = m_settings.value("audioOutputName").toString();
     QString outId = m_settings.value("audioOutputId").toString();
-    if (!outName.isEmpty()) {
-        int idx = matchDevice(m_audioOutputs, outName, outId);
-        if (idx >= 0) setSelectedAudioOutput(idx);
-    }
+    if (!outName.isEmpty())
+        setSelectedAudioOutput(matchDevice(m_audioOutputs, outName, outId));
 
     QString vidName = m_settings.value("videoInputName").toString();
     QString vidId = m_settings.value("videoInputId").toString();
-    if (!vidName.isEmpty()) {
-        int idx = matchDevice(m_videoInputs, vidName, vidId);
-        if (idx >= 0) setSelectedVideoInput(idx);
-    }
+    if (!vidName.isEmpty())
+        setSelectedVideoInput(matchDevice(m_videoInputs, vidName, vidId));
 
     m_settings.endGroup();
     m_restoring = false;

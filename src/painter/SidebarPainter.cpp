@@ -283,6 +283,7 @@ void SidebarPainter::rebuildLayouts()
         cl.unreadCount = m_model->data(idx, ConversationListModel::UnreadCountRole).toInt();
         cl.unreadMention = m_model->data(idx, ConversationListModel::UnreadMentionRole).toBool();
         cl.unreadMentionDirect = m_model->data(idx, ConversationListModel::UnreadMentionDirectRole).toBool();
+        cl.mutedCount = m_model->data(idx, ConversationListModel::MutedUnreadRole).toInt();
         cl.isArchived = m_model->data(idx, ConversationListModel::ArchivedRole).toBool();
         cl.isFavorite = m_model->data(idx, ConversationListModel::FavoriteRole).toBool();
         cl.lastActivity = m_model->data(idx, ConversationListModel::LastActivityRole).toLongLong();
@@ -527,11 +528,13 @@ void SidebarPainter::buildFolderRows(const QVector<int> &matching, int rowH)
         (inFolder ? members[f] : other).append(idx);
         // The roll-up counts the members that survive the filters (the rows an
         // open folder would show), and archived rooms excluded, because `matching`
-        // already left them out. A muted room is in the roll-up with the number its
-        // own row shows: 0 unless "Count muted chats" is on (ConversationListModel::
-        // countedUnreadOf), so the folder total always matches its rows.
+        // already left them out. A muted room is in the roll-up with the numbers its
+        // own row shows: its unread in the grey count unless "Count muted chats" is
+        // on (ConversationListModel::countedUnreadOf), so the folder's two sums
+        // always match its rows.
         talq::addToRollup(inFolder ? m_folderRollups[f] : m_otherRollup,
-                          cl.unreadCount, cl.unreadMention, cl.unreadMentionDirect);
+                          cl.unreadCount, cl.unreadMention, cl.unreadMentionDirect,
+                          cl.mutedCount);
     }
 
     // The folder index is stamped on the header AND on every row under it, so
@@ -1513,10 +1516,16 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     // Defined once so the measured and drawn strings stay identical.
     const QString mutedLabel = tr("Muted");
 
-    // Compute right-side width for badge + muted label
+    // Compute right-side width: [unread] [muted unread] [Muted]. The grey count is the
+    // part of the server's unread number that was muted (a chat on Never, or messages in
+    // its topics on Never); the coloured one is the rest, and only that one calls for you.
     qreal rightStuffW = 0;
-    if (cl.unreadCount > 0)
-        rightStuffW = unreadBadgeWidth(cl.unreadCount) + PainterTheme::spacingSmall;
+    const qreal unreadW = cl.unreadCount > 0 ? unreadBadgeWidth(cl.unreadCount) : 0;
+    const qreal mutedCountW = cl.mutedCount > 0 ? unreadBadgeWidth(cl.mutedCount) : 0;
+    if (unreadW > 0)
+        rightStuffW += unreadW + PainterTheme::spacingSmall;
+    if (mutedCountW > 0)
+        rightStuffW += mutedCountW + PainterTheme::spacingSmall;
     // Single-sourced: measured once here (both to reserve layout width and,
     // below, to size the actual draw rect) so a longer translation can never
     // clip against a width computed from a different font/string pairing.
@@ -1541,11 +1550,10 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
         cl.previewText,
         Qt::ElideRight);
 
-    // Unread badge
-    if (cl.unreadCount > 0) {
-        QRectF badgeArea(previewRight, bottomY - 1, textRight - previewRight, BadgeHeight);
-        paintUnreadBadge(p, cl.unreadCount, cl.unreadMention, cl.unreadMentionDirect, badgeArea);
-    }
+    // Placed from the right edge: the Muted label, the grey count, the coloured count.
+    // (The label and the coloured badge used to share the right edge and overlapped
+    // where a muted chat was counted.)
+    qreal right = textRight;
 
     // Muted label — full-alpha textMuted (the dedicated de-emphasized token,
     // not a 60%-tinted textSecondary — was ~2.5:1 on Paper, effectively
@@ -1554,9 +1562,19 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     if (cl.notificationLevel == 3) {
         p->setPen(m_theme.textMuted);
         p->setFont(mutedFont);
-        p->drawText(QRectF(textRight - mutedLabelW, bottomY, mutedLabelW, m_theme.fontSizeSmall + 4),
+        p->drawText(QRectF(right - mutedLabelW, bottomY, mutedLabelW, m_theme.fontSizeSmall + 4),
                     Qt::AlignRight | Qt::AlignVCenter, mutedLabel);
+        right -= mutedLabelW + PainterTheme::spacingSmall;
     }
+
+    if (mutedCountW > 0) {
+        paintMutedBadge(p, cl.mutedCount, QRectF(right - mutedCountW, bottomY - 1, mutedCountW, BadgeHeight));
+        right -= mutedCountW + PainterTheme::spacingSmall;
+    }
+
+    if (unreadW > 0)
+        paintUnreadBadge(p, cl.unreadCount, cl.unreadMention, cl.unreadMentionDirect,
+                         QRectF(right - unreadW, bottomY - 1, unreadW, BadgeHeight));
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1585,14 +1603,17 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
     QRectF avatarRect(avatarX, avatarY, AvatarSizeSqueezed, AvatarSizeSqueezed);
     paintAvatar(p, cl, avatarRect);
 
-    // Unread badge overlay (top-right of avatar)
-    if (cl.unreadCount > 0) {
-        QString countStr = cl.unreadCount > 99
-            ? QStringLiteral("99+") : QString::number(cl.unreadCount);
+    // Unread badge overlay (top-right of avatar). One slot: the coloured count, or the
+    // grey one when all that is unread was muted.
+    const bool onlyMuted = cl.unreadCount <= 0 && cl.mutedCount > 0;
+    if (cl.unreadCount > 0 || onlyMuted) {
+        const int count = onlyMuted ? cl.mutedCount : cl.unreadCount;
+        QString countStr = count > 99
+            ? QStringLiteral("99+") : QString::number(count);
         QFont badgeFont;
         badgeFont.setPixelSize(BadgeFontSize);
         badgeFont.setWeight(QFont::DemiBold);
-        const qreal badgeW = unreadBadgeWidth(cl.unreadCount);
+        const qreal badgeW = unreadBadgeWidth(count);
         qreal badgeX = avatarRect.right() - badgeW / 2.0;
         qreal badgeY = avatarRect.top() - BadgeHeight / 2.0 + 2;
 
@@ -1603,7 +1624,8 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
         //   accent = plain unread   amber = @all   danger = @you
         // Servers without `direct-mention-flag` never set the direct bit, so
         // every mention stays amber there rather than being wrongly promoted.
-        QColor bgColor = cl.unreadMentionDirect ? m_theme.danger
+        QColor bgColor = onlyMuted               ? m_theme.mutedBadge
+                       : cl.unreadMentionDirect ? m_theme.danger
                        : cl.unreadMention       ? m_theme.amber
                                                 : m_theme.accent;
         p->setPen(Qt::NoPen);
@@ -1719,30 +1741,41 @@ qreal SidebarPainter::unreadBadgeWidth(int count)
 void SidebarPainter::paintUnreadBadge(QPainter *p, int count, bool mention, bool directMention,
                                       const QRectF &badgeArea)
 {
-    QString countStr = count > 99 ? QStringLiteral("99+") : QString::number(count);
-    QFont badgeFont;
-    badgeFont.setPixelSize(BadgeFontSize);
-    badgeFont.setWeight(QFont::DemiBold);
-    qreal badgeW = unreadBadgeWidth(count);
-
-    // Right-align within badgeArea
-    qreal badgeX = badgeArea.right() - badgeW;
-    qreal badgeY = badgeArea.top() + (badgeArea.height() - BadgeHeight) / 2.0;
-
     // Three levels, matching the full-row path: direct @you = clay (danger),
     // @all = amber, plain unread = teal. Before 0.65.3 an @all raised the same
     // alarm colour as a direct mention, which is how a red badge stops meaning
     // anything. Servers without `direct-mention-flag` never set the direct
     // bit, so mentions stay amber there rather than being wrongly promoted.
-    QColor bgColor = directMention ? m_theme.danger
-                   : mention       ? m_theme.amber
-                                   : m_theme.unreadBadge;
+    const QColor bgColor = directMention ? m_theme.danger
+                         : mention       ? m_theme.amber
+                                         : m_theme.unreadBadge;
+    paintCountPill(p, count, bgColor, badgeArea);
+}
+
+// The muted part of an unread number: the same pill in grey, never a mention colour.
+void SidebarPainter::paintMutedBadge(QPainter *p, int count, const QRectF &badgeArea)
+{
+    paintCountPill(p, count, m_theme.mutedBadge, badgeArea);
+}
+
+// One count pill, right-aligned and vertically centred in badgeArea, its ink scored
+// against its own fill (inkOn): accent, amber, danger and the grey all differ.
+void SidebarPainter::paintCountPill(QPainter *p, int count, const QColor &fill, const QRectF &badgeArea)
+{
+    const QString countStr = count > 99 ? QStringLiteral("99+") : QString::number(count);
+    QFont badgeFont;
+    badgeFont.setPixelSize(BadgeFontSize);
+    badgeFont.setWeight(QFont::DemiBold);
+    const qreal badgeW = unreadBadgeWidth(count);
+    const qreal badgeX = badgeArea.right() - badgeW;
+    const qreal badgeY = badgeArea.top() + (badgeArea.height() - BadgeHeight) / 2.0;
+
     p->setPen(Qt::NoPen);
-    p->setBrush(bgColor);
+    p->setBrush(fill);
     p->drawRoundedRect(QRectF(badgeX, badgeY, badgeW, BadgeHeight),
                        BadgeHeight / 2.0, BadgeHeight / 2.0);
 
-    p->setPen(m_theme.inkOn(bgColor));   // accent OR danger fill -- score it
+    p->setPen(m_theme.inkOn(fill));
     p->setFont(badgeFont);
     p->drawText(QRectF(badgeX, badgeY, badgeW, BadgeHeight), Qt::AlignCenter, countStr);
 }
@@ -2065,8 +2098,14 @@ void SidebarPainter::paintFolderHeader(QPainter *p, const talq::SidebarRow &row,
     // A CLOSED folder with anything unread shows the sum so nothing hides in it.
     // The badge and the count are placed from the right edge first and the name
     // elided against what is left (talq::folderHeaderSpans), never the reverse.
+    // Beside the badge, grey: the muted part of the members' unread (muted chats,
+    // topics on Never), alone when that is all there is.
     const bool showBadge = closed && talq::rollupShowsBadge(ru);
-    const qreal badgeW = showBadge ? unreadBadgeWidth(ru.unread) : 0;
+    const bool showMuted = closed && talq::rollupShowsMuted(ru);
+    const qreal unreadW = showBadge ? unreadBadgeWidth(ru.unread) : 0;
+    const qreal mutedW = showMuted ? unreadBadgeWidth(ru.muted) : 0;
+    const qreal badgeW = unreadW + mutedW
+                       + (showBadge && showMuted ? PainterTheme::spacingSmall : 0);
     const talq::FolderHeaderSpans sp = talq::folderHeaderSpans(
         w, textX, padX, countW, badgeW, PainterTheme::spacingSmall);
 
@@ -2081,8 +2120,10 @@ void SidebarPainter::paintFolderHeader(QPainter *p, const talq::SidebarRow &row,
         // Three-level colour (direct @you / @all / plain) comes from the very
         // same paintUnreadBadge the rows use; it right-aligns in this area.
         paintUnreadBadge(p, ru.unread, ru.mention, ru.directMention,
-                         QRectF(sp.badgeX, top, badgeW, row.height));
+                         QRectF(sp.badgeX, top, unreadW, row.height));
     }
+    if (showMuted)
+        paintMutedBadge(p, ru.muted, QRectF(sp.badgeX + badgeW - mutedW, top, mutedW, row.height));
 
     p->restore();
 }

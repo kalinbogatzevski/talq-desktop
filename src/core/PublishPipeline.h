@@ -109,6 +109,10 @@ public:
     // so per-peer churn doesn't leak pads/elements. Idempotent; safe if AEC off.
     void        removeFarEndPeer(const QString &peerId);
     void        setFarEndOutputDevice(const QString &deviceId);
+    // Point the echo canceller's far-end reference (the WASAPI loopback, pub-aec-ref) at another output endpoint
+    // mid-call. Empty = system default. No-op when no software AEC reference runs. Called on the Qt thread; the
+    // device change itself happens off it (inside the existing re-open path).
+    void        retargetFarEndOutputDevice(const QString &deviceId);
     bool        aecPlayoutActive() const { return m_farProbe != nullptr; }
     // Age in ms of the newest AEC-reference level message, on the main thread; -1 when
     // the watchdog is not armed (AEC off, OS AEC) or no message has arrived yet.
@@ -514,9 +518,14 @@ private:
     std::shared_ptr<FarRefCell> m_farRefCell{std::make_shared<FarRefCell>()};
     qint64          m_farRefTestBlackoutFromMs = 0;
     bool            m_farRefStuckLogged = false;   // the "re-open has not returned" warning, once per episode
+    // retargetFarEndOutputDevice() arrived while a re-open was still running; the next
+    // watchdog tick after it returns re-opens again with m_farOutputDeviceId (the newest).
+    bool            m_farRefRetargetPending = false;
     void armFarRefWatchdog();
     void onFarRefWatchdogTick();
-    void reopenFarRefSource();
+    // deviceSwitch: issued for a user's output-device change rather than by the stall
+    // watchdog, so it is not counted as a recovery attempt in m_farRefReopens.
+    void reopenFarRefSource(bool deviceSwitch = false);
     // Pre-DSP microphone level, the one number the post-DSP erle-proxy line cannot give:
     // what the processor was HANDED, so ducking/gating can be told from a quiet talker
     // without the survivorship bias of conditioning on post > threshold. A pad probe on

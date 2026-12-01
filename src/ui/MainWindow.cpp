@@ -1310,8 +1310,8 @@ void MainWindow::buildChatPage()
     // Topic tabs (compact horizontal strip below the header).
     m_topicTabBar = new TopicTabBar(chatCol);
     m_topicTabBar->setModel(m_threads);
-    // "Count muted chats and topics" (Settings > Notifications): whether a silenced topic keeps its
-    // number. The same switch as for a muted chat; off by default.
+    // "Count muted chats and topics" (Settings > Notifications): whether a silenced topic's number is
+    // in the unread colour or grey. The same switch as for a muted chat; off by default.
     if (m_notifications) {
         m_topicTabBar->setCountMuted(m_notifications->countMutedChats());
         connect(m_notifications, &NotificationManager::countMutedChatsChanged, m_topicTabBar, [this]() {

@@ -63,6 +63,7 @@ QVariant ConversationListModel::data(const QModelIndex &index, int role) const
         // A mention in a chat that is not counted must not light the badge either.
         case UnreadMentionRole: return c.unreadMention && countedUnreadOf(c) > 0;
         case UnreadMentionDirectRole: return c.unreadMentionDirect && countedUnreadOf(c) > 0;
+        case MutedUnreadRole:   return mutedUnreadOf(c);
         case FavoriteRole:      return c.favorite;
         case LastMessageRole:   return c.lastMessageText;
         case LastAuthorRole:    return c.lastMessageAuthor;
@@ -125,6 +126,7 @@ QHash<int, QByteArray> ConversationListModel::roleNames() const
         {DescriptionRole,       "description"},
         {ArchivedRole,          "isArchived"},
         {ImportantRole,         "isImportant"},
+        {MutedUnreadRole,       "mutedUnread"},
     };
 }
 
@@ -383,7 +385,7 @@ void ConversationListModel::clearUnreadForToken(const QString &token)
     m_conversations[i].unreadMessages = 0;
     m_conversations[i].unreadMention = false;
     m_silencedUnread.remove(token);
-    emit dataChanged(index(i), index(i), {UnreadCountRole, UnreadMentionRole});
+    emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole});
     emit totalUnreadChanged();
 }
 
@@ -409,7 +411,7 @@ void ConversationListModel::markReadAt(const QString &token, int lastReadMessage
         emit totalUnreadChanged();
     }
     if (changed) {
-        emit dataChanged(index(i), index(i), {UnreadCountRole, UnreadMentionRole});
+        emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole});
     }
 }
 
@@ -492,7 +494,7 @@ void ConversationListModel::setNotificationLevel(int idx, int level)
             int i = indexOfToken(token);
             if (i < 0) return;
             m_conversations[i].notificationLevel = level;
-            emit dataChanged(index(i), index(i), {NotificationLevelRole, UnreadCountRole,
+            emit dataChanged(index(i), index(i), {NotificationLevelRole, UnreadCountRole, MutedUnreadRole,
                                                   UnreadMentionRole, UnreadMentionDirectRole});
             // Muting (or un-muting) changes what counts toward the totals.
             recountUnread();
@@ -503,6 +505,11 @@ int ConversationListModel::countedUnreadOf(const Conversation &c) const
 {
     return talq::toastgate::countedUnread(c.notificationLevel, c.unreadMessages, m_countMutedChats,
                                           silencedUnreadOf(c));
+}
+
+int ConversationListModel::mutedUnreadOf(const Conversation &c) const
+{
+    return qMax(0, c.unreadMessages - countedUnreadOf(c));
 }
 
 int ConversationListModel::silencedUnreadOf(const Conversation &c) const
@@ -543,7 +550,7 @@ void ConversationListModel::noteTopicLevelsChanged(const QString &token)
     m_silencedUnread.remove(token);          // worked out for the old set
     const int i = indexOfToken(token);
     if (i >= 0)
-        emit dataChanged(index(i), index(i), {UnreadCountRole, UnreadMentionRole, UnreadMentionDirectRole});
+        emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole, UnreadMentionDirectRole});
     recountUnread();
     reclassifySilenced();
 }
@@ -612,7 +619,7 @@ void ConversationListModel::reclassifySilenced()
                     const int i = guard->indexOfToken(token);
                     if (i >= 0)
                         emit guard->dataChanged(guard->index(i), guard->index(i),
-                                                {UnreadCountRole, UnreadMentionRole, UnreadMentionDirectRole});
+                                                {UnreadCountRole, MutedUnreadRole, UnreadMentionRole, UnreadMentionDirectRole});
                     guard->recountUnread();
                 };
                 const int n = talq::toastgate::silencedUnreadCount(page, me, wanted, topics, lastMsg);
@@ -654,7 +661,7 @@ void ConversationListModel::reclassifySilenced()
     if (dropped) {
         if (!m_conversations.isEmpty())
             emit dataChanged(index(0), index(m_conversations.size() - 1),
-                             {UnreadCountRole, UnreadMentionRole, UnreadMentionDirectRole});
+                             {UnreadCountRole, MutedUnreadRole, UnreadMentionRole, UnreadMentionDirectRole});
         recountUnread();
     }
 }
@@ -681,7 +688,7 @@ void ConversationListModel::setCountMutedChats(bool on)
     m_countMutedChats = on;
     if (!m_conversations.isEmpty())
         emit dataChanged(index(0), index(m_conversations.size() - 1),
-                         {UnreadCountRole, UnreadMentionRole, UnreadMentionDirectRole});
+                         {UnreadCountRole, MutedUnreadRole, UnreadMentionRole, UnreadMentionDirectRole});
     recountUnread();
     reclassifySilenced();    // off: the figures are needed again; on: they are dropped
 }

@@ -51,8 +51,8 @@ public:
     // (`threads`). False hides the submenu rather than offering a
     // control that would 404.
     void setThreadsCapable(bool c) { m_threadsCapable = c; }
-    // Whether a SILENCED topic (Never) still shows its unread number. Off by default, like a muted
-    // chat: they silenced it so as not to be told about it. The mark stays either way.
+    // Whether a SILENCED topic's (Never) unread number is in the unread colour (on) or the grey of
+    // a muted count (off, the default, as a muted chat's). The mark stays either way.
     void setCountMuted(bool on);
 
 private:

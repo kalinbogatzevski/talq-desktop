@@ -82,6 +82,14 @@ public:
     void setSelectedAudioInput(int idx);
     void setSelectedAudioOutput(int idx);
     void setSelectedVideoInput(int idx);
+    // A pick the user made in the call window. Unlike setSelected*(), it applies
+    // even when idx is already selected (emits selectedChanged and saves), so
+    // clicking the ticked device retries it and "System default" (-1) always
+    // forgets the saved device, which a later hotplug rescan would otherwise
+    // select again.
+    void pickAudioInput(int idx);
+    void pickAudioOutput(int idx);
+    void pickVideoInput(int idx);
 
     // Get selected device name for pipeline configuration
     QString selectedInputName() const;

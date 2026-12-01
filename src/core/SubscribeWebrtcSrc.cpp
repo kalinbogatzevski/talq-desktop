@@ -163,6 +163,37 @@ void logSdpKeys(const char *tag, const QString &sdp)
             qDebug().noquote() << "  [" << tag << "]" << l.left(90);
     }
 }
+
+// Points `sink` at the endpoint `cell` currently wants. Blocks until wasapi2's I/O thread
+// acknowledges the set (an INFINITE wait inside the element), so it runs only on a streaming
+// thread for a sink that is not open yet, or on GStreamer's pool thread for a live one, never
+// on the Qt main thread. GStreamer 1.28's wasapi2sink treats a "device" change while it is
+// open as a live switch: it builds the new WASAPI context in the background, swaps it in and
+// restarts streaming, so the pipeline keeps running (read in the 1.28.1 source, not tested).
+//
+// The pool runs tasks in parallel and in no fixed order, so two quick switches could land
+// last-pick-first. Each set therefore applies the id wanted when it RUNS, one set at a time:
+// whichever runs last applies the newest pick.
+void applyAudioOutput(SubscribeWebrtcSrc::AudioOutputCell &cell, GstElement *sink)
+{
+    if (!g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "device"))
+        return;   // the autoaudiosink fallback picks its own device
+    std::lock_guard<std::mutex> one(cell.applyMx);
+    QByteArray id;
+    {
+        std::lock_guard<std::mutex> lk(cell.wantedMx);
+        id = cell.wanted;
+    }
+    // NULL for the system default, explicitly: leaving the property alone would keep
+    // whatever endpoint the sink was on.
+    g_object_set(sink, "device", id.isEmpty() ? nullptr : id.constData(), nullptr);
+}
+
+bool isWasapi2Sink(GstElement *e)
+{
+    GstElementFactory *f = gst_element_get_factory(e);
+    return f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)), "wasapi2sink") == 0;
+}
 } // namespace
 
 SubscribeWebrtcSrc::SubscribeWebrtcSrc(const QString &remoteSessionId, QObject *parent)
@@ -184,7 +215,10 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
                                const QList<TurnServer> &turnServers,
                                const QString &audioOutputDeviceId)
 {
-    m_audioOutputDeviceId = audioOutputDeviceId;
+    {
+        std::lock_guard<std::mutex> lk(m_audioOutput->wantedMx);
+        m_audioOutput->wanted = audioOutputDeviceId.toUtf8();
+    }
 
     // Load the plugin (NOT instantiate) so the interface GType exists
     // before we build our signaller — webrtcsrc's `signaller` is
@@ -302,8 +336,30 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
                             .arg(QString::fromUtf8(sn),
                                  e ? QString::fromUtf8(e->message)
                                    : QStringLiteral("pipeline error"));
-            QMetaObject::invokeMethod(self, [g, m]() { if (g) emit g->error(m); },
-                                      Qt::QueuedConnection);
+            // The playback sink failing after a live device switch (the new endpoint would
+            // not open, say) gets its own signal, once per switch: error()'s handler ignores anything
+            // that is not a decoder fault, which would leave this peer silent. Only after a
+            // switch, so a subscriber rebuilt onto an endpoint that is simply gone cannot
+            // turn this into a loop. autoaudiosink posts from a child, hence the ancestor test.
+            bool outputFailed = false;
+            if (self->m_audioSwitched.load() && !self->m_audioFailureReported.load()) {
+                GstObject *from = GST_MESSAGE_SRC(msg);
+                std::lock_guard<std::mutex> lk(self->m_videoSinkMutex);
+                for (GstElement *s : self->m_audioSinks) {
+                    if (from && (from == GST_OBJECT(s) || gst_object_has_as_ancestor(from, GST_OBJECT(s)))) {
+                        outputFailed = true;
+                        break;
+                    }
+                }
+            }
+            if (outputFailed) {
+                self->m_audioFailureReported.store(true);
+                QMetaObject::invokeMethod(self, [g, m]() { if (g) emit g->audioOutputFailed(m); },
+                                          Qt::QueuedConnection);
+            } else {
+                QMetaObject::invokeMethod(self, [g, m]() { if (g) emit g->error(m); },
+                                          Qt::QueuedConnection);
+            }
             g_clear_error(&e); g_free(d);
         } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ELEMENT) {
             // `level` element on the playback chain posts the decoded remote
@@ -379,6 +435,51 @@ void SubscribeWebrtcSrc::stop()
     cleanup();
     m_running = false;
     qInfo() << "SubscribeWebrtcSrc: stopped";
+}
+
+bool SubscribeWebrtcSrc::setAudioOutputDevice(const QString &deviceId)
+{
+    {
+        std::lock_guard<std::mutex> lk(m_audioOutput->wantedMx);
+        m_audioOutput->wanted = deviceId.toUtf8();
+    }
+    // Snapshot the live sinks under the lock onPadAdded publishes them under. A pad that
+    // attaches after the snapshot applies the cell itself once it has published its sink,
+    // so it reads the id stored above either way.
+    std::vector<GstElement *> sinks;
+    {
+        std::lock_guard<std::mutex> lk(m_videoSinkMutex);
+        for (GstElement *s : m_audioSinks)
+            sinks.push_back(static_cast<GstElement *>(gst_object_ref(s)));
+    }
+    bool moved = false;
+    for (GstElement *s : sinks) {
+        if (isWasapi2Sink(s)) {
+            m_audioSwitched.store(true);
+            // Each switch may report its own failure: a second failed pick later in the
+            // call must not fall through to error(), which would leave this peer silent.
+            // Only a new switch re-arms it, so a failing endpoint cannot loop.
+            m_audioFailureReported.store(false);
+            // Off the Qt thread: the set waits for wasapi2's I/O thread. The task gets its
+            // own ref on the sink (gst_element_call_async) and on the cell, never `this`.
+            gst_element_call_async(s,
+                [](GstElement *el, gpointer user) {
+                    applyAudioOutput(**static_cast<std::shared_ptr<AudioOutputCell> *>(user), el);
+                },
+                new std::shared_ptr<AudioOutputCell>(m_audioOutput),
+                [](gpointer user) { delete static_cast<std::shared_ptr<AudioOutputCell> *>(user); });
+            moved = true;
+        } else {
+            qWarning() << "SubscribeWebrtcSrc: audio sink" << GST_OBJECT_NAME(s)
+                       << "cannot change device while playing; it stays on its current output";
+        }
+        gst_object_unref(s);
+    }
+    qInfo().nospace() << "SubscribeWebrtcSrc[" << m_remoteSessionId.left(8) << "]: audio output -> "
+                      << (deviceId.isEmpty() ? QStringLiteral("<default>") : deviceId)
+                      << (moved ? " (moving the live sink)"
+                                : sinks.empty() ? " (no audio yet; the next audio pad opens it)" : "");
+    return moved;
 }
 
 void SubscribeWebrtcSrc::setFarEndAppsrc(GstElement *appsrc)
@@ -712,15 +813,19 @@ void SubscribeWebrtcSrc::cleanup()
     // (b) the teardown race where onPadAdded could gst_bin_add_many(GST_BIN(null)) →
     // crash, or orphan its appsink ref → leak.
     GstElement *vsink = nullptr, *pipe = nullptr;
+    std::vector<GstElement *> asinks;
     {
         std::lock_guard<std::mutex> lk(m_videoSinkMutex);
         vsink = m_videoAppsink; m_videoAppsink = nullptr;
         pipe  = m_pipeline;     m_pipeline     = nullptr;
+        asinks.swap(m_audioSinks);
     }
     if (vsink) {
         g_signal_handlers_disconnect_by_data(vsink, this);
         gst_object_unref(vsink);   // drop the ref taken in onPadAdded
     }
+    for (GstElement *s : asinks)
+        gst_object_unref(s);       // the pipeline still owns them; a pending device set holds its own ref
     if (m_aecPlayoutSink) g_signal_handlers_disconnect_by_data(m_aecPlayoutSink, this); // AEC single-pipeline
     if (m_signaller)    g_signal_handlers_disconnect_by_data(m_signaller, this);
     m_webrtcbin = nullptr;  // webrtcsrc-owned; not unref'd
@@ -1205,8 +1310,6 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
         gst_object_unref(cs);
         qInfo() << "SubscribeWebrtcSrc: video pad linked (decoded)";
     } else if (isAudio) {
-        // Plain read: set on the Qt thread before start() (published by the PLAYING
-        // transition); a rebuild re-point only happens later, mid-call.
         // 0.52.4 — audio playout ALWAYS uses a per-subscriber wasapi2sink (built
         // below). The 0.51.x "single-clock AEC" design sent ALL remote playout
         // THROUGH the publisher's shared far-end mixer + one wasapi2sink, so any
@@ -1228,10 +1331,6 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
             if (conv) gst_object_unref(conv); if (res) gst_object_unref(res);
             if (sink) gst_object_unref(sink); return;
         }
-        if (!self->m_audioOutputDeviceId.isEmpty())
-            g_object_set(sink, "device",
-                         self->m_audioOutputDeviceId.toUtf8().constData(), nullptr);
-
         // Playback chain (proven): conv → res → [level] → wasapi2sink.
         // The `level` element measures the decoded remote audio and posts peak
         // messages on the bus → this peer's VU meter in the call UI (the remote
@@ -1246,9 +1345,11 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
         // 0.52.17 — attach into the pipeline under the lock, re-checking m_shuttingDown
         // + snapshotting m_pipeline so a concurrent hangup teardown (cleanup nulls
         // m_pipeline under the SAME lock) can't make gst_bin_add_many see a null bin
-        // (crash). Same guard as the video pad above; the audio chain stores no ref'd
-        // member, so on a lost race we just free the elements we created.
+        // (crash). Same guard as the video pad above, and the sink ref is published the
+        // same way (m_audioSinks, for setAudioOutputDevice); on a lost race we just free
+        // the elements we created.
         bool attached = false;
+        std::shared_ptr<AudioOutputCell> outputCell;
         {
             std::lock_guard<std::mutex> lk(self->m_videoSinkMutex);
             if (!self->m_shuttingDown.load() && self->m_pipeline) {
@@ -1259,6 +1360,11 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
                     gst_bin_add_many(GST_BIN(self->m_pipeline), conv, res, sink, nullptr);
                     gst_element_link_many(conv, res, sink, nullptr);
                 }
+                self->m_audioSinks.push_back(static_cast<GstElement*>(gst_object_ref(sink)));
+                // Once the lock is released cleanup() can run and the subscriber be
+                // deleted: it does not wait for this streaming thread. So the cell is
+                // copied here, and nothing below touches `self` again.
+                outputCell = self->m_audioOutput;
                 attached = true;
             }
         }
@@ -1267,6 +1373,10 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
             if (lvl) gst_object_unref(lvl);
             return;
         }
+        // The output endpoint, set before the sink opens. Done AFTER publishing the sink
+        // above and reading the wanted id at this moment, so a setAudioOutputDevice racing
+        // this pad either reaches the sink itself or has already stored the id read here.
+        applyAudioOutput(*outputCell, sink);
         if (lvl) gst_element_sync_state_with_parent(lvl);
         gst_element_sync_state_with_parent(conv);
         gst_element_sync_state_with_parent(res);

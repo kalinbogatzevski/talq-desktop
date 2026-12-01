@@ -27,6 +27,12 @@ struct Palette {
     // there is nothing to fix and no reason to churn their look); only Paper
     // is re-derived, where the dark-tuned values were unreadable.
     const char *mention, *link, *codeBg;
+    // The grey fill of a muted unread count (mutedBadge). Its ink is textPrimary on all four
+    // (inkOn: 4.7:1 or better), and the fill stands 2.1:1 or more off every sidebar ground
+    // (bgSidebar, bgHover, bgSelected) and off the amber and danger counts. On Paper it is as
+    // light as the teal count (1.3:1): there the two differ by hue AND by ink, light on the teal,
+    // dark on the grey.
+    const char *mutedFill;
 };
 // Ported verbatim from the approved mockup (mockups/talq-redesign.html).
 // AA sweep 2026-08-18. PRODUCT.md commits to WCAG AA "across every theme" and
@@ -58,17 +64,20 @@ const Palette kEmber{
     "#221c16","#1d1813","#281f18","#322820","#382c1f","#2b221a","#3a3027",
     "#f6f1e8","#b4ab9c","#a1988b",
     "#1ac2af","#18312d","#f3a948","#ec8a64","#5fce72","#0e1817", 13,
-    "#14b8a6","#62a3d1","#16110d"};
+    "#14b8a6","#62a3d1","#16110d",
+    "#6e675e"};
 const Palette kWarm{
     "#241d15","#1f1812","#2c2318","#382c1d","#3f311e","#2e2418","#43372a",
     "#f7f1e6","#bcae99","#a99e8b",
     "#1ecdb6","#17332d","#f6ad3e","#f08a62","#61d36f","#0e1817", 18,
-    "#14b8a6","#62a3d1","#17120c"};
+    "#14b8a6","#62a3d1","#17120c",
+    "#70695d"};
 const Palette kVivid{
     "#271d12","#211810","#312517","#3d2e1b","#46341d","#342711","#4b3a23",
     "#fcf5e7","#c8b89a","#afa38a",
     "#21e3c8","#133630","#ffb84a","#ff9163","#66dd76","#06201c", 28,
-    "#14b8a6","#62a3d1","#19120a"};
+    "#14b8a6","#62a3d1","#19120a",
+    "#746c60"};
 // Paper's three are re-derived, not inherited: measured against BOTH bubble
 // fills this theme actually paints (bgSurface #fffdf5 for a peer's bubble,
 // bgMessageOwn #d7ece6 for your own), the dark values scored 2.02-2.85:1 and
@@ -88,7 +97,8 @@ const Palette kPaper{
     "#fbf6ed","#f3eddf","#efe8d8","#fffdf5","#e9e0cd","#efe8d8","#e1d8c4",
     "#1a1613","#5f5a52","#666055",
     "#0d9488","#d7ece6","#855615","#9e462d","#296d33","#fffdf5", 14,
-    "#0c6a5f","#1d5f8a","#ece2cd"};
+    "#0c6a5f","#1d5f8a","#ece2cd",
+    "#9f988c"};
 
 const Palette &paletteFor(PainterTheme::Theme t) {
     switch (t) {
@@ -174,6 +184,7 @@ PainterTheme::PainterTheme(Theme t, qreal fontScale)
 
     accent      = QColor(p.teal);
     unreadBadge = QColor(p.teal);
+    mutedBadge  = QColor(p.mutedFill);
     controlInk  = QColor(p.tealInk);
     amber       = QColor(p.amber);
     online      = QColor(p.green);

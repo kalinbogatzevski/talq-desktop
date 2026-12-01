@@ -39,6 +39,10 @@ struct ConversationLayout {
     bool unreadMention = false;
     // Direct @you, not @all. Drives badge severity.
     bool unreadMentionDirect = false;
+    // The muted part of the unread (a chat on Never, its topics on Never): the grey count beside
+    // the coloured one. unreadCount stays the coloured number: bold name, accent time, the Unread
+    // filter and "unread first" go by it alone.
+    int mutedCount = 0;
     bool isArchived = false;
     bool isFavorite = false;
     qint64 lastActivity = 0;
@@ -333,6 +337,8 @@ private:
     void paintAvatar(QPainter *p, const ConversationLayout &cl, const QRectF &rect);
     void paintUnreadBadge(QPainter *p, int count, bool mention, bool directMention,
                           const QRectF &badgeArea);
+    void paintMutedBadge(QPainter *p, int count, const QRectF &badgeArea);
+    void paintCountPill(QPainter *p, int count, const QColor &fill, const QRectF &badgeArea);
     void paintScrollbar(QPainter *p);
 
     // ── Avatar loading ──

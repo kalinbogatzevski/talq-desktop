@@ -12,6 +12,28 @@
 #include <QUrl>
 #include <thread>
 
+// Points `sink` at the endpoint `cell` currently wants (empty = an explicit NULL, the
+// system default; leaving the property alone would keep the old endpoint). Same as the
+// helper in SubscribeWebrtcSrc.cpp: the set blocks until wasapi2's I/O thread acknowledges
+// it, so it never runs on the Qt main thread, and it applies the id wanted when it RUNS,
+// one set at a time, so pool tasks running out of order still end on the newest pick.
+static void applyAudioOutput(SubscribePipeline::AudioOutputCell &cell, GstElement *sink)
+{
+    std::lock_guard<std::mutex> one(cell.applyMx);
+    QByteArray id;
+    {
+        std::lock_guard<std::mutex> lk(cell.wantedMx);
+        id = cell.wanted;
+    }
+    g_object_set(sink, "device", id.isEmpty() ? nullptr : id.constData(), nullptr);
+}
+
+static bool isWasapi2Sink(GstElement *e)
+{
+    GstElementFactory *f = gst_element_get_factory(e);
+    return f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)), "wasapi2sink") == 0;
+}
+
 SubscribePipeline::SubscribePipeline(const QString &remoteSessionId, QObject *parent)
     : QObject(parent)
     , m_remoteSessionId(remoteSessionId)
@@ -28,7 +50,10 @@ bool SubscribePipeline::start(const QString &stunServer, const QList<TurnServer>
                               const QString &audioOutputDeviceId)
 {
     if (m_running) return false;
-    m_audioOutputDeviceId = audioOutputDeviceId;
+    {
+        std::lock_guard<std::mutex> lk(m_audioOutput->wantedMx);
+        m_audioOutput->wanted = audioOutputDeviceId.toUtf8();
+    }
 
     m_pipeline = gst_pipeline_new(nullptr);
     m_webrtcbin = gst_element_factory_make("webrtcbin", nullptr);
@@ -154,6 +179,37 @@ void SubscribePipeline::stop()
     qDebug() << "SubscribePipeline: stopped";
 }
 
+bool SubscribePipeline::setAudioOutputDevice(const QString &deviceId)
+{
+    {
+        std::lock_guard<std::mutex> lk(m_audioOutput->wantedMx);
+        m_audioOutput->wanted = deviceId.toUtf8();
+    }
+    // createAudioChain publishes its sink before applying the cell, so a chain built after
+    // this snapshot reads the id stored above.
+    GstElement *sink = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(m_audioSinkMutex);
+        if (m_audioSink) sink = static_cast<GstElement *>(gst_object_ref(m_audioSink));
+    }
+    if (!sink) return false;
+    const bool live = isWasapi2Sink(sink);
+    if (live) {
+        // Off the Qt thread; the task holds its own refs on the sink and the cell.
+        gst_element_call_async(sink,
+            [](GstElement *el, gpointer user) {
+                applyAudioOutput(**static_cast<std::shared_ptr<AudioOutputCell> *>(user), el);
+            },
+            new std::shared_ptr<AudioOutputCell>(m_audioOutput),
+            [](gpointer user) { delete static_cast<std::shared_ptr<AudioOutputCell> *>(user); });
+    } else {
+        qWarning() << "SubscribePipeline: audio sink" << GST_OBJECT_NAME(sink)
+                   << "cannot change device while playing; it stays on its current output";
+    }
+    gst_object_unref(sink);
+    return live;
+}
+
 void SubscribePipeline::cleanup()
 {
     qDebug() << "SubscribePipeline::cleanup() — begin, pipeline=" << (void*)m_pipeline;
@@ -175,6 +231,11 @@ void SubscribePipeline::cleanup()
         qDebug() << "SubscribePipeline::cleanup() — pipeline freed";
     }
     m_webrtcbin = nullptr;
+    {
+        // The pipeline is NULL by now, so no streaming thread can publish a sink after this.
+        std::lock_guard<std::mutex> lk(m_audioSinkMutex);
+        if (m_audioSink) { gst_object_unref(m_audioSink); m_audioSink = nullptr; }
+    }
     m_videoAppsink = nullptr;
     m_videoConvert = nullptr;
     m_videoDecode = nullptr;
@@ -381,28 +442,33 @@ void SubscribePipeline::createAudioChain(GstPad *pad)
     GstElement *resample = gst_element_factory_make("audioresample", nullptr);
 
     // Try WASAPI2 sink first (best Windows audio), then wasapisink, then autoaudiosink
+    // The wasapi2sink's device is applied once the sink is published (below), so a
+    // setAudioOutputDevice racing this chain cannot be lost; the older sinks keep their
+    // build-time set (they cannot switch live anyway).
+    QByteArray deviceId;
+    {
+        std::lock_guard<std::mutex> lk(m_audioOutput->wantedMx);
+        deviceId = m_audioOutput->wanted;
+    }
     GstElement *sink = nullptr;
     sink = gst_element_factory_make("wasapi2sink", nullptr);
-    if (sink) {
+    if (sink)
         qDebug() << "SubscribePipeline: audio sink: wasapi2sink";
-        if (!m_audioOutputDeviceId.isEmpty())
-            g_object_set(sink, "device", m_audioOutputDeviceId.toUtf8().constData(), nullptr);
-    }
     if (!sink) {
         sink = gst_element_factory_make("wasapisink", nullptr);
         if (sink) {
             qDebug() << "SubscribePipeline: audio sink: wasapisink";
             g_object_set(sink, "low-latency", FALSE, nullptr);
-            if (!m_audioOutputDeviceId.isEmpty())
-                g_object_set(sink, "device", m_audioOutputDeviceId.toUtf8().constData(), nullptr);
+            if (!deviceId.isEmpty())
+                g_object_set(sink, "device", deviceId.constData(), nullptr);
         }
     }
     if (!sink) {
         sink = gst_element_factory_make("directsoundsink", nullptr);
         if (sink) {
             qDebug() << "SubscribePipeline: audio sink: directsoundsink";
-            if (!m_audioOutputDeviceId.isEmpty())
-                g_object_set(sink, "device", m_audioOutputDeviceId.toUtf8().constData(), nullptr);
+            if (!deviceId.isEmpty())
+                g_object_set(sink, "device", deviceId.constData(), nullptr);
         }
     }
     if (!sink) {
@@ -451,6 +517,13 @@ void SubscribePipeline::createAudioChain(GstPad *pad)
         gst_bin_add_many(GST_BIN(m_pipeline), depay, dec, convert, resample, sink, nullptr);
         gst_element_link_many(depay, dec, convert, resample, sink, nullptr);
     }
+    {
+        std::lock_guard<std::mutex> lk(m_audioSinkMutex);
+        if (m_audioSink) gst_object_unref(m_audioSink);
+        m_audioSink = static_cast<GstElement *>(gst_object_ref(sink));
+    }
+    if (isWasapi2Sink(sink))
+        applyAudioOutput(*m_audioOutput, sink);   // after publishing: reads the newest id
     gst_element_sync_state_with_parent(depay);
     gst_element_sync_state_with_parent(dec);
     if (haveLoudness) {

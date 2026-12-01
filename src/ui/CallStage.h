@@ -52,7 +52,8 @@ signals:
     // #20 — right-click on the Background chip jumps to Settings →
     // Audio & Video where the full picker + blur slider + image
     // browser live. The window owns the dialog (MainWindow), so this
-    // signal asks it to open Settings to the right tab.
+    // signal asks it to open Settings to the right tab. The device
+    // menus' "Audio and video settings…" entry reuses it (same tab).
     void requestOpenBackgroundSettings();
 
 protected:
@@ -166,6 +167,11 @@ private:
     // does a live re-share at the new cap. The picker dialog still owns
     // the pre-share initial pick.
     void showScreenShareQualityMenu(const QPoint &globalPos);
+    // #155 — the in-call device menu behind a caret cell ("mic-dev": microphone
+    // + speaker, "cam-dev": camera). A pick goes through MediaDeviceManager's
+    // user-pick entry points and CallManager applies it to the live call. The
+    // speaker list ticks the endpoint the call plays on now, not the saved pick.
+    void showDeviceMenu(const QString &caretId);
     bool reducedMotion() const;
     QImage avatarDisc(const QString &id, const QString &name, int size, const PainterTheme &th) const;
 

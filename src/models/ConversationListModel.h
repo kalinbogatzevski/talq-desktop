@@ -70,6 +70,10 @@ public:
         DescriptionRole,   // room description, so the info dialog can round-trip it
         ArchivedRole,      // out of the default list, but still joined
         ImportantRole,     // keeps notifying even while archived
+        // The muted part of the server's unread number: all of it for a chat on Never, else what
+        // is in its topics on Never. Drawn as a grey count beside UnreadCountRole's; the two add
+        // up to the server's number. 0 while muted chats and topics are counted.
+        MutedUnreadRole,
     };
 
     explicit ConversationListModel(ApiClient *api, QObject *parent = nullptr);
@@ -275,6 +279,8 @@ private:
     void reclassifySilenced();
     // The unread number SHOWN for a room: 0 for a muted chat unless muted chats count.
     int countedUnreadOf(const Conversation &c) const;
+    // What the server counts and countedUnreadOf leaves out (MutedUnreadRole).
+    int mutedUnreadOf(const Conversation &c) const;
     // Recompute m_totalUnread (and tell the views) after a change that alters what counts.
     void recountUnread();
 };

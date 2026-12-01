@@ -136,6 +136,26 @@ public:
     // runs (video + receive intact); the surface shows a "microphone
     // unavailable" banner instead of pretending the mic is live.
     bool isMicUnavailable() const { return m_micUnavailable; }
+    // The device lists and the current pick, for the call window's device
+    // menus. A pick goes through MediaDeviceManager (pick*() from the call
+    // window, setSelected*() from Settings); CallManager applies it to a live
+    // call itself (see applyDeviceSelection), so both places switch devices
+    // the same way.
+    MediaDeviceManager *deviceManager() const { return m_deviceManager; }
+    // #155 -- true while a mic or camera pick rebuilds the publisher: set when
+    // applyDeviceSelection() enters Reconnecting for it, cleared when the call
+    // is Active again or ends. It only flips together with a state change, so
+    // stateChanged() is its change signal.
+    bool isSwitchingDevice() const { return m_switchingDevice; }
+    // The output endpoint the call's pipelines play on now (empty = system
+    // default). After a failed switch that is the default, while the saved
+    // pick still names the endpoint that failed.
+    QString liveOutputId() const;
+    // An endpoint that failed to open after a switch in this call (empty =
+    // none). applyDeviceSelection() does not try it again on its own.
+    QString failedOutputId() const { return m_failedOutputId; }
+    // Forget failedOutputId(), so the next pick of that endpoint is tried again.
+    void retryFailedOutput();
     // 0.52.5 — non-empty while our OWN camera SEND quality is degraded for a
     // reason the user should see (software encoding, or shed to the 480p floor
     // under load). Drives a persistent amber chip on the call surface. A Capable
@@ -398,6 +418,8 @@ private slots:
     void onOfferReceived(const QString &fromSessionId, const QString &sdp, const QString &sid);
     void onAnswerReceived(const QString &fromSessionId, const QString &sdp);
     void onAudioLevelUpdated(double level);
+    // #155 -- MediaDeviceManager::selectedChanged. Only arms m_deviceSwitchTimer.
+    void onDeviceSelectionChanged();
 
 private:
     // Set from PublishPipeline::mediaPathResolved once ICE settles, and RESET
@@ -1036,6 +1058,32 @@ private:
     QTimer m_shareConfirmTimer;
     bool m_shareConfirmArmed = false;
     QTimer m_cameraApplyTimer;   // D3 — coalesce fast camera-toggle mashing
+    // #155 -- switching microphone, speaker or camera during a call. A pick
+    // (call-window menu, Settings, or a hotplug re-applying the saved pick) arms
+    // this timer; applyDeviceSelection() then compares the selection with what
+    // the live call was built with, so only the device that really changed
+    // moves, a burst of picks collapses into the last one, and a rescan that
+    // lands on the same device costs nothing. Re-armed on every entry to
+    // Active, so a pick made while ringing, connecting or mid-rebuild still
+    // lands once the call is up.
+    QTimer m_deviceSwitchTimer;
+    void applyDeviceSelection();
+    // The camera the selection opens, by display name: the list is merged by
+    // name, and an index moves when a hotplug reorders it. "System default" is
+    // one fixed key, whatever camera the rescanned list puts first.
+    QString selectedCameraKey() const;
+    // The output endpoint a pipeline built during the call plays on (or uses
+    // as the echo reference): the one every running pipeline already uses,
+    // not the newest pick. A pick still waiting on the timer then moves them
+    // all at once, so playback can never split from the echo reference.
+    QString outputDeviceForNewPipeline();
+    QString m_liveMicId;                 // mic id the live publisher was started with
+    QString m_liveCameraKey;             // camera the live publisher opens (selectedCameraKey())
+    bool    m_liveCameraOpened = false;  // camera wanted on during this publisher's life
+    QString m_liveOutputId;              // output endpoint of every running pipeline
+    bool    m_liveOutputKnown = false;   // m_liveOutputId is set for this call
+    QString m_failedOutputId;            // an endpoint that failed to open after a switch, this call
+    bool    m_switchingDevice = false;   // isSwitchingDevice()
     // #81 -- intent watchdog. Armed when the user turns the camera ON; if no
     // self-frame arrives before it fires, the enable silently no-op'd (e.g.
     // enableCamera() early-returned on a stale m_cameraEnabled with the source

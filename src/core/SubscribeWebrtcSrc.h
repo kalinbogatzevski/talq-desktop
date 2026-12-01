@@ -20,6 +20,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include <gst/gst.h>
 #include <gst/webrtc/webrtc.h>
 #include <gst/app/gstappsink.h>
@@ -38,6 +39,21 @@ public:
     bool start(const QString &stunServer, const QList<TurnServer> &turnServers,
                const QString &audioOutputDeviceId = {});
     void stop();
+
+    // Move this peer's audio playback to another output endpoint without tearing the subscription down.
+    // Empty = the system default. Returns false when no audio sink is live yet (the next audio pad then opens deviceId).
+    // Also false when the live sink cannot switch in place (not a wasapi2sink): it plays on where it is.
+    bool setAudioOutputDevice(const QString &deviceId);
+
+    // Where this peer's audio should play, shared with the GStreamer pool-thread task that
+    // moves a live sink. That task holds its own shared_ptr and never touches `this`, so a
+    // teardown that overtakes it is harmless. Public only so the .cpp's file-scope helper
+    // can name it.
+    struct AudioOutputCell {
+        std::mutex wantedMx;   // guards `wanted`; never held while calling into a sink
+        QByteArray wanted;     // WASAPI endpoint id; empty = the system default
+        std::mutex applyMx;    // one device set at a time (applyAudioOutput in the .cpp)
+    };
 
     // 0.51.x AEC single-pipeline fix: when set BEFORE start(), the decoded audio
     // branch pushes 48k/S16LE/mono into THIS external appsrc (the publisher
@@ -132,6 +148,12 @@ signals:
     // fed by the publisher's level element, did).
     void audioLevelUpdated(double level);
     void error(const QString &message);
+    // The playback sink failed AFTER setAudioOutputDevice moved it: most likely the new
+    // endpoint would not open, and this peer is now silent until something re-points it
+    // (setAudioOutputDevice again, e.g. back to the default) or rebuilds the subscriber.
+    // Emitted at most once per switch and INSTEAD of error(), whose handler only
+    // acts on decoder faults; any other sink error still goes to error() as before.
+    void audioOutputFailed(const QString &message);
     void sessionEnded();   // SFU ended this feed; CallManager re-subscribes
 
 private:
@@ -193,9 +215,17 @@ private:
     // that borrowed-pointer UAF faulted in libgobject on hangup (the 0.52.16
     // deleteLater() fix was downstream of this and didn't cover it).
     GstElement *m_videoAppsink = nullptr;
+    // The audio playback sink(s) onPadAdded built, each with OUR ref, published and
+    // cleared under m_videoSinkMutex exactly like m_videoAppsink. Kept so
+    // setAudioOutputDevice can move a live sink to another endpoint, and so the bus
+    // watch can tell a playback-device error from any other. Normally one.
+    std::vector<GstElement *> m_audioSinks;
+    std::shared_ptr<AudioOutputCell> m_audioOutput{std::make_shared<AudioOutputCell>()};
+    std::atomic<bool> m_audioSwitched{false};        // setAudioOutputDevice moved a live sink
+    std::atomic<bool> m_audioFailureReported{false}; // audioOutputFailed already emitted for the latest switch
     // Serializes onPadAdded's pad-attach (the gst_bin_add_many into m_pipeline + the
-    // m_videoAppsink ref-store, video AND audio) against cleanup's snapshot+null of
-    // m_videoAppsink and m_pipeline. Held by both sides so a streaming-thread pad-add
+    // m_videoAppsink / m_audioSinks ref-store, video AND audio) against cleanup's
+    // snapshot+null of those and m_pipeline. Held by both sides so a streaming-thread pad-add
     // can't attach into / ref past a pipeline the main thread is tearing down.
     std::mutex  m_videoSinkMutex;
     // Set true at the very top of cleanup(); onPadAdded bails immediately if set, so a
@@ -277,7 +307,6 @@ private:
     // m_outboundPacketsSent cell.
     std::shared_ptr<InboundStatsCell> m_inboundStats{std::make_shared<InboundStatsCell>()};
     QString m_videoCodec;
-    QString m_audioOutputDeviceId;
     bool m_running = false;
     bool m_offerDelivered = false;     // session-started+session-description emitted
     bool m_webrtcStarted = false;      // webrtcsrc emitted "start" on the signaller

@@ -22,7 +22,8 @@
 
 namespace {
 struct Pal {
-    QString accent, onAccent, barBg, chipBg, border, ink, inkDim, hoverBg, accentSoft, accentSoftInk, unreadBadge, badgeInk;
+    QString accent, onAccent, barBg, chipBg, border, ink, inkDim, hoverBg, accentSoft, accentSoftInk, unreadBadge, badgeInk,
+            mutedBadge, mutedBadgeInk;
 };
 // bug 10 — source chip colors DIRECTLY from PainterTheme tokens (the single
 // source of truth every other chrome widget uses), NOT from the QApplication
@@ -52,7 +53,9 @@ Pal pal(PainterTheme::Theme t)
              n(th.accentSoft),     // calm selected tint — now a PainterTheme token
              n(th.accentSoftInk),  // and the ink that actually reads on it
              n(th.unreadBadge),    // unread-badge fill, same token as SidebarPainter
-             n(th.inkOn(th.unreadBadge)) };  // its ink: scored per theme, as the sidebar badge
+             n(th.inkOn(th.unreadBadge)),   // its ink: scored per theme, as the sidebar badge
+             n(th.mutedBadge),              // a muted topic's count: the sidebar's grey count
+             n(th.inkOn(th.mutedBadge)) };
 }
 
 // The mark of a topic whose notifications are off: a bell with a slash through it,
@@ -223,8 +226,10 @@ QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
     const bool silenced     = threadId > 0 && notifLevel == 3;
     const bool mentionsOnly = threadId > 0 && notifLevel == 2;
     const bool marked       = silenced || mentionsOnly;
-    // A silenced topic shows no number unless muted topics are counted (the mark says it is silenced).
-    const bool showCount    = hasUnread && (!silenced || m_countMuted);
+    // Every topic with unread shows its number. A silenced one's is grey, as the sidebar's
+    // muted count, unless muted topics are counted: then it is the unread colour.
+    const bool showCount    = hasUnread;
+    const bool greyCount    = silenced && !m_countMuted;
 
     // The unread count lives INSIDE the chip, after the title: one object per
     // topic, so the count can never be read as belonging to the neighbouring
@@ -406,15 +411,14 @@ QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
     badge->setFont(badgeFont);
     badge->setAlignment(Qt::AlignCenter);
     badge->setFixedSize(badgeW, PainterTheme::badgeHeight);
-    // A silenced topic's count is an OUTLINE in the quiet ink, not the filled
-    // unread pill: the number is still there, it just does not call for you.
-    badge->setStyleSheet(silenced
-        ? QStringLiteral("QLabel { background: transparent; color: %1; border: 1px solid %1;"
-                         " border-radius: %2px; }")
-              .arg(c.inkDim).arg(PainterTheme::badgeHeight / 2)
-        : QStringLiteral("QLabel { background: %1; color: %2; border-radius: %3px; }")
-              .arg(c.unreadBadge, c.badgeInk).arg(PainterTheme::badgeHeight / 2));
-    badge->setAccessibleName(tr("%n unread", nullptr, unreadCount));
+    // A silenced topic's count is the grey pill: the number is there, it just does
+    // not call for you.
+    badge->setStyleSheet(QStringLiteral("QLabel { background: %1; color: %2; border-radius: %3px; }")
+              .arg(greyCount ? c.mutedBadge : c.unreadBadge,
+                   greyCount ? c.mutedBadgeInk : c.badgeInk)
+              .arg(PainterTheme::badgeHeight / 2));
+    badge->setAccessibleName(greyCount ? tr("%n unread, muted", nullptr, unreadCount)
+                                       : tr("%n unread", nullptr, unreadCount));
 
     auto *inner = new QHBoxLayout(b);
     inner->setContentsMargins(0, 0, kCountInset, 0);

@@ -520,6 +520,8 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
     // now that the device set changed — a camera that comes back auto-resumes
     // instead of staying dark. We deliberately do NOT auto-SWITCH the active
     // device on a new plug (the usual call-app behaviour: make it available, don't yank).
+    // #155: the exception is the device the user picked: unplugged, the call moves
+    // to the system default; plugged back in, to that device (applyDeviceSelection).
     if (m_deviceManager) {
         connect(m_deviceManager, &MediaDeviceManager::devicesChanged, this, [this]() {
             if ((m_state == Active || m_state == Connecting)
@@ -532,6 +534,21 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
             }
         });
     }
+
+    // #155 -- in-call device switching (see applyDeviceSelection). 300 ms
+    // collapses a burst of picks (arrowing through a menu, a rescan
+    // re-applying several devices) into one switch.
+    m_deviceSwitchTimer.setSingleShot(true);
+    m_deviceSwitchTimer.setInterval(300);
+    connect(&m_deviceSwitchTimer, &QTimer::timeout, this, &CallManager::applyDeviceSelection);
+    if (m_deviceManager)
+        connect(m_deviceManager, &MediaDeviceManager::selectedChanged,
+                this, &CallManager::onDeviceSelectionChanged);
+    // A mic or camera switch waits while signaling is down (the rebuilt
+    // publisher's offer would be dropped); look again once it is back.
+    connect(m_signaling, &SignalingClient::connectedChanged, this, [this]() {
+        if (m_signaling->isConnected() && !callTornDown()) m_deviceSwitchTimer.start();
+    });
 
     // HPB participant events
     connect(m_signaling, &SignalingClient::participantJoinedCall,
@@ -1106,7 +1123,10 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
             qDebug() << "CallManager: starting screen subscriber, STUN:" << m_stunServer;
             // A retry after ICE failed never narrows its TURN hosts (see the
             // camera subscriber's start).
-            if (!sub->start(m_stunServer, effectiveTurnServers(m_screenSubFailRetries.value(from) > 0))) {
+            // Same output endpoint as the camera subscribers (#155): a share can
+            // carry audio, and a speaker switch must move it with the rest.
+            if (!sub->start(m_stunServer, effectiveTurnServers(m_screenSubFailRetries.value(from) > 0),
+                            outputDeviceForNewPipeline())) {
                 qWarning() << "CallManager: failed to start screen subscriber pipeline";
                 m_screenSubscribers.remove(from);
                 sub->deleteLater();
@@ -2002,6 +2022,10 @@ void CallManager::setState(CallState newState)
 {
     if (m_state == newState) return;
     m_state = newState;
+    // #155 -- a device switch's Reconnecting ends with any other state (Active
+    // again, or the call ending). Cleared before stateChanged below, which the
+    // UI also reads isSwitchingDevice() on.
+    if (newState != Reconnecting) m_switchingDevice = false;
     // Idle HPB re-homing must never move signaling under a ringing, connecting,
     // live or reconnecting call (SignalingClient::setCallBusy). This is the one
     // place m_state changes, so the flag cannot drift from it.
@@ -2040,6 +2064,10 @@ void CallManager::setState(CallState newState)
         if (!m_callElapsed.isValid()) m_callElapsed.start();
         updateCallStats();
         m_statsTimer.start();
+        // #155 -- a device picked while ringing, connecting or mid-rebuild could
+        // not rebuild the publisher then; check again now (a no-op when the
+        // live call already matches the selection).
+        m_deviceSwitchTimer.start();
         // Late fallback only: the camera is now enabled immediately when the
         // publish pipeline starts (see joinCallOnServer). This re-checks in
         // case it wasn't on yet; isCameraOn() prevents a double-enable.
@@ -2752,8 +2780,7 @@ bool CallManager::buildAndStartPublisher()
         s.endGroup();
         if (aecWanted) {
             m_publishPipeline->setEchoCancellation(true);
-            m_publishPipeline->setFarEndOutputDevice(
-                m_deviceManager ? m_deviceManager->selectedOutputDeviceId() : QString());
+            m_publishPipeline->setFarEndOutputDevice(outputDeviceForNewPipeline());
             qInfo() << "CallManager: AEC enabled — inline webrtcechoprobe in the publisher pipeline";
         } else {
             // ⚠ SAY IT LOUDLY. This branch used to be silent, so a machine with
@@ -2791,9 +2818,13 @@ bool CallManager::buildAndStartPublisher()
     // the mic came back.
     const bool micWasUnavailable = m_micUnavailable;
     m_micUnavailable = false;
+    // #155 -- what this publisher is built with, so a later pick can tell
+    // whether the mic or the camera really changed (applyDeviceSelection).
+    m_liveMicId = m_deviceManager ? m_deviceManager->selectedInputDeviceId() : QString();
+    m_liveCameraKey = selectedCameraKey();
+    m_liveCameraOpened = m_cameraOn;
     if (!m_publishPipeline->start(m_stunServer, effectiveTurnServers(),
-        m_deviceManager ? m_deviceManager->selectedInputDeviceId() : QString(),
-        m_withVideo, videoDeviceIndex(), preferHd1080())) {
+        m_liveMicId, m_withVideo, videoDeviceIndex(), preferHd1080())) {
         qWarning() << "CallManager: failed to start publish pipeline";
         m_micUnavailable = micWasUnavailable;   // the build told us nothing about the mic
         return false;
@@ -3732,6 +3763,10 @@ void CallManager::toggleCamera() {
     // PublishPipeline::cameraError path re-raises the flag. Also give it a
     // fresh grace-retry budget, same as a brand-new call.
     if (m_cameraOn) { m_cameraUnavailable = false; m_cameraGraceRetries = 0; }
+    // #155 -- the live publisher may now build its camera source, which keeps
+    // its device for the publisher's whole life: a later camera pick needs a
+    // rebuild (applyDeviceSelection).
+    if (m_cameraOn) m_liveCameraOpened = true;
     emit cameraChanged();   // UI button reflects the intent immediately
 
     // D3 — COALESCE the actual device enable/disable. Fast mute-mashing (a tester
@@ -3765,6 +3800,151 @@ void CallManager::applyCameraState() {
     // media apply so peers see only the final state, not every intermediate flip).
     broadcastMediaState("video", m_cameraOn);
     updateCallFlags();
+}
+
+// #155 -- MediaDeviceManager::selectedChanged. The setters emit it BEFORE they
+// save the pick and before the new camera's capture mode is resolved, so
+// nothing is read here: the timer runs applyDeviceSelection() once the burst,
+// and the setter, are done.
+void CallManager::onDeviceSelectionChanged()
+{
+    if (callTornDown()) return;   // no live media: the next call reads the selection itself
+    m_deviceSwitchTimer.start();
+}
+
+QString CallManager::selectedCameraKey() const
+{
+    // No pick: the publisher opens whichever camera is listed first when it
+    // builds. A rescan that lists another camera first (a dock's webcam, say)
+    // is not a camera change, and must not rebuild the call onto a camera
+    // nobody picked, so "system default" is one fixed key.
+    if (!m_deviceManager || m_deviceManager->selectedVideoInput() < 0)
+        return QStringLiteral("<default>");
+    const int idx = videoDeviceIndex();
+    if (idx < m_deviceManager->videoInputs().size())
+        return m_deviceManager->videoInputs().at(idx).name;
+    return QStringLiteral("#%1").arg(idx);   // no camera listed at that position
+}
+
+QString CallManager::outputDeviceForNewPipeline()
+{
+    if (!m_liveOutputKnown) {   // the call's first pipeline sets the baseline
+        m_liveOutputId = m_deviceManager ? m_deviceManager->selectedOutputDeviceId() : QString();
+        m_liveOutputKnown = true;
+    }
+    return m_liveOutputId;
+}
+
+QString CallManager::liveOutputId() const
+{
+    // Before the call's first pipeline m_liveOutputId can still hold the last
+    // call's endpoint; the first pipeline will open the current pick.
+    if (!m_liveOutputKnown)
+        return m_deviceManager ? m_deviceManager->selectedOutputDeviceId() : QString();
+    return m_liveOutputId;
+}
+
+void CallManager::retryFailedOutput()
+{
+    if (m_failedOutputId.isEmpty()) return;
+    qInfo().noquote() << "CallManager: the user picked" << m_failedOutputId
+                      << "again after it failed in this call -- trying it once more";
+    m_failedOutputId.clear();
+    if (!callTornDown()) m_deviceSwitchTimer.start();
+}
+
+// #155 -- apply the device selection to the live call. Runs off
+// m_deviceSwitchTimer (after a pick, and on every entry to Active) and does
+// nothing when the live call already matches the selection.
+void CallManager::applyDeviceSelection()
+{
+    if (!m_deviceManager || callTornDown()) return;
+    const auto shown = [](const QString &id) {
+        return id.isEmpty() ? QStringLiteral("(system default)") : id;
+    };
+
+    // Speaker: moved in place, every running pipeline together, in any live
+    // state. The echo canceller's reference (a loopback capture of the output
+    // endpoint) must follow playback: a reference on one endpoint while the
+    // peers play on another cancels nothing, and the other side hears
+    // themselves. Done before a mic/camera rebuild below, which re-points only
+    // the reference, never the subscribers.
+    const QString outId = m_deviceManager->selectedOutputDeviceId();
+    // An endpoint that failed to open after a switch is not tried again in
+    // this call until another one is picked, or the user picks it again
+    // (retryFailedOutput; audioOutputFailed below).
+    if (!m_failedOutputId.isEmpty() && outId != m_failedOutputId)
+        m_failedOutputId.clear();
+    const bool knownToFail = !m_failedOutputId.isEmpty() && outId == m_failedOutputId;
+    if (m_liveOutputKnown && outId != m_liveOutputId && !knownToFail) {
+        qInfo().noquote() << "CallManager: speaker switch" << shown(m_liveOutputId) << "->"
+                          << shown(outId) << "-- moving"
+                          << m_subscribePipelines.size() + m_screenSubscribers.size()
+                          << "peer stream(s) and the echo reference in place";
+        m_liveOutputId = outId;
+        for (SubscribeWebrtcSrc *sub : std::as_const(m_subscribePipelines))
+            if (sub) sub->setAudioOutputDevice(outId);
+        for (SubscribePipeline *sub : std::as_const(m_screenSubscribers))
+            if (sub) sub->setAudioOutputDevice(outId);
+        if (m_publishPipeline) m_publishPipeline->retargetFarEndOutputDevice(outId);
+    }
+
+    // Microphone and camera: a fresh publisher, through the never-drop rebuild.
+    // It re-reads mic, camera, the camera's capture mode and the reference
+    // endpoint, and carries mute and camera on/off over. Neither device can be
+    // swapped in place: the camera source is built once per publisher and
+    // reopens its first device on every re-enable, and a mic that failed to
+    // reopen mid-call would go silently dead (the selected -> default -> silent
+    // fallback runs only when a publisher starts).
+    if (!m_publishPipeline) return;   // the next build reads the selection itself
+    const QString micId  = m_deviceManager->selectedInputDeviceId();
+    const QString camKey = selectedCameraKey();
+    const bool micChanged = micId != m_liveMicId;
+    bool camChanged = camKey != m_liveCameraKey;
+    if (camChanged && !m_liveCameraOpened) {
+        // This publisher never opened a camera, and its first enable reads the
+        // selection then: no rebuild, so an audio-only call keeps its audio.
+        qInfo().noquote() << "CallManager: camera switch" << m_liveCameraKey << "->" << camKey
+                          << "-- not opened on this publisher yet, the next enable uses it";
+        m_liveCameraKey = camKey;
+        camChanged = false;
+    }
+    if (!micChanged && !camChanged) return;
+    // Only from Active. Ringing and connecting must not be turned into
+    // Reconnecting, and in Reconnecting a rebuild is already on its way. Every
+    // entry to Active re-arms this check, so the last pick still wins.
+    if (m_state != Active) {
+        qInfo() << "CallManager: device switch waits for the call to be active (state"
+                << m_state << ")";
+        return;
+    }
+    // The rebuild would wait for signaling anyway (its offer would be dropped),
+    // and the call would sit in Reconnecting for the whole outage with the old
+    // devices still working. Stay Active; the signaling-connected edge (see the
+    // constructor) checks again.
+    if (!m_signaling->isConnected()) {
+        qInfo() << "CallManager: device switch waits for signaling to reconnect";
+        return;
+    }
+    if (micChanged)
+        qInfo().noquote() << "CallManager: microphone switch" << shown(m_liveMicId) << "->"
+                          << shown(micId) << "-- rebuilding the publisher";
+    if (camChanged)
+        qInfo().noquote() << "CallManager: camera switch" << m_liveCameraKey << "->" << camKey
+                          << "-- rebuilding the publisher, camera" << (m_cameraOn ? "on" : "off");
+    m_switchingDevice = true;   // before setState, so its stateChanged already carries it
+    setState(Reconnecting);
+    m_pubRetryAttempts = 0;
+    // A rebuild or retry already under way reads the new pick when it builds,
+    // or ends in Active, which checks again. rebuildPublisherAndReoffer()
+    // checks neither itself.
+    if (m_pubRebuild.blocksNewRebuild(QDateTime::currentMSecsSinceEpoch())
+        || m_pubRetryTimer.isActive())
+        return;
+    // Straight to the rebuild: recoverPublisher's first backoff (1 s) is for
+    // riding out a network blip and would only lengthen the gap here.
+    setStatusDetail(tr("Switching device…"));
+    rebuildPublisherAndReoffer();
 }
 
 void CallManager::cameraFrameConfirmed()
@@ -6109,6 +6289,10 @@ void CallManager::teardown(const QString &reason)
     m_ringTimeout.stop();
     m_durationTimer.stop();
     m_cameraApplyTimer.stop();          // D3 fix — no stray coalesced toggle into the next call
+    m_deviceSwitchTimer.stop();         // #155 -- nor a pending device pick
+    m_liveOutputKnown = false;          // the next call's first pipeline takes the pick of that moment
+    m_failedOutputId.clear();           // and may try the endpoint that failed in this one
+    m_switchingDevice = false;
     m_neverDecodedRecoveries.clear();   // D2 fix
     m_resubscribeOnActive = false;      // A2 fix
     m_resyncCallFlagsOnActive = false;  // a pending flags replay must not leak into the next call
@@ -7019,11 +7203,52 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
         recoverSubscriber(fromSessionId, QStringLiteral("end-session"));
     });
 
+    // #155 -- this peer's playback sink failed after a live speaker switch (the
+    // new endpoint would not open in place), so the peer is silent. A fresh
+    // subscriber opens its sink on the current endpoint from the start. The
+    // pointer is only compared, never dereferenced: a late signal from a
+    // subscriber already replaced must not tear down its successor.
+    connect(sub, &SubscribeWebrtcSrc::audioOutputFailed,
+            this, [this, fromSessionId, sub](const QString &msg) {
+        if (m_subscribePipelines.value(fromSessionId) != sub) return;
+        // With several peers every sink reports the same failed switch. The first
+        // report already moved all of them to the system default (below), so a
+        // later one is about an endpoint the call has left: rebuilding that peer
+        // would only drop its audio and video for nothing.
+        if (m_liveOutputId.isEmpty() && !m_failedOutputId.isEmpty()) {
+            qInfo().noquote() << "CallManager: audio output failure for" << fromSessionId.left(20)
+                              << "already handled -- the call is on the system default output";
+            return;
+        }
+        // A rebuilt subscriber would open the same endpoint again (new pipelines
+        // read the call's output) and fail the same way, into an error() nothing
+        // acts on: silence. So the whole call falls back to the system default,
+        // playback and echo reference together. The saved pick stays for the
+        // next call; applyDeviceSelection() skips this endpoint until another
+        // one is picked.
+        if (m_liveOutputId.isEmpty()) {
+            qWarning() << "CallManager: audio output failed on the system default for"
+                       << fromSessionId.left(20) << ":" << msg << "-- rebuilding the subscriber";
+            recoverSubscriber(fromSessionId, QStringLiteral("audio-output-failed"));
+            return;
+        }
+        qWarning().noquote() << "CallManager: audio output failed after a speaker switch for"
+                             << fromSessionId.left(20) << ":" << msg
+                             << "-- the call falls back to the system default output";
+        m_failedOutputId = m_liveOutputId;
+        m_liveOutputId.clear();
+        for (SubscribeWebrtcSrc *s : std::as_const(m_subscribePipelines))
+            if (s) s->setAudioOutputDevice(QString());
+        for (SubscribePipeline *s : std::as_const(m_screenSubscribers))
+            if (s) s->setAudioOutputDevice(QString());
+        if (m_publishPipeline) m_publishPipeline->retargetFarEndOutputDevice(QString());
+    });
+
     m_subscribePipelines[fromSessionId] = sub;
     // A re-subscribe after a failure never narrows its TURN hosts: the relay
     // it lost can belong to a POP that still answers the RTT probe.
     const bool subRecovery = m_subscriberRecoveries.value(fromSessionId) > 0;
-    if (!sub->start(m_stunServer, effectiveTurnServers(subRecovery), m_deviceManager ? m_deviceManager->selectedOutputDeviceId() : QString())) {
+    if (!sub->start(m_stunServer, effectiveTurnServers(subRecovery), outputDeviceForNewPipeline())) {
         qWarning() << "CallManager: failed to start subscriber pipeline for" << fromSessionId.left(20);
         m_subscribePipelines.remove(fromSessionId);
         m_subscriberSids.remove(fromSessionId);

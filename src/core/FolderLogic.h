@@ -82,18 +82,23 @@ struct FolderRollup {
     int unread = 0;
     bool mention = false;
     bool directMention = false;
+    int muted = 0;      // the members' grey counts: the muted part of their unread, apart from unread
 };
 
 // count++, unread += max(0, unreadCount) (saturating, so an absurd count cannot wrap negative and
 // hide a badge), flags OR-ed. A direct mention IS a mention, so mention is never false while
 // directMention is true.
-inline void addToRollup(FolderRollup &r, int unreadCount, bool mention, bool directMention)
+inline void addToRollup(FolderRollup &r, int unreadCount, bool mention, bool directMention,
+                        int mutedCount = 0)
 {
     if (r.count < std::numeric_limits<int>::max())
         ++r.count;
     const int u = std::max(0, unreadCount);
     r.unread = (r.unread > std::numeric_limits<int>::max() - u) ? std::numeric_limits<int>::max()
                                                                 : r.unread + u;
+    const int m = std::max(0, mutedCount);
+    r.muted = (r.muted > std::numeric_limits<int>::max() - m) ? std::numeric_limits<int>::max()
+                                                              : r.muted + m;
     r.mention = r.mention || mention || directMention;
     r.directMention = r.directMention || directMention;
 }
@@ -103,6 +108,8 @@ inline void addToRollup(FolderRollup &r, int unreadCount, bool mention, bool dir
 // The badge's colour (any direct mention = danger, else any mention = amber, else plain) is not
 // decided here: paintUnreadBadge does it from the two flags, and a conversation row shares it.
 inline bool rollupShowsBadge(const FolderRollup &r) { return r.unread > 0; }
+// The grey count beside it (or alone, when all that is unread in the folder was muted).
+inline bool rollupShowsMuted(const FolderRollup &r) { return r.muted > 0; }
 
 // ---------------------------------------------------------------------------------------------
 // Mutation results. Total and small. A mutation that returns anything but Ok leaves the state

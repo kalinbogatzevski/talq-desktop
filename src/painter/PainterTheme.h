@@ -51,6 +51,9 @@ public:
     QColor glow;         // colored halo for state (send hover, active row)
     QColor ambient;      // soft accent tint painted behind the thread
     QColor unreadBadge;
+    // The muted part of an unread number (a chat on Never, messages in its topics on Never):
+    // a grey count beside the coloured one. Its ink goes through inkOn(), as every fill with text.
+    QColor mutedBadge;
     QColor online;
     QColor danger;
     QColor success;

@@ -1,5 +1,6 @@
 #include "CallStage.h"
 #include "core/VideoFrameProvider.h"
+#include "core/MediaDeviceManager.h"
 #include "core/ShiftStatusService.h"
 #include "painter/VectorIcons.h"
 #include "ui/NoticeStack.h"
@@ -53,6 +54,14 @@ QFont monoFont(int px)
 // handler below can clear it — it's keyed by CallParticipant*, and those
 // addresses go dangling by design the moment a call tears down.
 QHash<CallParticipant*, int> s_dbgCount;
+// The in-call device pickers (#155) are narrow caret cells placed straight after
+// the mic and camera toggles. They are ordinary Btn entries, so the painted
+// tooltip and the release/double-click chrome guards cover them, but they paint
+// a caret instead of an icon and open a menu instead of toggling.
+bool isDeviceCaret(const QString &id)
+{
+    return id == QLatin1String("mic-dev") || id == QLatin1String("cam-dev");
+}
 } // namespace
 
 CallStage::CallStage(CallManager *call, QWidget *parent)
@@ -1515,12 +1524,25 @@ void CallStage::buildButtons()
     // call connects there is nothing to share into, no telemetry yet, and
     // no roster; the roster is also pointless in a 1:1/P2P call (it'd just
     // list you and the one callee). mic/cam/fullscreen/hang-up always apply.
-    const bool active = m_call->state() == CallManager::Active;
+    // A device switch rebuilds our publisher through Reconnecting. The bar keeps
+    // its Active layout for that rebuild: dropping share/telemetry/roster would
+    // re-centre it, slide the device carets out from under the cursor (a second
+    // click on the same spot would hit mute instead), and close an open panel.
+    const bool active = m_call->state() == CallManager::Active
+                        || m_call->isSwitchingDevice();
     int remotes = 0;
     for (auto *q : m_call->participants()) if (!q->isSelf()) ++remotes;
     const bool group = remotes >= 2;
 
-    QStringList ctl = {"mic", "cam"};
+    // Each device caret follows the toggle it belongs to. Without a device
+    // manager there is nothing to pick from, so the carets stay out. They also
+    // wait for Active: before it a mic or camera pick can only be deferred, and
+    // applying it on Active would force a reconnect just as the other side answers.
+    const bool devicePickers = active && m_call->deviceManager() != nullptr;
+    QStringList ctl = {"mic"};
+    if (devicePickers)   ctl << "mic-dev";
+    ctl << "cam";
+    if (devicePickers)   ctl << "cam-dev";
     if (active)          ctl << "share" << "telemetry";
     // Recording is moderator-only server-side and needs a recording backend
     // deployed, so the button appears only where it can actually work.
@@ -1535,10 +1557,15 @@ void CallStage::buildButtons()
 
     // Segmented-pill layout: the applicable controls share one continuous
     // strip; hang-up is a detached red pill set apart so it can't be
-    // misclicked. Geometry derives from ctl.size() so the pill re-centres
-    // as controls appear/disappear across call phases.
-    const qreal cellW = 56, cellH = 50, pad = 8, endW = 58, gap = 14;
-    const qreal pillW  = ctl.size()*cellW + 2*pad;
+    // misclicked. Geometry derives from ctl so the pill re-centres as
+    // controls appear/disappear across call phases. Cells are not all the
+    // same width (the device carets are narrow), so the strip is the SUM of
+    // its cells. Widest case, at the 640 px window floor: 8 cells x 56 +
+    // 2 carets x 18 + 2 x 8 pad + 14 gap + 58 hang-up = 572 px.
+    const qreal cellW = 56, caretW = 18, cellH = 50, pad = 8, endW = 58, gap = 14;
+    auto widthOf = [&](const QString &id) { return isDeviceCaret(id) ? caretW : cellW; };
+    qreal pillW = 2*pad;
+    for (const QString &id : ctl) pillW += widthOf(id);
     const qreal total  = pillW + gap + endW;
     qreal x = (width()-total)/2.0;
     const qreal y = height()-cellH-26;
@@ -1551,6 +1578,12 @@ void CallStage::buildButtons()
                                       : b.on ? tr("Mute") : tr("Unmute"); }
         else if (id=="cam")   { b.on = m_call->isCameraOn();
                                 b.tip = b.on ? tr("Turn camera off") : tr("Turn camera on"); }
+        // A caret mirrors its toggle's state so paintControlBar can put the pair
+        // on one clay chip when the mic or camera is off.
+        else if (id=="mic-dev") { b.on = m_call->isMicLive();
+                                  b.tip = tr("Microphone and speaker"); }
+        else if (id=="cam-dev") { b.on = m_call->isCameraOn();
+                                  b.tip = tr("Camera"); }
         else if (id=="share") { b.on = m_call->isScreenSharing();
                                 b.tip = b.on ? tr("Stop sharing") : tr("Share screen"); }
         else if (id=="record"){ b.on = m_call->isRecording();
@@ -1569,7 +1602,7 @@ void CallStage::buildButtons()
     };
 
     qreal cx = x + pad;
-    for (const QString &id : ctl) { add(id, QRectF(cx, y, cellW, cellH)); cx += cellW; }
+    for (const QString &id : ctl) { add(id, QRectF(cx, y, widthOf(id), cellH)); cx += widthOf(id); }
     add("end", QRectF(x + pillW + gap, y, endW, cellH));
 }
 
@@ -1601,38 +1634,74 @@ void CallStage::paintControlBar(QPainter &p, const PainterTheme &th)
     p.setBrush(barBg); p.setPen(QPen(th.divider, 1));
     p.drawRoundedRect(pill, pill.height()/2.0, pill.height()/2.0);
 
+    // A device caret mirrors its toggle's on-state (buildButtons), so an off mic
+    // or camera and its caret both read as "off" here.
+    auto isOff = [](const Btn &b) {
+        return (b.id=="mic" || b.id=="cam" || isDeviceCaret(b.id)) && !b.on;
+    };
+    auto isAct = [](const Btn &b) {
+        return (b.id=="share"||b.id=="telemetry"||b.id=="roster"||b.id=="layout") && b.on;
+    };
+
     int idx = 0, nCtl = m_buttons.size() - (endBtn ? 1 : 0);
     for (const Btn &b : m_buttons) {
         if (b.danger) continue;
         const bool hover = (b.id == m_hoverBtn);
-        const bool off   = (b.id=="mic"||b.id=="cam") && !b.on;
-        const bool act   = (b.id=="share"||b.id=="telemetry"||b.id=="roster"||b.id=="layout") && b.on;
+        const bool caret = isDeviceCaret(b.id);
+        const bool off   = isOff(b);
+        const bool act   = isAct(b);
+        // This toggle's own device caret, when it is the next cell.
+        const Btn *pairCaret = (!caret && idx + 1 < m_buttons.size()
+                                && m_buttons[idx+1].id == b.id + QLatin1String("-dev"))
+                             ? &m_buttons[idx+1] : nullptr;
 
         QColor chip; QColor ink = th.textPrimary; QColor slashBack = pillSolid;
         if (off)      { chip = clayChip; ink = clayInk; slashBack = clayChip; }
         else if (act) { chip = grnChip;  ink = grnInk; }
 
-        const QRectF chipR = b.rect.adjusted(3, 5, -3, -5);
+        // The narrow caret cell gets a slimmer inset so its hover wash stays visible.
+        QRectF chipR = caret ? b.rect.adjusted(1, 5, -1, -5) : b.rect.adjusted(3, 5, -3, -5);
+        // An off toggle paints ONE clay chip across itself and its caret, and the
+        // caret paints none of its own: two separate capsules would read as two
+        // unrelated controls rather than "this mic, and its device choice".
+        if (off && pairCaret) chipR = b.rect.united(pairCaret->rect).adjusted(3, 5, -3, -5);
         if (chip.isValid()) {
-            if (hover) chip = chip.lighter(116);
-            p.setBrush(chip); p.setPen(Qt::NoPen);
-            p.drawRoundedRect(chipR, 12, 12);
+            if (!caret) {
+                if (hover) chip = chip.lighter(116);
+                p.setBrush(chip); p.setPen(Qt::NoPen);
+                p.drawRoundedRect(chipR, 12, 12);
+            }
         } else if (hover) {
             QColor wash = th.accent; wash.setAlphaF(0.13);
             p.setBrush(wash); p.setPen(Qt::NoPen);
             p.drawRoundedRect(chipR, 12, 12);
-        } else if (idx > 0) {
-            // subtle separator between two plain cells
+        } else if (idx > 0 && !caret) {
+            // subtle separator between two plain cells (never between a toggle
+            // and its own caret, which belong together)
             const Btn &prev = m_buttons[idx-1];
-            const bool prevPlain = !((prev.id=="mic"||prev.id=="cam")&&!prev.on)
-                                && !((prev.id=="share"||prev.id=="telemetry"||prev.id=="roster"||prev.id=="layout")&&prev.on)
-                                && prev.id != m_hoverBtn;
+            const bool prevPlain = !isOff(prev) && !isAct(prev) && prev.id != m_hoverBtn;
             if (prevPlain) {
                 QColor d = th.divider; d.setAlphaF(0.6);
                 p.setPen(QPen(d, 1));
                 p.drawLine(QPointF(b.rect.left(), b.rect.top()+12),
                            QPointF(b.rect.left(), b.rect.bottom()-12));
             }
+        }
+        if (caret) {
+            // Same caret as the top-right dropdown pills, but pointing UP: this
+            // menu opens above the bar.
+            const qreal cw = 9.0;
+            const QPointF c = b.rect.center();
+            QPainterPath tri;
+            tri.moveTo(c.x() - cw/2.0, c.y() + 2);
+            tri.lineTo(c.x() + cw/2.0, c.y() + 2);
+            tri.lineTo(c.x(),          c.y() - 3);
+            tri.closeSubpath();
+            p.setBrush(hover ? th.textPrimary : off ? clayInk : th.textSecondary);
+            p.setPen(Qt::NoPen);
+            p.drawPath(tri);
+            idx++;
+            continue;
         }
         const qreal isz = qMin(b.rect.width(), b.rect.height()) * 0.46;
         QRectF ib(0, 0, isz, isz); ib.moveCenter(b.rect.center());
@@ -2553,6 +2622,11 @@ void CallStage::pokeControls()
 
 QString CallStage::hitButton(const QPointF &pos) const
 {
+    // Every rect gets 4 px of slop and the first match wins. The device carets
+    // are narrow cells butted against the mic and camera cells, so they are
+    // tested FIRST: otherwise the mic's slop takes the caret's left 4 of 18 px.
+    for (const Btn &b : m_buttons)
+        if (isDeviceCaret(b.id) && b.rect.adjusted(-4,-4,4,4).contains(pos)) return b.id;
     for (const Btn &b : m_buttons)
         if (b.rect.adjusted(-4,-4,4,4).contains(pos)) return b.id;
     return {};
@@ -2769,7 +2843,8 @@ void CallStage::mousePressEvent(QMouseEvent *e)
     }
 
     if (!id.isEmpty()) {
-        if (id=="mic")        m_call->toggleMute();
+        if (isDeviceCaret(id)) showDeviceMenu(id);
+        else if (id=="mic")   m_call->toggleMute();
         else if (id=="cam")   m_call->toggleCamera();
         else if (id=="share") emit /*window picks target*/ requestToggleShare();
         else if (id=="record") {
@@ -2928,6 +3003,118 @@ void CallStage::showScreenShareQualityMenu(const QPoint &globalPos)
         if (lv != cur) m_call->setScreenShareQuality(lv);
     });
     menu->popup(globalPos);
+}
+
+void CallStage::showDeviceMenu(const QString &caretId)
+{
+    MediaDeviceManager *dm = m_call->deviceManager();
+    if (!dm) return;
+    const bool audio = (caretId == QLatin1String("mic-dev"));
+
+    // Anchor on the toggle + caret pair, so the menu sits over both.
+    const QString owner = audio ? QStringLiteral("mic") : QStringLiteral("cam");
+    QRectF anchor;
+    for (const Btn &b : m_buttons)
+        if (b.id == owner || b.id == caretId)
+            anchor = anchor.isNull() ? b.rect : anchor.united(b.rect);
+    if (anchor.isNull()) return;
+
+    // Same orchestration as the top-right dropdowns (stack QMenu, blocking exec,
+    // m_menuOpen pins the chrome), themed by AppStyle's app-wide QMenu sheet.
+    QMenu menu(this);
+    using List = const QVector<MediaDevice> &(MediaDeviceManager::*)() const;
+    using Pick = void (MediaDeviceManager::*)(int);
+    // One exclusive group per device kind. A pick carries the device ID, not
+    // just its list position: a hotplug rescan can replace the list while exec()
+    // blocks, and a stale position would silently select a different device.
+    // failedId (outputs only) names an endpoint that would not open in this call.
+    auto addDevices = [&](List list, int current, Pick pick, const QString &failedId) {
+        auto *group = new QActionGroup(&menu);
+        group->setExclusive(true);
+        const QVector<MediaDevice> &devs = (dm->*list)();
+        // A selection outside the list already resolves to an empty device id,
+        // i.e. the system default, so it is shown as that.
+        const bool known = current >= 0 && current < devs.size();
+        const bool output = (list == &MediaDeviceManager::audioOutputs);
+        for (int i = -1; i < devs.size(); ++i) {
+            const QString devId = i < 0 ? QString() : devs[i].id;
+            QString label = i < 0 ? tr("System default") : devs[i].name;
+            label.replace(QLatin1Char('&'), QLatin1String("&&"));   // a name, not a mnemonic
+            if (i >= 0 && !failedId.isEmpty() && devId == failedId)
+                label = tr("%1 (not available)").arg(label);
+            QAction *a = menu.addAction(label);
+            a->setCheckable(true);
+            a->setChecked(known ? i == current : i < 0);
+            group->addAction(a);
+            connect(a, &QAction::triggered, this, [this, dm, list, pick, i, devId, output]() {
+                int idx = -1;
+                if (i >= 0) {
+                    const QVector<MediaDevice> &now = (dm->*list)();
+                    if (i < now.size() && now[i].id == devId) idx = i;
+                    for (int j = 0; idx < 0 && j < now.size(); ++j)
+                        if (now[j].id == devId) idx = j;
+                    if (idx < 0) return;   // unplugged while the menu was open
+                }
+                // CallManager skips an endpoint that already failed in this call,
+                // so picking it again would do nothing. A deliberate re-pick is the
+                // user asking to try it once more.
+                if (output && !devId.isEmpty() && devId == m_call->failedOutputId())
+                    m_call->retryFailedOutput();
+                // The user-pick entry point, not the Settings setter: it applies
+                // even when this is already the saved pick, so clicking the ticked
+                // entry retries it, and "System default" forgets the saved device
+                // so a later hotplug restore does not bring it back. CallManager
+                // applies the change to the live call.
+                (dm->*pick)(idx);
+            });
+        }
+    };
+    auto addHeader = [&](const QString &title) { menu.addAction(title)->setEnabled(false); };
+
+    if (audio) {
+        addHeader(tr("Microphone"));
+        addDevices(&MediaDeviceManager::audioInputs, dm->selectedAudioInput(),
+                   &MediaDeviceManager::pickAudioInput, QString());
+        menu.addSeparator();
+        addHeader(tr("Speaker"));
+        // The speaker ticks the endpoint the call plays on NOW, not the saved
+        // pick: after a failed switch the call falls back to the system default
+        // while the saved pick still names the failed device. An empty or
+        // unlisted live id ticks "System default".
+        const QString liveOut = m_call->liveOutputId();
+        const QVector<MediaDevice> &outs = dm->audioOutputs();
+        int liveIdx = -1;
+        for (int j = 0; liveIdx < 0 && !liveOut.isEmpty() && j < outs.size(); ++j)
+            if (outs[j].id == liveOut) liveIdx = j;
+        addDevices(&MediaDeviceManager::audioOutputs, liveIdx,
+                   &MediaDeviceManager::pickAudioOutput, m_call->failedOutputId());
+    } else {
+        addDevices(&MediaDeviceManager::videoInputs, dm->selectedVideoInput(),
+                   &MediaDeviceManager::pickVideoInput, QString());
+    }
+    menu.addSeparator();
+    connect(menu.addAction(tr("Audio and video settings…")), &QAction::triggered,
+            this, &CallStage::requestOpenBackgroundSettings);
+    // A call that ends while the menu is open must not leave it on screen.
+    // The connection dies with the stack-local menu.
+    connect(m_call, &CallManager::callEnded, &menu, &QMenu::close);
+
+    // Open UPWARD: the bar sits 26 px above the window's bottom edge, so the
+    // top pills' "below the anchor" placement would run off the window. Polish
+    // first so the stylesheet's font and padding are in the size hint.
+    menu.ensurePolished();
+    const QPoint origin = mapToGlobal(QPoint(int(anchor.left()),
+                                             int(anchor.top() - 3 - 4)))   // strip edge + gap
+                        - QPoint(0, menu.sizeHint().height());
+    // The painted tooltip for the hovered caret draws exactly where the menu
+    // opens, and nothing refreshes m_hoverBtn while exec() blocks.
+    m_hoverBtn.clear();
+    m_menuOpen = true;
+    pokeControls();
+    update();
+    menu.exec(origin);
+    m_menuOpen = false;
+    pokeControls();
 }
 
 void CallStage::leaveEvent(QEvent *)

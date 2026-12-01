@@ -2448,6 +2448,7 @@ void PublishPipeline::armFarRefWatchdog()
     m_farRefCell->alive.store(false);
     m_farRefCell = std::make_shared<FarRefCell>();
     m_farRefStuckLogged = false;
+    m_farRefRetargetPending = false;   // the tail being armed was built on m_farOutputDeviceId
     m_clockLostLogged = 0;
     // Inert unless OUR canceller is running on a loopback reference WE built. With the OS
     // cancelling (TALQ_MIC=comms) or AEC off there is no tail, no `pub-far-ref-level`, and
@@ -2538,6 +2539,12 @@ void PublishPipeline::onFarRefWatchdogTick()
         return;
     }
     m_farRefStuckLogged = false;
+    // An output-device switch that arrived while that re-open was running: apply it now the
+    // element is free. Not a stall, so the policy is not asked and spends no attempt on it.
+    if (m_farRefRetargetPending) {
+        reopenFarRefSource(/*deviceSwitch=*/true);
+        return;
+    }
     switch (m_farRefPolicy.onTick(m_farRefDrainedMs)) {
     case talq::FarRefAction::Reopen: {
         const qint64 age = m_farRefPolicy.messageAgeMs(m_farRefDrainedMs);
@@ -2561,7 +2568,7 @@ void PublishPipeline::onFarRefWatchdogTick()
     }
 }
 
-void PublishPipeline::reopenFarRefSource()
+void PublishPipeline::reopenFarRefSource(bool deviceSwitch)
 {
     // What is established and what is not. GStreamer 1.28.1's wasapi2src has no default-device
     // handling of its own (the ring buffer waits on its event handles with INFINITE, an empty
@@ -2575,13 +2582,17 @@ void PublishPipeline::reopenFarRefSource()
     //
     // ONLY the source is cycled. webrtcdsp took the probe (talq-aec-probe) by name once and
     // holds it, so a rebuilt tail with a new probe would be invisible to the running DSP.
+    //
+    // The same cycle moves the reference to another output endpoint (retargetFarEndOutputDevice):
+    // the device is set while the source is stopped, so the Open activates the new endpoint.
     GstElement *src = nullptr;
     {
         QMutexLocker farLk(&m_farPeerMutex);
         src = m_farSrc;
     }
+    m_farRefRetargetPending = false;   // every dispatch carries the newest m_farOutputDeviceId
     if (!src) return;
-    ++m_farRefReopens;
+    if (!deviceSwitch) ++m_farRefReopens;   // "RECOVERED after N re-open(s)" counts the watchdog's only
     m_farRefCell->inFlightSinceMs.store(m_farRefClock.elapsed(), std::memory_order_relaxed);
     m_farRefCell->inFlight.store(true, std::memory_order_release);
     // Same idiom as reArmCameraSource: GStreamer's pool thread, so a wedged wasapi2 context
@@ -2602,8 +2613,10 @@ void PublishPipeline::reopenFarRefSource()
     struct ReopenCtx {
         std::shared_ptr<FarRefCell> farCell;   // not "far": windows.h defines that as an empty macro
         std::shared_ptr<AecAlignCell> align;   // null when the controller is not built
+        QByteArray device;                     // endpoint to loop back; empty = the default render endpoint
+        bool deviceSwitch;
     };
-    auto *cell = new ReopenCtx{ m_farRefCell, m_align };
+    auto *cell = new ReopenCtx{ m_farRefCell, m_align, m_farOutputDeviceId.toUtf8(), deviceSwitch };
     if (cell->align) cell->align->reopenInFlight.store(true, std::memory_order_release);
     gst_element_call_async(src,
         [](GstElement *el, gpointer user) {
@@ -2613,8 +2626,12 @@ void PublishPipeline::reopenFarRefSource()
             gst_element_set_locked_state(el, TRUE);
             gst_element_set_state(el, GST_STATE_NULL);                 // Close: drops the old wasapi2 context
             if (!c.alive.load()) return;                               // torn down while closing: stays NULL (and locked)
+            // Set while stopped, so the Open below activates it. Always set, NULL for the
+            // default: leaving the property alone would keep the previous endpoint. On a
+            // watchdog re-open it is the unchanged id, which changes nothing.
+            g_object_set(el, "device", ctx.device.isEmpty() ? nullptr : ctx.device.constData(), nullptr);
             const GstStateChangeReturn r =
-                gst_element_set_state(el, GST_STATE_PLAYING);          // Open: activates the CURRENT default
+                gst_element_set_state(el, GST_STATE_PLAYING);          // Open: activates that endpoint (empty: the CURRENT default)
             c.testBlackout.store(false);                               // the simulated stall ends when the re-open RETURNS
             if (!c.alive.load()) {                                     // lost the race: leave no capture behind
                 gst_element_set_state(el, GST_STATE_NULL);
@@ -2639,7 +2656,8 @@ void PublishPipeline::reopenFarRefSource()
                     alignRequestShift(*ctx.align, 0, true);
                 ctx.align->epoch.fetch_add(1, std::memory_order_release);
             }
-            qInfo() << "PublishPipeline: AEC reference source re-opened (NULL -> PLAYING)";
+            qInfo() << (ctx.deviceSwitch ? "PublishPipeline: AEC reference source re-opened on the new output device (NULL -> PLAYING)"
+                                         : "PublishPipeline: AEC reference source re-opened (NULL -> PLAYING)");
         },
         cell,
         [](gpointer user) {
@@ -5181,16 +5199,43 @@ void PublishPipeline::setFarEndOutputDevice(const QString &deviceId)
 {
     // The loopback reference must capture the SAME endpoint the remote audio
     // plays to. Stored here and applied when buildFarEndTail() creates the
-    // loopback wasapi2src; empty = the default render endpoint.
+    // loopback wasapi2src; empty = the default render endpoint. Called BEFORE
+    // start(); a change of the in-app speaker during the call goes through
+    // retargetFarEndOutputDevice() instead.
     //
-    // (This comment used to say "a live output-device change rebuilds the
-    // publisher (CallManager)". Nothing does: this has exactly two callers, both
-    // BEFORE start(), and no code anywhere listens for a change of the Windows
-    // default device or of the in-app speaker. A reference left on the old
-    // endpoint went dead for the last 254 s of the 2026-10-29 call. What now
-    // catches that is the watchdog, by effect: armFarRefWatchdog() /
-    // FarRefStallPolicy.h re-open the source when its level messages stop.)
+    // A change of the Windows DEFAULT device is still not listened for: a
+    // reference left on the old endpoint went dead for the last 254 s of the
+    // 2026-10-29 call. What catches that is the watchdog, by effect:
+    // armFarRefWatchdog() / FarRefStallPolicy.h re-open the source when its
+    // level messages stop.
     m_farOutputDeviceId = deviceId;
+}
+
+void PublishPipeline::retargetFarEndOutputDevice(const QString &deviceId)
+{
+    if (deviceId == m_farOutputDeviceId) return;
+    m_farOutputDeviceId = deviceId;   // also what a rebuilt publisher's buildFarEndTail() opens
+    GstElement *src = nullptr;
+    {
+        QMutexLocker farLk(&m_farPeerMutex);
+        src = m_farSrc;
+    }
+    // No software reference to move: AEC off, the OS cancelling, a tail that failed to
+    // build, or a watchdog that never armed (a re-open needs its live cell).
+    if (m_shuttingDown.load() || !m_pipeline || !src || !m_farRefCell->alive.load()) return;
+    const QString shown = deviceId.isEmpty() ? QStringLiteral("<default>") : deviceId;
+    // One re-open at a time: a second would only park another pool thread behind the
+    // element's state lock, and could finish first with the older id. A switch arriving
+    // while one runs is applied by the first watchdog tick after it returns, with whatever
+    // id is newest by then.
+    if (m_farRefCell->inFlight.load(std::memory_order_acquire)) {
+        m_farRefRetargetPending = true;
+        qInfo() << "PublishPipeline: output device changed during an AEC reference re-open; re-aiming at"
+                << shown << "once it returns";
+        return;
+    }
+    qInfo() << "PublishPipeline: output device changed; re-aiming the AEC reference (pub-aec-ref) at" << shown;
+    reopenFarRefSource(/*deviceSwitch=*/true);
 }
 
 void PublishPipeline::removeFarEndPeer(const QString &peerId)
