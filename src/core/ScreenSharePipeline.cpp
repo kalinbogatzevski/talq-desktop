@@ -730,9 +730,11 @@ bool ScreenSharePipeline::start(const QString &stunServer, const QList<TurnServe
         // larger than level 31 allows", nvh264enc and qsvh264enc not-negotiated), and
         // a higher fixed level fails too ("failed to set sps/pps": the encoder writes
         // the level it needs, x264 with constraint flags c0, not the declared one).
-        // The profile stays pinned to constrained-baseline by profileCaps above, and
-        // libwebrtc reads a missing profile-level-id as Constrained Baseline 3.1;
-        // level-asymmetry-allowed lets it take the higher level we actually send.
+        // The profile stays pinned to constrained-baseline by profileCaps above.
+        // The OFFER SENT to the server still gets profile-level-id=42e01f, in its text
+        // only (withScreenProfileLevelId, onOfferCreated): Janus writes no fmtp at all
+        // for viewers without it, and Android viewers then reject the video.
+        // level-asymmetry-allowed lets a viewer take the higher level we actually send.
         if (useH264)
             gst_caps_set_simple(vc,
                 "packetization-mode",      G_TYPE_STRING, "1",
@@ -1252,6 +1254,50 @@ void ScreenSharePipeline::onNegotiationNeeded(GstElement *webrtc, gpointer userD
     g_signal_emit_by_name(webrtc, "create-offer", nullptr, promise);
 }
 
+// The SIGNALED offer carries profile-level-id; webrtcbin's own description does not.
+// Janus writes the H264 fmtp of every viewer's offer from the publisher's
+// profile-level-id alone ("profile-level-id=X;packetization-mode=1", janus-gateway
+// 1.4.1 src/sdp-utils.c:1824): without one the viewers get NO fmtp line, which means
+// packetization-mode 0, and libwebrtc on Android (hardware H264 decoders take mode 1
+// only) answers m=video 0. The share then never connects and the phone shows black.
+// In GStreamer's caps it must stay out (see the codec preferences in start()), so it
+// is added to the text only, the way the camera's simulcast group is
+// (PublishPipeline, mungeOfferForSimulcast). 42e01f is what libwebrtc assumed for
+// the missing value, and what the camera sends.
+static QString withScreenProfileLevelId(const QString &sdp)
+{
+    static const QRegularExpression rtpmapH264(QStringLiteral("^a=rtpmap:(\\d+) H264/"),
+                                               QRegularExpression::CaseInsensitiveOption);
+    QStringList lines = sdp.split(QStringLiteral("\r\n"));
+    QStringList h264Pts;
+    for (const QString &l : lines) {
+        const QRegularExpressionMatch m = rtpmapH264.match(l);
+        if (m.hasMatch()) h264Pts << m.captured(1);
+    }
+    if (h264Pts.isEmpty()) return sdp;
+    QStringList withFmtp;
+    for (QString &l : lines) {
+        if (!l.startsWith(QLatin1String("a=fmtp:"))) continue;
+        const int sp = l.indexOf(QLatin1Char(' '));
+        if (sp < 0) continue;
+        const QString pt = l.mid(7, sp - 7);
+        if (!h264Pts.contains(pt)) continue;
+        withFmtp << pt;
+        if (!l.contains(QLatin1String("profile-level-id"), Qt::CaseInsensitive))
+            l += QStringLiteral(";profile-level-id=42e01f");
+    }
+    // An H264 payload type with no fmtp line at all gets one after its rtpmap.
+    for (int i = 0; i < lines.size(); ++i) {
+        const QRegularExpressionMatch m = rtpmapH264.match(lines.at(i));
+        if (!m.hasMatch() || withFmtp.contains(m.captured(1))) continue;
+        lines.insert(i + 1, QStringLiteral("a=fmtp:%1 packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e01f")
+                                .arg(m.captured(1)));
+        withFmtp << m.captured(1);
+        ++i;
+    }
+    return lines.join(QStringLiteral("\r\n"));
+}
+
 void ScreenSharePipeline::onOfferCreated(GstPromise *promise, gpointer userData)
 {
     auto *self = static_cast<ScreenSharePipeline *>(userData);
@@ -1268,15 +1314,15 @@ void ScreenSharePipeline::onOfferCreated(GstPromise *promise, gpointer userData)
     g_signal_emit_by_name(self->m_webrtcbin, "set-local-description", offer, nullptr);
 
     gchar *sdpText = gst_sdp_message_as_text(offer->sdp);
-    QString sdp = QString::fromUtf8(sdpText);
+    QString sdp = withScreenProfileLevelId(QString::fromUtf8(sdpText));
     g_free(sdpText);
     gst_webrtc_session_description_free(offer);
     gst_promise_unref(promise);
     // The fmtp is what a receiver depacketizes and decodes by (an Android viewer
-    // shows an empty tile without packetization-mode=1): keep it in the log.
+    // rejects the video without packetization-mode=1): keep the SIGNALED one in the log.
     for (const QString &line : sdp.split(QStringLiteral("\r\n")))
         if (line.startsWith(QLatin1String("a=fmtp:")))
-            qInfo().noquote() << "ScreenSharePipeline: offer" << line;
+            qInfo().noquote() << "ScreenSharePipeline: offer (signaled)" << line;
 
     QPointer<ScreenSharePipeline> guard(self);
     QMetaObject::invokeMethod(self, [guard, sdp]() {

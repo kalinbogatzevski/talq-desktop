@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.6 "ONE" — STABLE (2026-12-01)
+
+### Fixed
+* **Phones see your shared screen.** Since 1.0.4 a screen you shared showed as a black tile on
+  phones, while computers saw it. The share tells the server its picture format again, and phones
+  show it.
+
 ## v1.0.5 "ONE" — STABLE (2026-12-01)
 
 ### New
