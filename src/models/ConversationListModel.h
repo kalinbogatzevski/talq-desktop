@@ -74,6 +74,8 @@ public:
         // is in its topics on Never. Drawn as a grey count beside UnreadCountRole's; the two add
         // up to the server's number. 0 while muted chats and topics are counted.
         MutedUnreadRole,
+        HasCallRole,        // a call is running in this room (anyone's, ours included)
+        CallStartTimeRole,  // when it started, unix seconds; 0 if unknown
     };
 
     explicit ConversationListModel(ApiClient *api, QObject *parent = nullptr);

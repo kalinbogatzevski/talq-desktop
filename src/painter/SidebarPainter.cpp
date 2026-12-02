@@ -8,6 +8,7 @@
 #include "core/Talk25Rooms.h"
 #include "core/TooltipText.h"
 #include "EmojiTextRenderer.h"
+#include "VectorIcons.h"
 #include <QApplication>
 #include <QCursor>
 #include <QDrag>
@@ -290,6 +291,7 @@ void SidebarPainter::rebuildLayouts()
         cl.notificationLevel = m_model->data(idx, ConversationListModel::NotificationLevelRole).toInt();
         cl.tagIds = m_model->data(idx, ConversationListModel::TagIdsRole).toStringList();
         cl.attributes = m_model->data(idx, ConversationListModel::AttributesRole).toInt();
+        cl.hasCall = m_model->data(idx, ConversationListModel::HasCallRole).toBool();
 
         cl.timeString = PainterTheme::formatRelativeTime(cl.lastActivity);
         cl.previewText = PainterTheme::formatPreviewText(cl.lastAuthor, cl.lastMessage);
@@ -1472,6 +1474,13 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
         nameRight -= kindW + PainterTheme::spacingSmall;
     }
 
+    // A call is running in this chat: a green handset left of the time (and of
+    // the room kind), on the top row, where it cannot meet the unread, muted or
+    // mention counts of the row below. Reserved here so the name elides around it.
+    constexpr qreal kCallMark = 13;
+    if (cl.hasCall)
+        nameRight -= kCallMark + PainterTheme::spacingSmall;
+
     // Favorite dot — affinity, not a "needs you" signal. One-Signal Rule:
     // it must NOT use the teal accent (which competes with unread/active).
     if (cl.isFavorite) {
@@ -1499,6 +1508,18 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
         p->drawText(QRectF(textRight - timeW - PainterTheme::spacingSmall - kindW, nameY,
                            kindW, m_theme.fontSizeNormal + 6),
                     Qt::AlignRight | Qt::AlignVCenter, kindLabel);
+    }
+
+    if (cl.hasCall) {
+        // A graphic, not text: success stands 4.8:1 or more off every row ground
+        // (bgSidebar, bgHover, bgSelected) in all four themes.
+        const qreal markRight = textRight - timeW - PainterTheme::spacingSmall
+                              - (kindLabel.isEmpty() ? 0 : kindW + PainterTheme::spacingSmall);
+        VectorIcons::draw(*p, QStringLiteral("call"),
+                          QRectF(markRight - kCallMark,
+                                 nameY + (m_theme.fontSizeNormal + 6 - kCallMark) / 2.0,
+                                 kCallMark, kCallMark),
+                          m_theme.success);
     }
 
     // Timestamp
@@ -1602,6 +1623,22 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
     qreal avatarY = rowTop + (rowH - AvatarSizeSqueezed) / 2.0;
     QRectF avatarRect(avatarX, avatarY, AvatarSizeSqueezed, AvatarSizeSqueezed);
     paintAvatar(p, cl, avatarRect);
+
+    // A call is running in this chat: a green disc with a handset on the
+    // avatar's top-left, the corner the unread count (top-right) leaves free.
+    // Ringed in the sidebar ground, as the presence dot is, so it reads on any
+    // picture; the handset's ink is scored against the disc.
+    if (cl.hasCall) {
+        constexpr qreal kMark = 14;
+        const QRectF disc(avatarRect.left() - 1, avatarRect.top() - 1, kMark, kMark);
+        p->setPen(Qt::NoPen);
+        p->setBrush(m_theme.bgSidebar);
+        p->drawEllipse(disc.adjusted(-1.5, -1.5, 1.5, 1.5));
+        p->setBrush(m_theme.success);
+        p->drawEllipse(disc);
+        VectorIcons::draw(*p, QStringLiteral("call"), disc.adjusted(2.5, 2.5, -2.5, -2.5),
+                          m_theme.inkOn(m_theme.success));
+    }
 
     // Unread badge overlay (top-right of avatar). One slot: the coloured count, or the
     // grey one when all that is unread was muted.

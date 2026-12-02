@@ -252,6 +252,10 @@ signals:
     // after its join POST as proof the join committed, even while that POST's
     // response is still hanging (2026-09-16: ~60 s before the REST 200).
     void selfCallFlagsUpdated(const QString &roomToken, int inCall);
+    // The call in `roomToken` (the current room) was ended for everyone, by a
+    // moderator: one room-wide participants update, {"incall": 0, "all": true},
+    // with no user list and no leave per session.
+    void callEndedForEveryone(const QString &roomToken);
     void participantJoinedCall(const QString &sessionId, int flags, const QString &displayName);
     void participantLeftCall(const QString &sessionId);
     void participantFlagsChanged(const QString &sessionId, int oldFlags, int newFlags);

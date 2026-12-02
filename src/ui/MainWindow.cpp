@@ -1070,6 +1070,7 @@ void MainWindow::buildChatPage()
         if (m_composer) m_composer->clearText();
         m_activeConvToken.clear();
         applyRoomGuards();   // no room open: nothing blocked, no bar
+        syncHeaderCallOffer();   // and no call to join
         m_chatPainter->hide();
         if (m_composer) m_composer->hide();
         m_header->hide();
@@ -1665,6 +1666,16 @@ void MainWindow::buildChatPage()
     // Every refresh ends in countChanged (in place or by reset).
     connect(m_conversations, &ConversationListModel::countChanged,
             this, &MainWindow::applyRoomGuards);
+    // A call starting or ending in the open room arrives with a list refresh.
+    // Each also counts down the lists that cannot know yet that our own call
+    // there has ended (m_endedCallToken, see syncHeaderCallOffer).
+    connect(m_conversations, &ConversationListModel::countChanged, this, [this]() {
+        if (!m_endedCallToken.isEmpty() && m_endedCallListsToSkip >= 0) {
+            if (m_endedCallListsToSkip == 0) m_endedCallToken.clear();
+            else --m_endedCallListsToSkip;
+        }
+        syncHeaderCallOffer();
+    });
 
     // Restore the saved zoom through the SAME path a manual zoom uses, now
     // that both the chat painter and composer exist. Previously only the
@@ -2541,7 +2552,35 @@ void MainWindow::buildChatPage()
     });
 
     connect(m_callManager, &CallManager::stateChanged, this, [this]() {
-        m_header->setCallState(m_callManager->state());
+        const CallManager::CallState st = m_callManager->state();
+        // Our call's room, kept while the call runs (teardown clears the token
+        // before it goes Idle). When a call we joined ends, the room list still
+        // says "call in progress" there from while we were in it, so the header
+        // holds back "Join call" in that room until a list fetched after our
+        // leave lands (the leave-ack handler below), or kEndedCallHoldMs on.
+        // A declined or missed ring never joined: its room keeps the offer.
+        if (st != CallManager::Idle) {
+            const QString t = m_callManager->callToken();
+            if (!t.isEmpty()) m_ownCallToken = t;
+            if (st == CallManager::Outgoing || st == CallManager::Connecting
+                || st == CallManager::Active || st == CallManager::Reconnecting)
+                m_ownCallJoined = true;
+        } else if (!m_ownCallToken.isEmpty()) {
+            if (m_ownCallJoined) {
+                m_endedCallToken = m_ownCallToken;
+                m_endedCallListsToSkip = -1;   // until our leave is acknowledged
+                const quint32 gen = ++m_endedCallGen;
+                QTimer::singleShot(kEndedCallHoldMs, this, [this, gen]() {
+                    if (gen != m_endedCallGen || m_endedCallToken.isEmpty()) return;
+                    m_endedCallToken.clear();
+                    syncHeaderCallOffer();
+                });
+            }
+            m_ownCallToken.clear();
+            m_ownCallJoined = false;
+        }
+        m_header->setCallState(st);
+        syncHeaderCallOffer();   // decided now, not at the next list refresh
         // 0.53.2 — keep the call-active stamp fresh so the install gate's post-call
         // grace measures time since the call TRULY ended, not the last transition.
         if (m_callManager->state() != CallManager::Idle
@@ -2609,10 +2648,23 @@ void MainWindow::buildChatPage()
         // poll right after our own leave-ack so a peer who just left
         // is reflected within ~one round-trip instead of a minute.
         if (m_conversations) m_conversations->refreshUserStatuses();
+        // The room list's "call in progress" for the room we left is stale the
+        // moment the server has our leave: if we were the last one in, the list
+        // would show its call mark for a call that is over until the next
+        // refresh, up to 30 s later. The header holds back "Join call" there
+        // until this list lands: a list already on its way was asked for before
+        // the server had our leave, so the one after it is the first to count.
+        if (m_conversations) {
+            if (!m_endedCallToken.isEmpty() && m_endedCallListsToSkip < 0)
+                m_endedCallListsToSkip = m_conversations->isLoading() ? 1 : 0;
+            m_conversations->refresh();
+        }
         // Catch peers who leave a couple of seconds after we do
-        // (a 2-party hang-up cascade): one more poll 4 s later.
+        // (a 2-party hang-up cascade): one more poll 4 s later. The room list
+        // too: a call the other side ends just after us is over only then.
         QTimer::singleShot(4000, this, [this]() {
             if (m_conversations) m_conversations->refreshUserStatuses();
+            if (m_conversations) m_conversations->refresh();
         });
     });
 
@@ -3377,6 +3429,27 @@ void MainWindow::applyRoomGuards()
     m_roomNoticeBar->show();
 }
 
+void MainWindow::syncHeaderCallOffer()
+{
+    if (!m_header || !m_conversations || !m_callManager) return;
+
+    Conversation c;
+    const bool known = !m_activeConvToken.isEmpty()
+                       && m_conversations->conversationForToken(m_activeConvToken, &c);
+    // Our own call in this room has just ended: the list we hold was fetched
+    // while we were in it, so its "call in progress" may have been only ours.
+    // Not believed until a list fetched after our leave lands (stateChanged and
+    // leave-ack handlers); a call the others are still in comes back with it.
+    const bool ownCallJustEnded = !m_endedCallToken.isEmpty()
+                                  && m_endedCallToken == m_activeConvToken;
+    const bool running = known && c.hasCall && !ownCallJustEnded;
+    m_header->setCallInProgress(running, running ? c.callStartTime : 0);
+    // canStartCall limits STARTING a call only; Talk lets every member join one
+    // that is running. An unknown room keeps the old answer (calls offered).
+    m_header->setCallsAvailable(m_callManager->callsAvailable()
+                                && (!known || c.canStartCall || running));
+}
+
 void MainWindow::onConversationSelected(const QString &token, const QString &name,
                                          const QString &userId, int convType,
                                          const QString &userStatus,
@@ -3509,9 +3582,9 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
     // Calls are offered only when the backend can carry one AND this user is
     // allowed to start one HERE. 0.65.3 gated the list action on canStartCall;
     // the header buttons need the same test or a restricted room still shows a
-    // live call button that fails with a generic error.
-    m_header->setCallsAvailable(m_callManager->callsAvailable()
-                                && m_conversations->canStartCallForToken(token));
+    // live call button that fails with a generic error. A call already running
+    // here can always be joined (syncHeaderCallOffer).
+    syncHeaderCallOffer();
     // Recording is moderator-only server-side; tell the call UI whether THIS
     // user may control it in THIS room so the button is simply absent rather
     // than present-and-403ing.

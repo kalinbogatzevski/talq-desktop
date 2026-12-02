@@ -49,6 +49,7 @@ struct ConversationLayout {
     int notificationLevel = 0;  // 0=default, 1=always, 2=mention, 3=never
     QStringList tagIds;         // Talk 24 conversation tags (empty pre-24)
     int attributes = 0;         // Talk 24/25 room bit-flags (channel, classified, preserved...)
+    bool hasCall = false;       // a call is running in this room (drawn as a green handset)
 
     // Computed
     QString timeString;

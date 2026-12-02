@@ -159,7 +159,8 @@ void logSdpKeys(const char *tag, const QString &sdp)
             l.startsWith("a=rtpmap") || l.startsWith("a=ssrc") ||
             l.startsWith("a=sendrecv") || l.startsWith("a=recvonly") ||
             l.startsWith("a=sendonly") || l.startsWith("a=inactive") ||
-            l.startsWith("a=rtcp-mux") || l.startsWith("a=bundle-only"))
+            l.startsWith("a=rtcp-mux") || l.startsWith("a=bundle-only") ||
+            l.startsWith("a=rtcp-fb") || l.startsWith("a=fmtp"))   // what keyframe requests / NACK may use
             qDebug().noquote() << "  [" << tag << "]" << l.left(90);
     }
 }
@@ -194,7 +195,468 @@ bool isWasapi2Sink(GstElement *e)
     GstElementFactory *f = gst_element_get_factory(e);
     return f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)), "wasapi2sink") == 0;
 }
+
+// ── Loss-driven keyframe requests (1.0.7) ────────────────────────────
+// Before this, a keyframe was requested only at connect, by the bootstrap watchdog, and by the
+// liveness watchdog once a picture had been FROZEN for ~6 s. A picture scrambled by a lost
+// packet but still moving waited for the sender's next periodic keyframe, about 2 s. Ivan's
+// 720p layer arrived with 7.9% loss that Janus could not repair, so that wait came round all
+// the time.
+//
+// Where the losses are seen (read in the 1.28.9 sources, not yet confirmed on the wire):
+// webrtcbin runs rtpbin with do-lost=TRUE, so each receive jitterbuffer pushes a
+// "GstRTPPacketLost" event downstream for every packet it gives up on, after any
+// retransmission attempts. rtpptdemux forwards it on the payload's pad, rtpulpfecdec forwards
+// it unless FEC repaired the packet, and webrtcsrc links that webrtcbin pad straight into
+// decodebin3, whose parsebin plugs the depayloader. So the depayloader's sink pad sees exactly
+// the losses nothing could repair. A GstForceKeyUnit pushed UPSTREAM from that pad takes the
+// path rtph264depay's own request-keyframe uses: rtpptdemux adds "payload", rtpssrcdemux adds
+// "ssrc", and rtpsession turns it into RTCP feedback for that SSRC.
+//
+// It must go out as a PLI, not a FIR (seen live 2026-12-02 against Janus 1.4.1, read in its
+// source). A recvonly subscriber's RTCP carries no sender SSRC Janus knows, so Janus picks the
+// stream from the first receiver SSRC it finds (janus_rtcp_get_receiver_ssrc): a report block,
+// a NACK's media SSRC or a PLI's. It does not look inside a FIR, so an early-feedback RTCP that
+// holds only a FIR is dropped as "unknown SSRC" without a log line and the sender never hears
+// of it. rtpsession sends a FIR when all-headers is TRUE and the caps carry "ccm fir" (Janus
+// always offers it), a PLI otherwise, so every keyframe request here and in SubscribePipeline
+// says all-headers=FALSE. TalQ desktop senders hid this for years: their periodic keyframe came
+// within a second or two anyway. A phone sends one only when asked (TalQ Android, libwebrtc).
+//
+// Each request costs the sender an IDR. Janus also copies a PLI to every simulcast layer of
+// the publisher, and an uplink that is losing packets loses big keyframes first. So requests
+// are throttled: at least 1500 ms apart. If loss is still there when the next one falls due,
+// less than two gaps after the last, the keyframe did not clear it, so the gap doubles, up to
+// 8000 ms. It returns to 1500 ms after 10 s without loss. Deliberately NOT rtph264depay's
+// request-keyframe (unthrottled, fires on every DISCONT) nor wait-for-keyframe (at 7.9% loss
+// the picture would almost never resume).
+//
+// Loss still there when a request falls due at 8000 ms is continuous, and requests then stop
+// until 10 s pass without loss. They cannot repair the picture then: at 7.9% loss a 720p
+// keyframe of about 50 packets arrives whole only about 1.6% of the time (0.921^50). A TalQ
+// desktop sender's own 30-frame GOP brings a keyframe within about 2 s anyway (a phone does
+// not: see "Following a request up" below, which asks once the loss has stopped). And every
+// request is one more keyframe on all three layers of a sender that is already losing
+// packets: the liveness watchdog's rule, a forced keyframe only burdens a starved sender.
+// Sporadic loss keeps the 1.5-8 s requests.
+//
+// In a group call every viewer of a sender has its own throttle, and Janus delays a request
+// that comes within 1 s of the previous one instead of dropping it, so the requests of all
+// its viewers add up at the sender. Each sender has about as many viewers as we have remote
+// peers (setRemotePeerCount), so the gap is never below 1500 ms per remote peer, with the
+// back-off and the pause on top. The total per sender then stays near one per 1.5 s.
+//
+// The other keyframe requests in this file (ICE-connected, the bootstrap and liveness
+// watchdogs) stamp the same throttle, so a loss right after one of them does not ask again;
+// they do not count toward the back-off. Expect one extra request when a stopped video stream
+// starts again: its first loss passes the throttle. TALQ_NO_LOSS_PLI=1 (any non-zero number)
+// switches it off for an A/B; 0 or a non-number leaves it on.
+//
+// Following a request up. All of the above assumed the sender's next periodic keyframe is
+// never far away. TalQ Android (libwebrtc's hardware encoder factory) sends none: its
+// periodic interval is 3600 s, so a keyframe comes only when asked. Two cases then left the
+// picture scrambled for minutes (2026-12-02: two requests, six lost packets, garbage on
+// d3d11h264dec, which conceals nothing, for the remaining three minutes of the call):
+//   - a loss inside the hold-off was dropped, and no later loss came to ask again;
+//   - the keyframe that answered a request was itself damaged, or never came.
+// Both are the same condition: a loss newer than the last keyframe that came through WHOLE.
+// A buffer probe on the depayloader's src pad (onDepayBuffer) finds those keyframes, and the
+// 2 s pollInboundRtp tick (requestKeyframeIfStillNeeded, main thread) asks again while the
+// condition holds: only once 1 s has passed without a loss event (while loss keeps coming
+// the loss path above owns the requests), no sooner than the current gap after the last
+// request sent, and at most 3 times until a whole keyframe arrives. A request made for a
+// loss newer than the last request stands in for the one the hold-off dropped, so it takes
+// the same back-off step; one made only because the keyframe is missing does not, a missing
+// keyframe is not loss. Once paused, the loss must have stopped for a whole gap (8 s, or
+// the per-peer floor), so a lull between two events of a continuous loss does not end the
+// pause; the request then goes out about one gap after the loss stopped. With the 2 s tick,
+// "1 s after the request" is in practice 1.5-3.5 s; the log line gives the real wait.
+//
+// "Whole" is judged here, because the depayloader's keyframe flag is not enough (1.28.9
+// gstrtph264depay.c): it clears DELTA_UNIT for SPS and PPS too. With one buffer per NAL
+// (its default when downstream caps name no alignment, which is how h264parse's template
+// reads; not tested, and both framings are handled) the parameter sets of a keyframe whose
+// IDR slice was lost still come out flagged as a keyframe. So for H.264 a keyframe opens at an IDR slice
+// (NAL type 5) that starts the picture (first_mb_in_slice 0), and counts once the next
+// delta buffer arrives with no packet-lost event in between: that covers a first, middle or
+// last slice lost, and a single-slice IDR with a lost fragment never comes out at all. VP8
+// comes out one frame per buffer, so there the flag itself opens the keyframe. If none of
+// this ever matches (another depayloader, another framing), no keyframe is ever noted and
+// the cost is 3 extra requests per stream, after which only the loss path above asks.
+constexpr qint64 kLossQuietUs = 1 * G_USEC_PER_SEC;   // no loss event for this long: the loss has stopped
+constexpr int kTickTries = 3;                         // tick requests per missing keyframe
+
+using LossPliCellPtr = std::shared_ptr<SubscribeWebrtcSrc::LossPliCell>;
+
+void deleteLossPliCell(gpointer p) { delete static_cast<LossPliCellPtr *>(p); }
+void deleteLossPliCellClosure(gpointer p, GClosure *) { delete static_cast<LossPliCellPtr *>(p); }
+
+// Remote participants in the call (SubscribeWebrtcSrc::setRemotePeerCount). One for the whole
+// process, because it describes the call, not a stream: every subscriber's throttle reads it.
+std::atomic<int> s_remotePeers{1};
+
+// Downstream-event probe on a video depayloader's sink pad. Streaming thread (the
+// jitterbuffer's output thread). Always returns OK: the depayloader still needs the event to
+// turn the hole into a GAP for the decoder.
+GstPadProbeReturn onDepayEvent(GstPad *pad, GstPadProbeInfo *info, gpointer user)
+{
+    GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+    if (!ev || GST_EVENT_TYPE(ev) != GST_EVENT_CUSTOM_DOWNSTREAM
+        || !gst_event_has_name(ev, "GstRTPPacketLost"))
+        return GST_PAD_PROBE_OK;
+    SubscribeWebrtcSrc::LossPliCell &cell = **static_cast<LossPliCellPtr *>(user);
+    if (cell.stopped.load(std::memory_order_relaxed))
+        return GST_PAD_PROBE_OK;
+    // A loss while a keyframe is passing (onDepayBuffer) hit that keyframe, or the frame right
+    // after it: either way it has not repaired the picture.
+    if (cell.keyOpenUs.load(std::memory_order_relaxed) != 0)
+        cell.keyHit.store(true, std::memory_order_relaxed);
+
+    const qint64 nowUs = g_get_monotonic_time();
+    // Read on every event: the call grows and shrinks while the stream runs.
+    const int floorMs = 1500 * qMax(1, s_remotePeers.load(std::memory_order_relaxed));
+    quint64 n = 0;                                   // this request's number, taken under the lock
+    int nextGapMs = 0;                               // stays 0 when the request is held back
+    bool pausing = false;                            // this event started a pause: log it once
+    {
+        std::lock_guard<std::mutex> lk(cell.mx);
+        if (cell.lastLossUs != 0 && nowUs - cell.lastLossUs >= 10 * G_USEC_PER_SEC)
+            cell.gapMs = 1500;                       // 10 s without loss: start over
+        cell.lastLossUs = nowUs;                     // every event, so the 10 s reset is honest
+        // The back-off step, but never below the group-call floor. The back-off and the pause
+        // below use this same gap, or a floor above the step would keep every due request
+        // outside the "two gaps" window and requests would go on at the floor forever.
+        const qint64 gapUs = qint64(qMax(cell.gapMs, floorMs)) * 1000;
+        // Throttled. Not forgotten: lastLossUs above is now newer than the last whole
+        // keyframe, so the tick asks once the gap is over if no keyframe came by then.
+        if (cell.lastPliUs != 0 && nowUs - cell.lastPliUs < gapUs)
+            return GST_PAD_PROBE_OK;
+        // A request is due. Loss less than two gaps after the last loss request means its
+        // keyframe did not clear it. Judged only now, when a request is due: one burst brings
+        // many lost events within milliseconds, and those must not ratchet the gap by
+        // themselves. Counted from lastLossPliUs, so a watchdog's request does not ratchet it.
+        const bool stillLossy = cell.lastLossPliUs != 0 && nowUs - cell.lastLossPliUs < 2 * gapUs;
+        if (stillLossy && cell.gapMs >= 8000) {
+            // Continuous loss: hold the request back (see the top of this section). Both
+            // stamps move, so the same test comes round one gap later and the pause lasts as
+            // long as the loss; the 10 s reset above re-arms requests.
+            cell.lastPliUs = cell.lastLossPliUs = nowUs;
+            pausing = !cell.paused;
+            cell.paused = true;
+        } else {
+            if (stillLossy)
+                cell.gapMs = qMin(cell.gapMs * 2, 8000);
+            cell.lastPliUs = cell.lastLossPliUs = cell.lastReqUs = nowUs;
+            cell.paused = false;
+            nextGapMs = qMax(cell.gapMs, floorMs);
+            // The request the tick follows up and the "keyframe arrived" line answers.
+            n = cell.plis.fetch_add(1, std::memory_order_relaxed) + 1;
+            cell.awaitUs = nowUs;
+            cell.awaitN = n;
+        }
+    }
+    if (nextGapMs == 0) {
+        cell.skipped.fetch_add(1, std::memory_order_relaxed);
+        if (pausing)
+            qInfo().nospace() << "[RXKEY] " << cell.tag.constData()
+                              << ": loss continuous, keyframe requests paused until the loss stops";
+        return GST_PAD_PROBE_OK;
+    }
+    // FALSE: the request never reached rtpsession, or rtpsession could not use it (unknown
+    // SSRC, no PLI/FIR feedback negotiated), so nothing was sent. TRUE is not proof that it
+    // went out; webrtcbin's fir-count / pli-count is. Counted in plis either way.
+    const gboolean taken = gst_pad_push_event(pad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
+        gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr)));
+    guint seq = 0;
+    QByteArray seqText;                              // rtpulpfecdec removes the seqnum it could not repair
+    if (const GstStructure *ls = gst_event_get_structure(ev); ls && gst_structure_get_uint(ls, "seqnum", &seq))
+        seqText = " seq " + QByteArray::number(seq);
+    qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": lost packet" << seqText.constData()
+                      << " -> keyframe request #" << n
+                      << (taken ? "" : " REFUSED upstream (nothing sent)")
+                      << ", next one no sooner than " << nextGapMs << " ms";
+    return GST_PAD_PROBE_OK;
+}
+
+// Where the first IDR slice in the first 256 bytes of a depayloader output buffer begins:
+// 1 = at the top of the picture (first_mb_in_slice 0, coded as a single 1 bit), 0 = further
+// down (the slices before it are missing), -1 = no IDR slice found. rtph264depay puts 4 bytes
+// before every NAL: a 00 00 00 01 start code (byte-stream) or its length (avc). 256 bytes
+// reach past SPS + PPS when the depayloader merges an access unit into one buffer; with one
+// NAL per buffer (what decodebin3 negotiates) only bytes 4 and 5 matter. Copies those bytes
+// instead of mapping, so a multi-memory buffer is not merged for it.
+int h264IdrStart(GstBuffer *buf)
+{
+    guint8 d[256];
+    const gsize n = gst_buffer_extract(buf, 0, d, sizeof d);
+    const bool byteStream = n >= 4 && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1;
+    gsize pos = 0;
+    while (pos + 5 < n) {
+        if ((d[pos + 4] & 0x1f) == 5)
+            return (d[pos + 5] & 0x80) ? 1 : 0;
+        if (byteStream) {
+            gsize next = pos + 4;
+            while (next + 4 <= n && !(d[next] == 0 && d[next + 1] == 0 && d[next + 2] == 0 && d[next + 3] == 1))
+                ++next;
+            if (next + 4 > n)
+                return -1;
+            pos = next;
+        } else {
+            const gsize len = (gsize(d[pos]) << 24) | (gsize(d[pos + 1]) << 16) | (gsize(d[pos + 2]) << 8) | d[pos + 3];
+            if (len == 0 || len > n)
+                return -1;                           // not a length, or the next NAL is past what was copied
+            pos += 4 + len;
+        }
+    }
+    return -1;
+}
+
+// One buffer out of a video depayloader. Streaming thread. Lock-free for the usual delta
+// buffer; takes the cell's lock once per whole keyframe. See "Following a request up".
+void noteDepayBuffer(SubscribeWebrtcSrc::LossPliCell &cell, bool h264, GstBuffer *buf)
+{
+    if (!buf)
+        return;
+    if (GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_DELTA_UNIT)) {
+        const qint64 openUs = cell.keyOpenUs.load(std::memory_order_relaxed);
+        if (openUs == 0)
+            return;
+        // The first delta buffer after a keyframe: the keyframe is complete. It repaired the
+        // picture unless a loss fell inside it (onDepayEvent) or it began below its first slice.
+        cell.keyOpenUs.store(0, std::memory_order_relaxed);
+        if (cell.keyHit.exchange(false, std::memory_order_relaxed)) {
+            // Not a repair. Said only while a request waits for its answer, so it stays rare.
+            quint64 waitingN = 0;
+            {
+                std::lock_guard<std::mutex> lk(cell.mx);
+                waitingN = cell.awaitUs != 0 ? cell.awaitN : 0;
+            }
+            if (waitingN != 0)
+                qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": a keyframe came after request #"
+                                  << waitingN << " but is damaged (a packet of it was lost, or it began below"
+                                  << " its first slice); still waiting";
+            return;
+        }
+        qint64 awaitedUs = 0;
+        quint64 awaitedN = 0;
+        {
+            std::lock_guard<std::mutex> lk(cell.mx);
+            cell.lastKeyUs = openUs;
+            awaitedUs = cell.awaitUs;
+            awaitedN = cell.awaitN;
+            cell.awaitUs = 0;
+            cell.tickTries = 0;                      // the next missing keyframe gets its own 3 tries
+        }
+        if (awaitedUs != 0)
+            qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": keyframe arrived "
+                              << qMax<qint64>(0, (openUs - awaitedUs) / 1000) << " ms after request #" << awaitedN;
+        return;
+    }
+    // Not a delta buffer. For H.264 that is also SPS or PPS alone, which repair nothing.
+    const int idr = h264 ? h264IdrStart(buf) : 1;
+    if (idr < 0 || cell.keyOpenUs.load(std::memory_order_relaxed) != 0)
+        return;                                      // no picture data, or a later slice of the open keyframe
+    cell.keyHit.store(idr == 0, std::memory_order_relaxed);
+    cell.keyOpenUs.store(g_get_monotonic_time(), std::memory_order_relaxed);
+}
+
+// What the src-pad probe carries: the shared cell (never `this`) and which framing to expect.
+struct DepayWatch {
+    LossPliCellPtr cell;
+    bool h264 = false;
+};
+void deleteDepayWatch(gpointer p) { delete static_cast<DepayWatch *>(p); }
+
+// Buffer probe on a video depayloader's src pad. Streaming thread. The base depayloader may
+// push a buffer list instead of single buffers, so both are read. Always returns OK.
+GstPadProbeReturn onDepayBuffer(GstPad *, GstPadProbeInfo *info, gpointer user)
+{
+    const DepayWatch &w = *static_cast<DepayWatch *>(user);
+    if (w.cell->stopped.load(std::memory_order_relaxed))
+        return GST_PAD_PROBE_OK;
+    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER_LIST) {
+        GstBufferList *list = GST_PAD_PROBE_INFO_BUFFER_LIST(info);
+        const guint count = list ? gst_buffer_list_length(list) : 0;
+        for (guint i = 0; i < count; ++i)
+            noteDepayBuffer(*w.cell, w.h264, gst_buffer_list_get(list, i));
+    } else if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
+        noteDepayBuffer(*w.cell, w.h264, GST_PAD_PROBE_INFO_BUFFER(info));
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+// The follow-up request (see "Following a request up"). Main thread, from the 2 s
+// pollInboundRtp tick; touches only the cell. Pushes the same upstream GstForceKeyUnit from
+// the same pad as onDepayEvent, counted in plis and logged as a "keyframe request #N" line
+// like every other loss request.
+void requestKeyframeIfStillNeeded(SubscribeWebrtcSrc::LossPliCell &cell)
+{
+    if (cell.stopped.load(std::memory_order_relaxed))
+        return;
+    GstPad *pad = static_cast<GstPad *>(g_weak_ref_get(&cell.depaySink));   // a strong ref, or null
+    if (!pad)
+        return;                                      // no video depayloader (yet, or any more)
+    const qint64 nowUs = g_get_monotonic_time();
+    const int floorMs = 1500 * qMax(1, s_remotePeers.load(std::memory_order_relaxed));
+    quint64 n = 0, askedN = 0;
+    qint64 waitedMs = 0;
+    int tryNo = 0, gapMs = 0;
+    bool due = false;
+    {
+        std::lock_guard<std::mutex> lk(cell.mx);
+        gapMs = qMax(cell.gapMs, floorMs);
+        const qint64 gapUs = qint64(gapMs) * 1000;
+        // The loss has stopped: 1 s without an event, but a whole gap once paused. A lull of
+        // a second or two between the events of a continuous loss must not end the pause.
+        const qint64 quietUs = cell.paused ? gapUs : kLossQuietUs;
+        due = cell.lastLossUs != 0 && cell.lastLossUs > cell.lastKeyUs      // a loss no whole keyframe has repaired
+              && nowUs - cell.lastLossUs >= quietUs
+              && (cell.lastReqUs == 0 || nowUs - cell.lastReqUs >= gapUs)   // floor and back-off
+              && cell.tickTries < kTickTries;
+        if (due) {
+            tryNo = ++cell.tickTries;
+            askedN = cell.awaitUs != 0 ? cell.awaitN : 0;
+            waitedMs = (nowUs - (cell.awaitUs != 0 ? cell.awaitUs : cell.lastLossUs)) / 1000;
+            n = cell.plis.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (cell.lastLossUs > cell.lastReqUs) {
+                // A loss since the last request sent: this one stands in for the request
+                // onDepayEvent held back, so it takes the same back-off step. Otherwise loss
+                // every few seconds would be served from here at the low gap for ever and
+                // never reach the back-off or the pause. It is always sent, even at 8000 ms:
+                // the loss has stopped, which is what the pause was waiting for.
+                if (cell.lastLossPliUs != 0 && nowUs - cell.lastLossPliUs < 2 * gapUs)
+                    cell.gapMs = qMin(cell.gapMs * 2, 8000);
+                cell.lastLossPliUs = nowUs;
+                cell.paused = false;
+                gapMs = qMax(cell.gapMs, floorMs);   // for the log line
+            }
+            // No loss since the last request: only the keyframe is missing, and that is not
+            // loss, so lastLossPliUs and gapMs stay.
+            cell.lastPliUs = cell.lastReqUs = cell.awaitUs = nowUs;
+            cell.awaitN = n;
+        }
+    }
+    if (!due) {
+        gst_object_unref(pad);
+        return;
+    }
+    // Outside the lock: the event runs through webrtcbin on this thread.
+    const gboolean taken = gst_pad_push_event(pad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
+        gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr)));
+    gst_object_unref(pad);
+    QByteArray why;
+    if (askedN != 0)
+        why = ": no keyframe 1 s after request #" + QByteArray::number(askedN) + " -- asking again (waited "
+              + QByteArray::number(waitedMs) + " ms)";
+    else                                             // the loss met a watchdog's hold-off, or the pause
+        why = ": loss " + QByteArray::number(waitedMs) + " ms ago was held back and no keyframe came since";
+    qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << why.constData()
+                      << " -> keyframe request #" << n << ", try " << tryNo << " of " << kTickTries
+                      << (taken ? "" : " REFUSED upstream (nothing sent)")
+                      << ", next one no sooner than " << gapMs << " ms";
+}
+
+// TALQ_TEST_KEYREQ_S=<n>, a diagnosis aid (unset: nothing happens). Every n seconds the 2 s
+// tick asks for a keyframe, taking turns between the two ways TalQ asks: pushed upstream from
+// the depayloader's sink pad (the loss requests and their follow-up) and sent to the whole
+// pipeline (ICE-connected and the watchdogs). Each request arms the "keyframe arrived" answer,
+// so one test call shows whether each way reaches the sender and whether its answer is seen.
+void testKeyframeRequest(SubscribeWebrtcSrc::LossPliCell &cell, GstElement *pipeline, int everyS)
+{
+    if (cell.stopped.load(std::memory_order_relaxed))
+        return;
+    const qint64 nowUs = g_get_monotonic_time();
+    quint64 n = 0;
+    {
+        std::lock_guard<std::mutex> lk(cell.mx);
+        if (cell.lastReqUs != 0 && nowUs - cell.lastReqUs < qint64(everyS) * 1000000)
+            return;
+        n = cell.plis.fetch_add(1, std::memory_order_relaxed) + 1;
+        cell.lastPliUs = cell.lastReqUs = cell.awaitUs = nowUs;
+        cell.awaitN = n;
+    }
+    const bool viaDepay = (n % 2) == 1;
+    GstEvent *ev = gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
+        gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr));
+    gboolean taken = FALSE;
+    if (viaDepay) {
+        GstPad *pad = static_cast<GstPad *>(g_weak_ref_get(&cell.depaySink));
+        if (pad) {
+            taken = gst_pad_push_event(pad, ev);
+            gst_object_unref(pad);
+        } else {
+            gst_event_unref(ev);
+        }
+    } else if (pipeline) {
+        taken = gst_element_send_event(pipeline, ev);
+    } else {
+        gst_event_unref(ev);
+    }
+    qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": TEST keyframe request #" << n
+                      << " via " << (viaDepay ? "the depayloader's sink pad" : "the pipeline")
+                      << (taken ? "" : " (not taken)");
+}
+
+// "deep-element-added" on the subscriber pipeline: fires for everything webrtcsrc, webrtcbin
+// and decodebin3 add underneath it, on whichever thread adds it. Only the video depayloaders
+// get the probe. Matched by name prefix: rtpvp8depay (gst-plugins-good) and rtpvp8depay2
+// (gst-plugins-rs, shipped) are both rank marginal, so either may be the one parsebin picks.
+// Logs one line per depayloader watched, so a build where none is ever found shows up as a
+// missing line instead of as silence. Not tagged [RXKEY]: that tag is kept for the requests
+// themselves (one "keyframe request #N" line each, to be counted against the wire counters),
+// the pause notice and the "keyframe arrived" answer.
+void onDeepElementAdded(GstBin *, GstBin *, GstElement *el, gpointer user)
+{
+    const LossPliCellPtr &cell = *static_cast<LossPliCellPtr *>(user);
+    if (!el || cell->stopped.load(std::memory_order_relaxed))
+        return;
+    GstElementFactory *f = gst_element_get_factory(el);
+    const gchar *name = f ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)) : nullptr;
+    if (!name || !(g_str_has_prefix(name, "rtph264depay") || g_str_has_prefix(name, "rtpvp8depay")))
+        return;
+    GstPad *sink = gst_element_get_static_pad(el, "sink");
+    if (!sink) {
+        qWarning().nospace() << "SubscribeWebrtcSrc[" << cell->tag.constData() << "]: " << name
+                             << " has no sink pad; no keyframe requests on loss for this stream";
+        return;
+    }
+    gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, onDepayEvent,
+                      new LossPliCellPtr(cell), deleteLossPliCell);
+    g_weak_ref_set(&cell->depaySink, sink);          // where the tick's follow-up request starts
+    gst_object_unref(sink);
+    // The keyframes that come out whole (onDepayBuffer). Without a src pad no keyframe is ever
+    // noted, and the follow-up stops after its 3 tries.
+    GstPad *src = gst_element_get_static_pad(el, "src");
+    if (src) {
+        gst_pad_add_probe(src, GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST),
+                          onDepayBuffer, new DepayWatch{cell, bool(g_str_has_prefix(name, "rtph264depay"))},
+                          deleteDepayWatch);
+        gst_object_unref(src);
+    }
+    qInfo().nospace() << "SubscribeWebrtcSrc[" << cell->tag.constData() << "]: watching " << name
+                      << " for lost packets (keyframe request on loss: 1.5-8 s apart, at least 1.5 s"
+                      << " per remote peer, paused while the loss is continuous; asked again up to "
+                      << kTickTries << " times while no whole keyframe follows"
+                      << (src ? ")" : "; NO src pad, so keyframes are not seen)");
+}
 } // namespace
+
+void SubscribeWebrtcSrc::setRemotePeerCount(int remotePeers)
+{
+    const int n = qMax(1, remotePeers);
+    // Logged only on a change: CallManager calls this on every participant update.
+    if (s_remotePeers.exchange(n, std::memory_order_relaxed) != n)
+        qInfo().nospace() << "SubscribeWebrtcSrc: " << n << " remote peer(s); keyframe requests on"
+                          << " loss at least " << 1500 * n << " ms apart per stream";
+}
+
+void SubscribeWebrtcSrc::noteKeyframeRequested(qint64 atUs)
+{
+    std::lock_guard<std::mutex> lk(m_lossPli->mx);
+    // qMax: the ICE-connected stamp arrives queued, possibly after a loss request made since.
+    m_lossPli->lastPliUs = qMax(m_lossPli->lastPliUs, atUs);
+    m_lossPli->lastReqUs = qMax(m_lossPli->lastReqUs, atUs);   // the tick's follow-up keeps its distance too
+}
 
 SubscribeWebrtcSrc::SubscribeWebrtcSrc(const QString &remoteSessionId, QObject *parent)
     : QObject(parent), m_remoteSessionId(remoteSessionId)
@@ -296,6 +758,25 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
 
     g_signal_connect(m_webrtcsrc, "pad-added",
                      G_CALLBACK(&SubscribeWebrtcSrc::onPadAdded), this);
+
+    // Loss-driven keyframe requests (onDepayEvent): watch for the video depayloader that
+    // decodebin3 plugs inside webrtcsrc later. Hooked BEFORE PLAYING so its addition is seen.
+    // A fresh cell per pipeline: cleanup() stopped the previous one for good. The handler
+    // holds its own shared_ptr (freed when it is disconnected), never `this`.
+    m_lossPli = std::make_shared<LossPliCell>();
+    m_lossPli->tag = m_remoteSessionId.left(8).toUtf8();
+    m_lossPliLogged = 0;
+    // A number, like TALQ_RX_STATS_MS: only a non-zero value switches it off, so a tester who
+    // writes TALQ_NO_LOSS_PLI=0 to mean "leave it on" gets that.
+    m_lossPliOn = qEnvironmentVariableIntValue("TALQ_NO_LOSS_PLI") == 0;
+    if (m_lossPliOn) {
+        m_deepAddedId = g_signal_connect_data(m_pipeline, "deep-element-added",
+                                              G_CALLBACK(onDeepElementAdded),
+                                              new std::shared_ptr<LossPliCell>(m_lossPli),
+                                              deleteLossPliCellClosure, GConnectFlags(0));
+    } else {
+        qInfo() << "SubscribeWebrtcSrc: TALQ_NO_LOSS_PLI is non-zero; no keyframe requests on packet loss";
+    }
 
     // Wire the signaller signals BEFORE the pipeline reaches PLAYING —
     // webrtcsrc emits "start" on the signaller during its own state
@@ -482,6 +963,30 @@ bool SubscribeWebrtcSrc::setAudioOutputDevice(const QString &deviceId)
     return moved;
 }
 
+void SubscribeWebrtcSrc::setPlaybackMuted(bool muted)
+{
+    // Written under the lock onPadAdded reads it under, and the live volumes snapshotted in the
+    // same hold: a pad attached before is in the snapshot, one attached after reads the new value.
+    std::vector<GstElement *> vols;
+    {
+        std::lock_guard<std::mutex> lk(m_videoSinkMutex);
+        if (m_playbackMuted == muted) return;   // CallManager re-applies every stats tick
+        m_playbackMuted = muted;
+        for (GstElement *v : m_audioVolumes)
+            vols.push_back(static_cast<GstElement *>(gst_object_ref(v)));
+    }
+    // `mute` may be set while PLAYING, from any thread. It only zeroes this peer's samples; its
+    // sink keeps running on silence, so nothing renegotiates or reopens.
+    const bool live = !vols.empty();
+    for (GstElement *v : vols) {
+        g_object_set(v, "mute", muted ? TRUE : FALSE, nullptr);
+        gst_object_unref(v);
+    }
+    qInfo().nospace() << "SubscribeWebrtcSrc[" << m_remoteSessionId.left(8) << "]: playback "
+                      << (muted ? "muted" : "unmuted")
+                      << (live ? "" : " (no audio yet; the next audio pad starts that way)");
+}
+
 void SubscribeWebrtcSrc::setFarEndAppsrc(GstElement *appsrc)
 {
     // Qt thread (before start(), and again on a publisher REBUILD to re-point at
@@ -571,6 +1076,12 @@ bool getStatSeconds(const GstStructure *s, const char *field, double &outSeconds
 void SubscribeWebrtcSrc::pollInboundRtp()
 {
     if (!m_webrtcbin || m_shuttingDown.load()) return;
+    // This 2 s tick also follows the loss-driven keyframe requests up: a sender with no
+    // periodic keyframe (TalQ Android) repairs a damaged picture only when asked again.
+    if (m_lossPliOn) requestKeyframeIfStillNeeded(*m_lossPli);
+    static const int testKeyReqS = qEnvironmentVariableIntValue("TALQ_TEST_KEYREQ_S");
+    if (testKeyReqS > 0 && m_lossPliOn)
+        testKeyframeRequest(*m_lossPli, m_pipeline, testKeyReqS);
     // webrtcbin "get-stats" is async: it replies via a GstPromise carrying a
     // GstStructure of all RTC stats. onInboundStatsReady parses it on a
     // GStreamer thread and writes the shared cell that CallManager's
@@ -720,6 +1231,14 @@ void SubscribeWebrtcSrc::logReceiveStats()
 {
     if (!m_webrtcbin || m_shuttingDown.load() || !GST_IS_BIN(m_webrtcbin)) return;
 
+    // Loss-driven keyframe requests (onDepayEvent) in total and since the last video line that
+    // showed them, plus the ones held back while paused. Compare pli= with webrtcbin's
+    // inbound-rtp fir-count + pli-count (they go out as PLIs; see onDepayEvent).
+    const quint64 plis = m_lossPli->plis.load(std::memory_order_relaxed);
+    const quint64 dPlis = plis - qMin(plis, m_lossPliLogged);
+    const quint64 pliSkipped = m_lossPli->skipped.load(std::memory_order_relaxed);
+    bool printedVideo = false;                       // m_lossPliLogged moves on only then
+
     GstIterator *it = gst_bin_iterate_recurse(GST_BIN(m_webrtcbin));
     if (!it) return;
     GValue v = G_VALUE_INIT;
@@ -748,6 +1267,17 @@ void SubscribeWebrtcSrc::logReceiveStats()
 
                     guint latencyMs = 0;
                     g_object_get(el, "latency", &latencyMs, nullptr);
+                    // The lip-sync offset rtpbin has put on this stream (ns, signed). webrtcbin
+                    // leaves rtpbin's rtcp-sync at its default, "always": from the senders' RTCP
+                    // reports rtpbin delays whichever stream would otherwise play ahead of the
+                    // other, by up to max-ts-offset (3 s by default). Positive = this stream's
+                    // buffers are stamped later, which the audio sink (it syncs to the clock)
+                    // plays as extra delay; the video appsink does not sync, so video shows
+                    // as soon as it decodes and gains nothing from it. Logged so an echo or
+                    // latency investigation can see whether lip-sync adds audio delay on top
+                    // of the jitterbuffer latency.
+                    gint64 tsOffsetNs = 0;
+                    g_object_get(el, "ts-offset", &tsOffsetNs, nullptr);
                     // Audio or video? The jitterbuffer's own pads carry only the ssrc
                     // (verified: caps are just "application/x-rtp, ssrc=..."), so ask the
                     // element downstream of it, whose pads carry the full RTP caps.
@@ -765,6 +1295,17 @@ void SubscribeWebrtcSrc::logReceiveStats()
                     const bool quiet = dLost == 0 && dLate == 0 && dRtx == 0;
                     prev = JbPrev{pushed, lost, late, dup, rtx, rtxOk};
                     if (audio || !quiet) {
+                        // pli= only on video lines: the count is this subscriber's, and audio
+                        // never asks for a keyframe. "off" = TALQ_NO_LOSS_PLI.
+                        QByteArray pliText;
+                        if (video && !audio && !m_lossPliOn)
+                            pliText = " pli=off";
+                        else if (video && !audio) {
+                            pliText = " pli=" + QByteArray::number(plis) + "(+"
+                                      + QByteArray::number(dPlis) + ") pliSkipped="
+                                      + QByteArray::number(pliSkipped);
+                            printedVideo = true;
+                        }
                         qInfo().nospace()
                             << "[RXSTATS] " << kind << " jb latency=" << latencyMs
                             << "ms pushed=" << pushed
@@ -773,7 +1314,10 @@ void SubscribeWebrtcSrc::logReceiveStats()
                             << " dup=" << dup
                             << " rtx=" << rtx << "(+" << dRtx << ") rtxOk=" << rtxOk
                             << " rtt=" << qRound(rttNs / 1e6) << "ms"
-                            << " avgJitter=" << qRound(jitterNs / 1e6) << "ms";
+                            << " avgJitter=" << qRound(jitterNs / 1e6) << "ms"
+                            // Appended, not inserted, so the fields before it keep their places.
+                            << " tsOffset=" << qRound64(tsOffsetNs / 1e6) << "ms"
+                            << pliText.constData();
                     }
                 }
             }
@@ -790,10 +1334,17 @@ void SubscribeWebrtcSrc::logReceiveStats()
     }
     g_value_unset(&v);
     gst_iterator_free(it);
+    // Only after a video line has shown the delta. The jitterbuffer counts num-lost when its
+    // lost-packet timer fires, but the request goes out later, when its output thread pushes
+    // the event. A tick boundary between the two leaves the request in a tick with no new loss,
+    // which prints no video line; moving on every tick would drop it from every (+delta).
+    if (printedVideo)
+        m_lossPliLogged = plis;
 }
 
 void SubscribeWebrtcSrc::cleanup()
 {
+    m_lossPli->stopped.store(true);   // first: a late loss event or depayloader add then does nothing
     if (m_rxStatsTimer) m_rxStatsTimer->stop();           // no stats walk on a torn-down bin
     m_shuttingDown.store(true);   // 0.52.17 — block a late streaming-thread onPadAdded from re-pointing m_videoAppsink
     if (m_keyframeWatchdog) m_keyframeWatchdog->stop();   // no PLI on a torn-down pipeline
@@ -813,12 +1364,13 @@ void SubscribeWebrtcSrc::cleanup()
     // (b) the teardown race where onPadAdded could gst_bin_add_many(GST_BIN(null)) →
     // crash, or orphan its appsink ref → leak.
     GstElement *vsink = nullptr, *pipe = nullptr;
-    std::vector<GstElement *> asinks;
+    std::vector<GstElement *> asinks, avols;
     {
         std::lock_guard<std::mutex> lk(m_videoSinkMutex);
         vsink = m_videoAppsink; m_videoAppsink = nullptr;
         pipe  = m_pipeline;     m_pipeline     = nullptr;
         asinks.swap(m_audioSinks);
+        avols.swap(m_audioVolumes);
     }
     if (vsink) {
         g_signal_handlers_disconnect_by_data(vsink, this);
@@ -826,6 +1378,12 @@ void SubscribeWebrtcSrc::cleanup()
     }
     for (GstElement *s : asinks)
         gst_object_unref(s);       // the pipeline still owns them; a pending device set holds its own ref
+    for (GstElement *v : avols)
+        gst_object_unref(v);       // likewise owned by the pipeline
+    // The pipeline is NULLed and freed on a worker below; the handler would only find its
+    // cell stopped, but disconnecting releases the cell now.
+    if (pipe && m_deepAddedId) g_signal_handler_disconnect(pipe, m_deepAddedId);
+    m_deepAddedId = 0;
     if (m_aecPlayoutSink) g_signal_handlers_disconnect_by_data(m_aecPlayoutSink, this); // AEC single-pipeline
     if (m_signaller)    g_signal_handlers_disconnect_by_data(m_signaller, this);
     m_webrtcbin = nullptr;  // webrtcsrc-owned; not unref'd
@@ -1127,19 +1685,25 @@ void SubscribeWebrtcSrc::onWebrtcbinIceConnState(GstElement *webrtcbin,
     // fully settled) that would otherwise leave the decoder in concealment
     // until the publisher's next periodic keyframe — the field-reported
     // "caller-side always sees the callee choppy" pattern.
+    qint64 keyframeAtUs = 0;   // stamped into the loss throttle on the main thread, below
     if (st == GST_WEBRTC_ICE_CONNECTION_STATE_CONNECTED ||
         st == GST_WEBRTC_ICE_CONNECTION_STATE_COMPLETED) {
         if (self->m_pipeline) {
             GstStructure *ks = gst_structure_new("GstForceKeyUnit",
-                "all-headers", G_TYPE_BOOLEAN, TRUE, nullptr);
+                "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr);
             GstEvent *kev = gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM, ks);
             gst_element_send_event(self->m_pipeline, kev);
+            keyframeAtUs = g_get_monotonic_time();
             qInfo() << "SubscribeWebrtcSrc: requested PLI on ICE-connected";
         }
     }
     QPointer<SubscribeWebrtcSrc> g(self);
-    QMetaObject::invokeMethod(self, [g, state]() {
+    QMetaObject::invokeMethod(self, [g, state, keyframeAtUs]() {
         if (!g) return;
+        // The loss throttle (onDepayEvent) counts the request above too, so the first loss of
+        // the stream does not ask again right after it. Stamped here, not on webrtcbin's
+        // thread where it was sent, because start() replaces m_lossPli on the main thread.
+        if (keyframeAtUs) g->noteKeyframeRequested(keyframeAtUs);
         emit g->iceStateChanged(state);
         // Keyframe-stall watchdog (main thread). The single PLI above can be lost
         // in the same bootstrap window as the IDR; if no frame decodes within a
@@ -1162,9 +1726,10 @@ void SubscribeWebrtcSrc::onWebrtcbinIceConnState(GstElement *webrtcbin,
                 }
                 --g->m_keyframePliRetriesLeft;
                 GstStructure *ks = gst_structure_new(
-                    "GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, TRUE, nullptr);
+                    "GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr);
                 gst_element_send_event(g->m_pipeline,
                     gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM, ks));
+                g->noteKeyframeRequested(g_get_monotonic_time());   // the loss throttle counts it too
                 qInfo() << "SubscribeWebrtcSrc: keyframe-watchdog re-requested PLI,"
                         << g->m_keyframePliRetriesLeft << "retries left";
             });
@@ -1202,7 +1767,8 @@ void SubscribeWebrtcSrc::onWebrtcbinIceConnState(GstElement *webrtcbin,
                 g->m_livenessPliCooldown = 6;                   // 6 ticks × 2 s
                 gst_element_send_event(g->m_pipeline, gst_event_new_custom(
                     GST_EVENT_CUSTOM_UPSTREAM,
-                    gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, TRUE, nullptr)));
+                    gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr)));
+                g->noteKeyframeRequested(g_get_monotonic_time());   // the loss throttle counts it too
                 qInfo() << "SubscribeWebrtcSrc: liveness watchdog -> PLI (concealing feed)";
             });
             g->m_livenessWatchdog->start();
@@ -1331,17 +1897,25 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
             if (conv) gst_object_unref(conv); if (res) gst_object_unref(res);
             if (sink) gst_object_unref(sink); return;
         }
-        // Playback chain (proven): conv → res → [level] → wasapi2sink.
+        // Playback chain (proven): conv → res → [level] → [volume] → wasapi2sink.
         // The `level` element measures the decoded remote audio and posts peak
         // messages on the bus → this peer's VU meter in the call UI (the remote
-        // mic indicator). It sits AFTER res / BEFORE the sink so it measures
-        // exactly what is played out, and is purely a passthrough on the audio.
+        // mic indicator). It sits AFTER res / BEFORE the volume and the sink, so
+        // it measures what this peer sends, which is what is played out unless
+        // the peer's playback is muted; it is purely a passthrough on the audio.
         // If the element can't be created we fall back to the original direct
         // chain (meter stays still, but playback is never affected).
         GstElement *lvl = gst_element_factory_make("level", nullptr);
         if (lvl)
             g_object_set(lvl, "post-messages", TRUE,
                          "interval", (guint64)100000000, nullptr);
+        // Mutes this peer's playback on demand (setPlaybackMuted: another device of our own
+        // account). AFTER `level`, so the meter and the RX audio peak line still show what a
+        // muted peer sends. Without the element the chain plays as before; the peer just
+        // cannot be muted.
+        GstElement *vol = gst_element_factory_make("volume", nullptr);
+        if (!vol)
+            qWarning() << "SubscribeWebrtcSrc: no volume element -- this peer's playback cannot be muted";
         // 0.52.17 — attach into the pipeline under the lock, re-checking m_shuttingDown
         // + snapshotting m_pipeline so a concurrent hangup teardown (cleanup nulls
         // m_pipeline under the SAME lock) can't make gst_bin_add_many see a null bin
@@ -1353,14 +1927,22 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
         {
             std::lock_guard<std::mutex> lk(self->m_videoSinkMutex);
             if (!self->m_shuttingDown.load() && self->m_pipeline) {
-                if (lvl) {
-                    gst_bin_add_many(GST_BIN(self->m_pipeline), conv, res, lvl, sink, nullptr);
-                    gst_element_link_many(conv, res, lvl, sink, nullptr);
-                } else {
-                    gst_bin_add_many(GST_BIN(self->m_pipeline), conv, res, sink, nullptr);
-                    gst_element_link_many(conv, res, sink, nullptr);
+                // In chain order, skipping the optional level/volume that could not be made.
+                GstElement *chain[] = {conv, res, lvl, vol, sink};
+                GstElement *prev = nullptr;
+                for (GstElement *e : chain) {
+                    if (!e) continue;
+                    gst_bin_add(GST_BIN(self->m_pipeline), e);
+                    if (prev) gst_element_link(prev, e);
+                    prev = e;
                 }
                 self->m_audioSinks.push_back(static_cast<GstElement*>(gst_object_ref(sink)));
+                // Read under the lock setPlaybackMuted writes it under, so a mute set while
+                // this pad attaches is never lost.
+                if (vol) {
+                    g_object_set(vol, "mute", self->m_playbackMuted ? TRUE : FALSE, nullptr);
+                    self->m_audioVolumes.push_back(static_cast<GstElement*>(gst_object_ref(vol)));
+                }
                 // Once the lock is released cleanup() can run and the subscriber be
                 // deleted: it does not wait for this streaming thread. So the cell is
                 // copied here, and nothing below touches `self` again.
@@ -1371,6 +1953,7 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
         if (!attached) {   // teardown won the race — free the elements we made
             gst_object_unref(conv); gst_object_unref(res); gst_object_unref(sink);
             if (lvl) gst_object_unref(lvl);
+            if (vol) gst_object_unref(vol);
             return;
         }
         // The output endpoint, set before the sink opens. Done AFTER publishing the sink
@@ -1378,12 +1961,13 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
         // this pad either reaches the sink itself or has already stored the id read here.
         applyAudioOutput(*outputCell, sink);
         if (lvl) gst_element_sync_state_with_parent(lvl);
+        if (vol) gst_element_sync_state_with_parent(vol);
         gst_element_sync_state_with_parent(conv);
         gst_element_sync_state_with_parent(res);
         gst_element_sync_state_with_parent(sink);
 
         // Link the decoded audio pad into the playback chain (conv → res →
-        // [level] → wasapi2sink, built above). The AEC far-end reference is fed
+        // [level] → [volume] → wasapi2sink, built above). The AEC far-end reference is fed
         // separately by the single-pipeline path (setFarEndAppsrc →
         // onAecPlayoutSample) when echo cancellation is on; there is no
         // per-subscriber tap any more.

@@ -556,6 +556,11 @@ private:
     // went "failed" — both happen on a normal publisher renegotiation).
     // Tear down just that subscriber and re-subscribe; never kill the call.
     void recoverSubscriber(const QString &sessionId, const QString &reason);
+    // Another device of OUR OWN account in this call (same userId, another session: the
+    // phone, a second PC) has its playback silenced and its video kept. Its microphone hears
+    // our speakers, so playing it out builds a feedback loop. No-op until the peer's userId is
+    // known; re-applied every stats tick because that userId can arrive late.
+    void applyOwnDeviceAudio(const QString &sessionId);
     // A3a — tear down a peer's subscriber WITHOUT re-requesting (the peer's sid
     // is definitively dead, e.g. room/leave): drop the zombie + purge all its
     // requestoffer bookkeeping so the retry tick stops chasing a dead sid.
@@ -692,6 +697,41 @@ private:
     bool   m_mediaDiag = false;
     double m_synthEncodeUsage = 0.0;   // TALQ_TEST_ENCODE_USAGE
     double m_synthDecodeUsage = 0.0;   // TALQ_TEST_DECODE_USAGE
+    // 1.0.7 -- two terms are left out of the load controller's sample on a Capable box
+    // (onLoadTick): the receive-decode estimate where H.264 decodes in hardware and the camera
+    // encodes off that decoder's engine (NVENC, or software x264 where a working hardware encoder
+    // exists), and the encode reading where the publisher runs nvh264enc in simulcast, on which it
+    // measures how late the encoders' output comes, not how busy they are. m_hwH264Decoder: the
+    // hardware H.264 decoder decodebin plugs, read once per publisher build in
+    // startLoadController; empty = software or none. The encoder is read per tick from
+    // PublishPipeline::videoEncoderFactory. The twin controller is fed the RAW estimate and encode
+    // reading anyway, and the first tick where the two decide differently is logged, once per call
+    // (m_loadExclusionLogged), naming the term or terms left out.
+    QString m_hwH264Decoder;
+    talq::MediaLoadController m_loadControllerRaw;
+    bool    m_loadExclusionLogged = false;
+    // 1.0.7 -- the camera send chain's "falling behind" signal (onLoadTick, from
+    // PublishPipeline::encQueueFlow: frames into and out of the leaky enc-queue). It stands in for
+    // the encode reading where that is left out (the sample's dropBurst) and is logged by default
+    // on every box. m_encQFlowTicks: ticks in a row with camera frames flowing (the first 3 are not
+    // judged); m_encQBehindRun / m_encQCleanRun: ticks in a row behind / keeping up (the
+    // default-log lines fire at 5); m_encQBurstRun: the behind streak toward a drop burst (2),
+    // restarted when one fires. The two latches make those lines once per publisher build
+    // (startLoadController, like m_loadExclusionLogged), plus one when it catches up.
+    // m_encQBurstHeld: a burst's rungs are held -- until the controller is back at L0 its sample
+    // carries the whole reading on the send side, so the rungs come from the SEND ladder (onLoadTick).
+    // m_encQBurstLogged / m_encQBurstUnlogged / m_encQBurstTicksSinceLine: the first burst line of a
+    // publisher build in full, then the bursts since the last line as a count, at most once a minute.
+    int     m_encQFlowTicks = 0;
+    int     m_encQBehindRun = 0;
+    int     m_encQCleanRun  = 0;
+    int     m_encQBurstRun  = 0;
+    bool    m_encQBurstHeld = false;
+    bool    m_encQBurstLogged = false;
+    int     m_encQBurstUnlogged = 0;
+    int     m_encQBurstTicksSinceLine = 0;
+    bool    m_encQBehindLogged    = false;
+    bool    m_encQRecoveredLogged = false;
     QHash<QString, int> m_subscriberRecoveries;  // sessionId -> mid-call re-subscribe count (bounded; reset on connect)
     // #bug2 -- per-peer frame-stall watchdog. updateCallStats() ticks each
     // subscriber's SubscriberStallPolicy every 2 s; a feed that delivered frames
@@ -715,6 +755,10 @@ private:
     // publishes the committed level onto the matching CallParticipant. Pruned
     // in lockstep with m_subStall (same sites — recover/re-offer/left/teardown).
     QHash<QString, SignalQualityPolicy> m_signalQuality;
+    // Sessions already logged as another device of our own account (applyOwnDeviceAudio), so
+    // the line is written once per participant, not on every tick or re-subscribe. Per call:
+    // cleared with the other subscriber state in stopAllPipelines.
+    QSet<QString> m_ownDeviceSids;
     // Publisher outbound-RTP stall watchdog. updateCallStats() ticks it every
     // 2 s with the summed packets-sent; when the local publisher stops sending
     // while it should be (consent revoked but publisher ICE stuck "completed",
@@ -822,12 +866,16 @@ private:
     // Encode-capability class (drives the camera/screen caps) — from HW-encoder
     // presence + GPU model name + the user override, NOT the decode tier above.
     talq::GpuClass m_gpuClass = talq::GpuClass::Software;
+    // detectGpuClass's hwEnc: a hardware H.264 encoder exists, is not probe-excluded, and the
+    // software latch is off. Without it only the AlwaysFull override makes the class Capable.
+    bool m_hwVideoEncoder = false;
     // Peak remote decoded height this call (see peerPeakRxHeight()). mutable:
     // accumulated lazily inside the const activeRxResolution() read path.
     mutable int m_peerPeakRxHeight = 0;
     // Cached measured send fps for the self-tile badge — written exactly once
     // per stats tick in updateCallStats() from the mutating
     // PublishPipeline::sendFps() drain; sendFps() getter above only reads this.
+    // The [MEDIA] heartbeat prints it too (txFps=, onLoadTick), without draining.
     int m_sendFps = 0;
     void checkGStreamerPlugins();
     void detectGpuClass();   // (re)classify encode capability; re-run per call
@@ -1084,6 +1132,10 @@ private:
     bool    m_liveOutputKnown = false;   // m_liveOutputId is set for this call
     QString m_failedOutputId;            // an endpoint that failed to open after a switch, this call
     bool    m_switchingDevice = false;   // isSwitchingDevice()
+    // 1.0.7 -- an in-place mic switch failed on the live publisher: the next
+    // applyDeviceSelection() rebuilds it even though m_liveMicId already names
+    // the pick. Cleared by every publisher build (it reads the selection).
+    bool    m_micNeedsRebuild = false;
     // #81 -- intent watchdog. Armed when the user turns the camera ON; if no
     // self-frame arrives before it fires, the enable silently no-op'd (e.g.
     // enableCamera() early-returned on a stale m_cameraEnabled with the source

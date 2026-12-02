@@ -45,6 +45,15 @@ public:
     // Also false when the live sink cannot switch in place (not a wasapi2sink): it plays on where it is.
     bool setAudioOutputDevice(const QString &deviceId);
 
+    // Silence this peer's playback while it is still received, metered and decoded (its video
+    // is untouched). CallManager sets it for another device of OUR OWN account in the call: that
+    // device's microphone hears our speakers, so playing it out builds a feedback loop. Main
+    // thread; an audio pad that attaches later starts with the value set here. Done with a
+    // `volume` element in this peer's own chain, not the sink's mute: the autoaudiosink fallback
+    // has none, and whether wasapi2sink's is per stream or per audio session (one session is
+    // shared by every peer of this process) was not checked.
+    void setPlaybackMuted(bool muted);
+
     // Where this peer's audio should play, shared with the GStreamer pool-thread task that
     // moves a live sink. That task holds its own shared_ptr and never touches `this`, so a
     // teardown that overtakes it is harmless. Public only so the .cpp's file-scope helper
@@ -135,6 +144,56 @@ public:
         return m_inboundStats->valid.load(std::memory_order_relaxed);
     }
 
+    // Loss-driven keyframe requests (1.0.7; see onDepayEvent in the .cpp). Shared with the
+    // streaming threads that see the jitterbuffer's packet-lost events: the
+    // deep-element-added handler and the depayloader pad probe each hold their own
+    // shared_ptr and never touch `this`, so a teardown that overtakes them is harmless
+    // (the InboundStatsCell discipline). start() makes a fresh one per pipeline. Public
+    // only so the .cpp's file-scope callbacks can name it.
+    // Two request times: the throttle counts from lastPliUs, which the other keyframe
+    // requests (ICE-connected, the watchdogs) stamp too; the back-off and the pause count
+    // only from lastLossPliUs, so one of those requests never ratchets the gap.
+    // Keyframe follow-up (see "Following a request up" in the .cpp): a second probe on the
+    // depayloader's src pad notes every keyframe that came through whole, and the 2 s
+    // pollInboundRtp tick asks again while a loss is still newer than the last whole keyframe.
+    struct LossPliCell {
+        LossPliCell()  { g_weak_ref_init(&depaySink, nullptr); }
+        ~LossPliCell() { g_weak_ref_clear(&depaySink); }
+        LossPliCell(const LossPliCell &) = delete;
+        LossPliCell &operator=(const LossPliCell &) = delete;
+        std::atomic<bool>    stopped{false};    // set first thing in cleanup(); the callbacks then do nothing
+        std::atomic<quint64> plis{0};           // loss requests sent (one "keyframe request #N" line each), for [RXSTATS] pli=
+        std::atomic<quint64> skipped{0};        // loss requests held back while paused, for [RXSTATS] pliSkipped=
+        QByteArray           tag;               // log prefix (remote session id); set before PLAYING, then read-only
+        std::mutex           mx;                // guards the throttle state below
+        qint64               lastPliUs     = 0; // last keyframe request of any kind, or paused tick; 0 = none yet
+        qint64               lastLossPliUs = 0; // last loss request, or paused tick; 0 = none yet
+        qint64               lastLossUs    = 0; // monotonic time of the last loss event; 0 = none yet
+        int                  gapMs      = 1500; // back-off step, 1500..8000 ms; the gap used is at least 1500 ms per remote peer
+        bool                 paused    = false; // loss continuous at 8000 ms: held back until the loss stops (a whole gap without loss, or the 10 s reset)
+        qint64               lastReqUs     = 0; // last keyframe request really SENT, of any kind (lastPliUs without the paused ticks)
+        qint64               lastKeyUs     = 0; // start of the last keyframe that came out of the depayloader whole; 0 = none yet
+        qint64               awaitUs       = 0; // last loss-driven request not yet answered by a whole keyframe; 0 = none
+        quint64              awaitN        = 0; // its "keyframe request #N" number
+        int                  tickTries     = 0; // requests the tick has made since the last whole keyframe, at most 3
+        // The keyframe now passing the depayloader. Atomics, not under mx: the src-pad probe
+        // reads keyOpenUs on every buffer and must not take a lock there.
+        std::atomic<qint64>  keyOpenUs{0};      // when its first IDR slice came out; 0 = no keyframe open
+        std::atomic<bool>    keyHit{false};     // it lost a packet, or began below its first slice: not a repair
+        // The depayloader's sink pad, for the tick's request (main thread). Weak: the pad
+        // belongs to decodebin3 and may go at any time; g_weak_ref_get is thread-safe.
+        GWeakRef             depaySink;
+    };
+
+    // Number of REMOTE participants in the call. CallManager sets it whenever its participant
+    // set changes, and back to 1 when the call ends. Every subscriber has its own throttle, and
+    // Janus delays a keyframe request that comes within 1 s of the previous one instead of
+    // dropping it, so in a group call the requests of all the viewers of one sender add up at
+    // that sender. Each sender has about this many viewers, so every subscriber spaces its loss
+    // requests at least 1500 ms x this apart: the total per sender stays near one per 1.5 s
+    // whatever the call size. Any thread; values below 1 count as 1.
+    static void setRemotePeerCount(int remotePeers);
+
 signals:
     void localAnswerReady(const QString &sdp);
     void iceCandidateReady(const QString &candidate, int sdpMLineIndex, const QString &sdpMid);
@@ -223,6 +282,11 @@ private:
     std::shared_ptr<AudioOutputCell> m_audioOutput{std::make_shared<AudioOutputCell>()};
     std::atomic<bool> m_audioSwitched{false};        // setAudioOutputDevice moved a live sink
     std::atomic<bool> m_audioFailureReported{false}; // audioOutputFailed already emitted for the latest switch
+    // The `volume` element(s) in front of m_audioSinks, with OUR ref, published and cleared under
+    // m_videoSinkMutex like them; setPlaybackMuted mutes them. m_playbackMuted is written and read
+    // under that lock too, so a pad attaching while it changes cannot miss the change.
+    std::vector<GstElement *> m_audioVolumes;
+    bool m_playbackMuted = false;   // guarded by m_videoSinkMutex
     // Serializes onPadAdded's pad-attach (the gst_bin_add_many into m_pipeline + the
     // m_videoAppsink / m_audioSinks ref-store, video AND audio) against cleanup's
     // snapshot+null of those and m_pipeline. Held by both sides so a streaming-thread pad-add
@@ -252,6 +316,16 @@ private:
     struct JbPrev { quint64 pushed = 0, lost = 0, late = 0, dup = 0, rtx = 0, rtxOk = 0; };
     QTimer            *m_rxStatsTimer = nullptr;
     QHash<quintptr, JbPrev> m_jbPrev;                   // keyed by the jitterbuffer element
+    // Loss-driven keyframe requests (LossPliCell above). Never null, so logReceiveStats
+    // needs no check; the rest is main thread only.
+    std::shared_ptr<LossPliCell> m_lossPli{std::make_shared<LossPliCell>()};
+    bool               m_lossPliOn = false;             // false when TALQ_NO_LOSS_PLI switched it off
+    gulong             m_deepAddedId = 0;               // deep-element-added handler on m_pipeline
+    quint64            m_lossPliLogged = 0;             // m_lossPli->plis at the last [RXSTATS] video line
+    // A keyframe request sent outside onDepayEvent (ICE-connected, bootstrap and liveness
+    // watchdogs) at monotonic time atUs: stamps the loss throttle so a loss right after it does
+    // not ask the sender again. Main thread (start() replaces m_lossPli there).
+    void               noteKeyframeRequested(qint64 atUs);
     void               logReceiveStats();
     int                m_livenessBadTicks = 0;
     int                m_livenessPliCooldown = 0;   // ticks remaining before another forced keyframe

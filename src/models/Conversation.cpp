@@ -19,6 +19,7 @@ Conversation Conversation::fromJson(const QJsonObject &json)
     c.name = json["name"].toString();
     c.status = json["status"].toString(); // 1:1 chats include user status
     c.hasCall = json["hasCall"].toBool();
+    c.callStartTime = json["callStartTime"].toInteger(0);
     c.callFlag = json["callFlag"].toInt();
     c.participantInCallFlags = json["participantInCallFlags"].toInt();
     c.notificationLevel = json["notificationLevel"].toInt(0);

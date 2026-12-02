@@ -97,6 +97,8 @@ QVariant ConversationListModel::data(const QModelIndex &index, int role) const
         case DescriptionRole:   return c.description;
         case ArchivedRole:      return c.archived;
         case ImportantRole:     return c.important;
+        case HasCallRole:       return c.hasCall;
+        case CallStartTimeRole: return c.callStartTime;
         default:                return {};
     }
 }
@@ -127,6 +129,8 @@ QHash<int, QByteArray> ConversationListModel::roleNames() const
         {ArchivedRole,          "isArchived"},
         {ImportantRole,         "isImportant"},
         {MutedUnreadRole,       "mutedUnread"},
+        {HasCallRole,           "hasCall"},
+        {CallStartTimeRole,     "callStartTime"},
     };
 }
 

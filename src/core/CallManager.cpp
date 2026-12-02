@@ -3,6 +3,7 @@
 #include "core/BackgroundEngine.h"
 #include "core/MicInUse.h"
 #include "core/LeakStats.h"
+#include "core/FpsMeter.h"       // fpsFromCount(): the camera enc-queue flow (onLoadTick)
 #include "core/VideoEncoderUtil.h"   // talqAvoidNvenc() latch
 #include "core/HwEncoderProbe.h"   // talqHwEncoderProbeExcludes() — #74 probe exclusions
 #include "core/CallWarmup.h"       // plugin loads moved off the first call's critical path
@@ -602,17 +603,18 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         if (tryAdoptReturningPeer(sessionId)) return;   // #bug3 -- peer back from grace
         if ((m_state == Connecting || m_state == Active)
             && !m_subscribePipelines.contains(sessionId)) {
-            if (m_remoteSessionId.isEmpty()) {
+            // One-to-one only. A group call has no single peer: anyone who just
+            // opens the chat would become "the peer", which stops the call's
+            // participant poll and ends our call when that session leaves it.
+            if (m_remoteSessionId.isEmpty() && isOneToOneCall()) {
                 m_remoteSessionId = sessionId;
                 // Stamp the 1:1 peer USER, as every other adopt site does: the
                 // sibling, leave and hang-up handling are keyed on it, and
                 // "add to call" (promoteOneToOneToGroup) refuses without it.
                 // Never our own account (another device of ours in the room).
-                if (isOneToOneCall()) {
-                    const QString uid = m_signaling->userIdForSession(sessionId);
-                    if (!uid.isEmpty() && uid != m_signaling->userId())
-                        m_remotePeerUserId = uid;
-                }
+                const QString uid = m_signaling->userIdForSession(sessionId);
+                if (!uid.isEmpty() && uid != m_signaling->userId())
+                    m_remotePeerUserId = uid;
                 emit callInfoChanged();
             }
             requestPeerStream(sessionId);
@@ -836,6 +838,20 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         if (m_state != Outgoing && m_state != Connecting
             && m_state != Active && m_state != Reconnecting) return;
         onCallJoinConfirmed("HPB participants update (own session in call)", /*viaHpb*/true);
+    });
+
+    // A moderator ended the call for everyone. The server says so with one
+    // room-wide update (SignalingClient::callEndedForEveryone) and no leave per
+    // session, so neither a peer's leave nor our own flags would show it. Only
+    // once our own join is confirmed: before that the update can be about the
+    // call our join is about to replace, not the one it starts.
+    connect(m_signaling, &SignalingClient::callEndedForEveryone, this,
+            [this](const QString &roomToken) {
+        if (m_callToken.isEmpty() || roomToken != m_callToken || !m_ownJoin.confirmed()) return;
+        if (m_state != Outgoing && m_state != Connecting
+            && m_state != Active && m_state != Reconnecting) return;
+        qInfo() << "CallManager: the call in" << roomToken << "was ended for everyone -- leaving it";
+        teardown("Call ended");
     });
 
     // Keep the self participant mirrored to our own media state.
@@ -1327,6 +1343,15 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
             m_lastRingoutWithVideo = m_withVideo;
             teardown("No answer");
         }
+        // A group call starts in Connecting (startCall) and never rings out.
+        // If our own join is still unconfirmed after the same minute (the
+        // signaling room never acknowledged us, or the join request never came
+        // back), tell the user instead of sitting on "Connecting…" for good.
+        // A one-to-one call cannot get here: every way out of Outgoing, and
+        // acceptCall, stops this timer first.
+        else if (m_state == Connecting && !m_joinedCall) {
+            failCallJoin(0);
+        }
     });
 
     // Stats timer — update call info every 2 seconds
@@ -1610,6 +1635,9 @@ void CallManager::detectGpuClass()
         break;
     }
     if (talqForceSoftwareVideo().load()) hwEnc = false; // runtime HW->x264 fallback latch
+    // onLoadTick: x264 counts as off the hardware decoder's engine only on a box that has a
+    // working hardware encoder, not on one the AlwaysFull override alone makes Capable.
+    m_hwVideoEncoder = hwEnc;
 
     // Low logical-core CPUs demote one tier (even a working encoder shares the
     // box with capture/convert/decode on few threads).
@@ -1866,6 +1894,9 @@ void CallManager::updateCallStats()
             m_signalQuality.remove(sid);
             continue;
         }
+        // A peer's userId can arrive after its subscriber was built (a room join event or a
+        // participants update fills it in), so look again each tick.
+        applyOwnDeviceAudio(sid);
         const int fc = s->videoProvider() ? s->videoProvider()->frameCount() : 0;
         CallParticipant *p = m_participants.value(sid);
         const bool muted   = (p && p->videoMuted());
@@ -2062,6 +2093,12 @@ void CallManager::setState(CallState newState)
         // (Reconnecting→Active, or a "waiting for others" resync) re-enters Active
         // and must NOT restart it, which is what showed 00:00 mid-call.
         if (!m_callElapsed.isValid()) m_callElapsed.start();
+        // The header's call clock runs on m_durationTimer. Most ways into Active
+        // start it themselves, but Reconnecting -> Active does not: it assumes an
+        // earlier Active did. A call whose first media attempt failed while
+        // Connecting (a group call now starts there) reaches Active only that
+        // way. Started only when stopped, so a running clock keeps its phase.
+        if (!m_durationTimer.isActive()) m_durationTimer.start();
         updateCallStats();
         m_statsTimer.start();
         // #155 -- a device picked while ringing, connecting or mid-rebuild could
@@ -2102,6 +2139,9 @@ void CallManager::setState(CallState newState)
     if (newState == Idle) {
         m_callElapsed.invalidate();   // 0.52.10 — reset duration only on a real call end
         clearParticipants();
+        // Back to the default for the next call. Here and not in clearParticipants(), which returns
+        // early when the roster is already empty.
+        SubscribeWebrtcSrc::setRemotePeerCount(1);
     }
     else if (!m_selfParticipant)
         ensureSelfParticipant();
@@ -2128,9 +2168,18 @@ void CallManager::startCall(const QString &token, bool withVideo)
     m_muted = false;
     emit muteChanged();   // fresh call: a mute left over from the last call must not linger on the self tile / PiP
     m_callDuration = 0;
-    setState(Outgoing);
+    // A one-to-one call rings the other person: Outgoing plays the ringback,
+    // the stage says "Calling…", and the ring-out ends it as unanswered. A
+    // group or public room has nobody to wait for (the server rings its
+    // members and each joins when they do), so whoever starts the call is in
+    // it at once, on the path an accepted call takes: Connecting, then Active
+    // when our media connects, where the stage says "Waiting for others to
+    // join". A room that is not in the conversation list yet is one this app
+    // has just created (a new group, a voice room); every one-to-one call
+    // starts from a listed room.
+    setState(isOneToOneCall() ? Outgoing : Connecting);
     setStatusDetail("Joining room");
-    m_ringTimeout.start();
+    m_ringTimeout.start();   // one-to-one: the ring-out; group: a join watchdog (see its handler)
 
     // Joining an ALREADY-ACTIVE call (the remote kept the room/call open):
     // peers already in the call produced no inCall 0->N transition (we cached
@@ -2748,6 +2797,21 @@ bool CallManager::buildAndStartPublisher()
         });
     });
 
+    // 1.0.7 -- an in-place microphone switch did not take (the new device would not open, or
+    // the source went silent). Only a flag and the switch timer here: this fires from inside
+    // PublishPipeline::pollBus(), which must not see its pipeline torn down under it.
+    // applyDeviceSelection() then treats the mic as changed, skips the in-place path and
+    // rebuilds through today's gates (Active, signaling up, no rebuild in flight); the flag
+    // survives until a publisher build reads the selection, so a later Active entry or
+    // signaling reconnect retries it. A stale publisher cannot raise this: every teardown
+    // disconnects it from us first (and its cleanup() ends the watch).
+    connect(m_publishPipeline, &PublishPipeline::micSwitchFailed, this, [this](const QString &reason) {
+        qWarning().noquote() << "CallManager: in-place microphone switch failed (" << reason
+                             << ") -- rebuilding the publisher instead";
+        m_micNeedsRebuild = true;
+        if (!callTornDown()) m_deviceSwitchTimer.start();
+    });
+
     connect(m_publishPipeline, &PublishPipeline::audioError, this, [this](const QString &reason) {
         qWarning() << "CallManager: microphone error:" << reason;
         // Non-fatal (mirrors cameraError): the publisher already fell back to a
@@ -2821,6 +2885,7 @@ bool CallManager::buildAndStartPublisher()
     // #155 -- what this publisher is built with, so a later pick can tell
     // whether the mic or the camera really changed (applyDeviceSelection).
     m_liveMicId = m_deviceManager ? m_deviceManager->selectedInputDeviceId() : QString();
+    m_micNeedsRebuild = false;   // this build runs the selected -> default -> silent chain itself
     m_liveCameraKey = selectedCameraKey();
     m_liveCameraOpened = m_cameraOn;
     if (!m_publishPipeline->start(m_stunServer, effectiveTurnServers(),
@@ -3633,6 +3698,20 @@ void CallManager::acceptCall(bool withVideo) {
     setStatusDetail("Joining room");
     setState(Connecting);
 
+    // A group call has no single peer. The session that rang us is one member
+    // of it, not "the peer" whose leave would end our call while the others
+    // stay, and keeping it as one would also skip the participant poll that
+    // finds everyone else (startCallMedia). Ask for its stream as for any
+    // member (held until our join is confirmed). Only for a room the list knows
+    // as a group: an unknown room may be a brand-new one-to-one, and keeps it.
+    const int roomType = m_conversations ? m_conversations->conversationTypeForToken(m_callToken) : 0;
+    if ((roomType == 2 || roomType == 3) && !m_remoteSessionId.isEmpty()) {
+        const QString caller = m_remoteSessionId;
+        m_remoteSessionId.clear();
+        emit callInfoChanged();
+        requestPeerStream(caller);
+    }
+
     // Same ordering as the outgoing path: signaling room first, then the
     // call API. ensureSignalingRoomJoined() handles participants/active
     // (NC sessionId) + the WS room join + the await.
@@ -3693,6 +3772,13 @@ void CallManager::hangUp() {
     // rejoin the viewed room), which the token-keyed cooldown would miss.
     m_lastHangupSids = m_peerInCallSids;
     if (!m_remoteSessionId.isEmpty()) m_lastHangupSids.insert(m_remoteSessionId);
+    // A group call adopts no single peer (handleParticipantJoined), so it
+    // names every other session that was in it.
+    if (!isOneToOneCall()) {
+        for (auto it = m_participants.cbegin(); it != m_participants.cend(); ++it)
+            if (it.value() && !it.value()->isSelf())
+                m_lastHangupSids.insert(it.key());
+    }
     // Tell the peer this is a DELIBERATE hangup so a 1:1 MCU call ends on their
     // side immediately, instead of waiting out the 28s peer-grace "Reconnecting"
     // hold (which exists to survive a transient drop and can't distinguish the
@@ -3891,15 +3977,18 @@ void CallManager::applyDeviceSelection()
 
     // Microphone and camera: a fresh publisher, through the never-drop rebuild.
     // It re-reads mic, camera, the camera's capture mode and the reference
-    // endpoint, and carries mute and camera on/off over. Neither device can be
-    // swapped in place: the camera source is built once per publisher and
-    // reopens its first device on every re-enable, and a mic that failed to
-    // reopen mid-call would go silently dead (the selected -> default -> silent
-    // fallback runs only when a publisher starts).
+    // endpoint, and carries mute and camera on/off over. The camera cannot be
+    // swapped in place: its source is built once per publisher and reopens its
+    // first device on every re-enable. The mic (1.0.7) moves in place when it is
+    // the only change and the live source is a wasapi2src (see below); a mic
+    // that fails to reopen that way would go silently dead (the selected ->
+    // default -> silent fallback runs only when a publisher starts), so the
+    // publisher watches the switch and a failure comes back here as
+    // m_micNeedsRebuild, which takes the rebuild.
     if (!m_publishPipeline) return;   // the next build reads the selection itself
     const QString micId  = m_deviceManager->selectedInputDeviceId();
     const QString camKey = selectedCameraKey();
-    const bool micChanged = micId != m_liveMicId;
+    const bool micChanged = micId != m_liveMicId || m_micNeedsRebuild;
     bool camChanged = camKey != m_liveCameraKey;
     if (camChanged && !m_liveCameraOpened) {
         // This publisher never opened a camera, and its first enable reads the
@@ -3918,6 +4007,31 @@ void CallManager::applyDeviceSelection()
                 << m_state << ")";
         return;
     }
+    // 1.0.7 -- microphone only: move the live source to the new endpoint in
+    // place. No Reconnecting, no rebuild, no new offer: the peers keep hearing
+    // and seeing us (a rebuild showed them "reconnecting" for seconds). It
+    // needs no signaling itself, but waits for it like the rebuild below: a
+    // failed switch's only recovery IS that rebuild, which waits for signaling,
+    // and switching wasapi2 back is no recovery (a new context whose Start()
+    // fails leaves the ring buffer stopped, and a later good device change
+    // never restarts it), so a pick applied during an outage could leave the
+    // peers hearing nothing for the whole outage while Janus still carries our
+    // media. Waiting keeps the old mic working; the signaling-connected edge
+    // (see the constructor) re-runs this and switches in place then. The
+    // publisher declines (false) when its mic source cannot
+    // switch live -- the silent fallback, a test source, the comms capture,
+    // wasapisrc, autoaudiosrc -- and those rebuild as before. Not after a
+    // failed in-place attempt (m_micNeedsRebuild), and not while a rebuild or
+    // retry is already under way: that build reads the selection itself.
+    if (micChanged && !camChanged && !m_micNeedsRebuild && m_signaling->isConnected()
+        && !m_pubRebuild.blocksNewRebuild(QDateTime::currentMSecsSinceEpoch())
+        && !m_pubRetryTimer.isActive()
+        && m_publishPipeline->switchMicrophoneInPlace(micId)) {
+        qInfo().noquote() << "CallManager: microphone switch" << shown(m_liveMicId) << "->"
+                          << shown(micId) << "-- in place";
+        m_liveMicId = micId;
+        return;
+    }
     // The rebuild would wait for signaling anyway (its offer would be dropped),
     // and the call would sit in Reconnecting for the whole outage with the old
     // devices still working. Stay Active; the signaling-connected edge (see the
@@ -3926,7 +4040,10 @@ void CallManager::applyDeviceSelection()
         qInfo() << "CallManager: device switch waits for signaling to reconnect";
         return;
     }
-    if (micChanged)
+    if (micChanged && m_micNeedsRebuild)
+        qInfo().noquote() << "CallManager: microphone" << shown(micId)
+                          << "did not take in place -- rebuilding the publisher";
+    else if (micChanged)
         qInfo().noquote() << "CallManager: microphone switch" << shown(m_liveMicId) << "->"
                           << shown(micId) << "-- rebuilding the publisher";
     if (camChanged)
@@ -4631,6 +4748,32 @@ int CallManager::selectedSignalingRttMs() const
     return m_signaling ? m_signaling->signalingRttMs() : -1;
 }
 
+// 1.0.7 -- the H.264 decoder decodebin will plug, when it is a hardware one: the highest-ranked
+// video/x-h264 decoder at or above MARGINAL (what autoplugging considers), in the rank order the
+// constructor's decoder inventory prints. Empty when that decoder is software, or there is none.
+// H.264 only: rooms are created "h264,vp8" and TalQ publishes H.264; a VP8 stream's decoder is not
+// checked here.
+static QString hwH264DecoderInUse()
+{
+    QString name;
+    GstCaps *h264 = gst_caps_new_empty_simple("video/x-h264");
+    if (!h264) return name;
+    GList *all = gst_element_factory_list_get_elements(
+        GST_ELEMENT_FACTORY_TYPE_DECODER | GST_ELEMENT_FACTORY_TYPE_MEDIA_VIDEO, GST_RANK_MARGINAL);
+    GList *cand = gst_element_factory_list_filter(all, h264, GST_PAD_SINK, FALSE);
+    cand = g_list_sort(cand, gst_plugin_feature_rank_compare_func);
+    if (cand) {
+        auto *f = GST_ELEMENT_FACTORY(cand->data);
+        const char *klass = gst_element_factory_get_metadata(f, GST_ELEMENT_METADATA_KLASS);
+        if (klass && strstr(klass, "Hardware") != nullptr)
+            name = QString::fromUtf8(GST_OBJECT_NAME(f));
+    }
+    gst_plugin_feature_list_free(cand);
+    gst_plugin_feature_list_free(all);
+    gst_caps_unref(h264);
+    return name;
+}
+
 void CallManager::startLoadController()
 {
     // Kill-switch: TALQ_DISABLE_LOAD_CONTROLLER=1 disables load SHEDDING (falls
@@ -4669,6 +4812,14 @@ void CallManager::startLoadController()
     m_synthDecodeUsage = okD ? d : 0.0;
 
     m_loadController = talq::MediaLoadController();   // fresh state per call
+    m_loadControllerRaw = talq::MediaLoadController();
+    m_loadExclusionLogged = false;
+    m_encQFlowTicks = 0; m_encQBehindRun = 0; m_encQCleanRun = 0; m_encQBurstRun = 0;
+    m_encQBurstHeld = false; m_encQBurstLogged = false; m_encQBurstUnlogged = 0; m_encQBurstTicksSinceLine = 0;
+    m_encQBehindLogged = false; m_encQRecoveredLogged = false;
+    // Once per call (a registry walk). A decoder fault's software demote mid-call is caught per
+    // tick by talqForceSoftwareDecode() in onLoadTick.
+    m_hwH264Decoder = hwH264DecoderInUse();
     m_fpsRamp.reset();   // weak-tier solo fps ramp restarts at 10 fps each call
     if (!m_loadTimer.isActive()) m_loadTimer.start(1000);
 }
@@ -4823,8 +4974,46 @@ void CallManager::onLoadTick()
     // (TALQ_DISABLE_LOAD_CONTROLLER=1). Only the load-SHEDDING work is gated.
 
     // SEND load: real measurement from the publisher's encoder pad probes
-    // (busy-time fraction; >1 when several simulcast encoders run at once).
+    // (sink-to-src time over wall time, summed over the layers, so >1 when several
+    // simulcast encoders run at once; on nvh264enc that time is output lateness,
+    // not busy time -- see the 1.0.7 encode note below).
     const double enc = m_publishPipeline ? m_publishPipeline->encodeUsage() : 0.0;
+
+    // 1.0.7 -- the camera send chain's own "falling behind" signal: frames into and out of the
+    // leaky enc-queue (PublishPipeline::encQueueFlow). Everything after that queue (the shared
+    // convert/scale and videorate, each layer's videoscale and encoder) runs on its one thread, so
+    // a chain that cannot keep up shows as frames the queue discards -- silently, so this is the
+    // only place it is seen. Drained every tick, controller on or off, for [MEDIA] camIn= and
+    // encQDrop=, the drop burst in the controller below and the default-log lines after it.
+    // Behind = the queue passed under 80% of the frames the send cap keeps (the camera's frames,
+    // or cap x window when videorate caps below them; videorate's own drops are downstream and not
+    // counted) and dropped at least 5: in - out also carries the change in the queue's fill (up to
+    // 3 frames), which at a 10-15 fps camera alone reads 20-30%. Not judged with the camera off,
+    // under 10 frames in the window, or in the first 3 ticks of camera frames after each camera
+    // start or publisher build (on a new publisher the first frame through opens the encoder
+    // sessions, and the queue drops while it waits).
+    const PublishPipeline::EncQueueFlow encQ = m_publishPipeline ? m_publishPipeline->encQueueFlow()
+                                                                 : PublishPipeline::EncQueueFlow{};
+    const long long encQDropped = qMax(0LL, encQ.in - encQ.out);
+    const int  camInFps   = talq::fpsFromCount(encQ.in, encQ.elapsedNs);
+    const int  sendFpsCap = m_publishPipeline ? m_publishPipeline->sendFpsCap() : 0;
+    const bool encQFlowing = m_cameraOn && m_publishPipeline
+                             && m_publishPipeline->cameraFirstFrameSeen()
+                             && encQ.elapsedNs > 0 && encQ.in >= 10;
+    m_encQFlowTicks = encQFlowing ? m_encQFlowTicks + 1 : 0;
+    const bool encQJudged = m_encQFlowTicks > 3;
+    bool encQBehind = false;
+    if (encQJudged) {
+        const long long capFrames = (long long)sendFpsCap * encQ.elapsedNs / 1000000000LL;
+        const long long keep = (sendFpsCap > 0) ? qMin(encQ.in, capFrames) : encQ.in;
+        encQBehind = encQDropped >= 5 && encQ.out * 5 < keep * 4;
+    }
+    if (encQBehind) {
+        ++m_encQBehindRun; ++m_encQBurstRun; m_encQCleanRun = 0;
+    } else {
+        m_encQBehindRun = 0; m_encQBurstRun = 0;
+        m_encQCleanRun = encQJudged ? m_encQCleanRun + 1 : 0;
+    }
 
     // RECEIVE load: a work-PROXY from each live subscriber's decoded
     // resolution×fps (webrtcsrc hides its decoder, so a true decode-latency
@@ -4845,11 +5034,193 @@ void CallManager::onLoadTick()
         // The synthetic seam ADDS on top of the measured load, so overload can be
         // injected for validation on the dev box (NVENC won't reproduce it). In
         // production TALQ_TEST_* are unset → pure measured load.
-        s.encodeUsage = enc + m_synthEncodeUsage;
-        s.decodeUsage = dec + m_synthDecodeUsage;
-        s.dropBurst   = false;
-        caps = m_loadController.onTick(s);
+        // 1.0.7 -- the decode estimate counts only where it can be a real cost. It is resolution
+        // x fps calibrated as "one 1080p30 decode = 1.0", i.e. a CPU decode; where the H.264
+        // decoder is hardware that work is on the GPU's decode engine. On a Capable box it was
+        // the whole trip: a received 1080p30 camera alone reads 1.0 (trip 0.85), two 720p30
+        // tiles 0.89, so the controller cut SEND fps 30 -> 20 -> 15 within ~10 s and could step
+        // back only after 12 s in a row below 0.50, which a received stream that size never
+        // allows -- 15 fps for the whole call on a box with headroom (found by reading and
+        // simulating the controller; a candidate for a peer's 13-14 fps, not yet seen in a
+        // log). The encode term stays for QSV, MF and x264 and for single-stream, so a Capable box
+        // whose encoders there really fall behind still sheds fps; on NVENC in simulcast it is
+        // left out too (below), because there it is not load.
+        // Capable does not mean the decoder is off the encode engine: the class is read from the
+        // adapter NAME (an Iris, Arc, Radeon or Vega iGPU counts), and the AlwaysFull override
+        // makes any box Capable. On the single-engine iGPU the controller was built for
+        // (MediaLoadController.h) hardware decode and QSV or MF encode (AMD's encoder reaches us
+        // through MF) share one media engine, and a hybrid laptop that latched talqAvoidNvenc
+        // encodes on QSV on the same Intel iGPU d3d11h264dec (adapter 0) decodes on. So the
+        // estimate is left out only when the encoder cannot be on that engine: NVENC (its own
+        // unit, beside NVDEC), or x264 on the CPU on a box where detectGpuClass found a working
+        // hardware encoder (an mfh264enc stuck in UVBR falls through to x264; TALQ_TEST_X264).
+        // x264 under the AlwaysFull override with no working hardware encoder keeps it: Capable
+        // there is the user's choice, not the hardware's, and the Software tier the box would
+        // otherwise be keeps the estimate. The encoder is the one the publisher actually built
+        // (PublishPipeline::start builds it, camera on or off), so a fallback the ladder took is
+        // seen as it is; with no publisher nothing is left out. Weak and Software tiers keep the
+        // estimate as before. A software-decode demote (a decoder fault, or the persisted latch)
+        // brings the term back on the next tick. The test seam (TALQ_TEST_DECODE_USAGE) still
+        // adds on top; [MEDIA] keeps printing the raw estimate.
+        const QString videoEncoder = m_publishPipeline ? m_publishPipeline->videoEncoderFactory()
+                                                       : QString();
+        const bool encodeOffDecodeEngine =
+            videoEncoder == QLatin1String("nvh264enc")
+            || (m_hwVideoEncoder && (videoEncoder == QLatin1String("x264enc")
+                                     || videoEncoder == QLatin1String("vp8enc")));
+        const bool decodeOffCpu = m_gpuClass == talq::GpuClass::Capable
+                                  && !m_hwH264Decoder.isEmpty()
+                                  && !talqForceSoftwareDecode().load()
+                                  && encodeOffDecodeEngine;
+        s.decodeUsage = (decodeOffCpu ? 0.0 : dec) + m_synthDecodeUsage;
+        // 1.0.7 -- nor does the encode reading on a Capable box whose publisher runs nvh264enc in
+        // simulcast: there it measures how LATE each encoder's output comes, not how busy the
+        // encoder is. The pad probe (PublishPipeline::onEncodeProbe) stamps each layer's input in
+        // one slot that every new frame overwrites and adds the sink-to-src time when a frame comes
+        // out. nvh264enc submits a frame and returns; its own output thread pushes the result later
+        // (up to 5 frames in flight per session), so that time is GPU queueing, other NVENC users,
+        // thread wake-up and lock waits, which a pipelined encoder carries at 30 fps. It reads up to
+        // ~1 per layer when outputs land late in the frame interval, summed over three layers.
+        // Field, a tester's 1.0.6 log (Capable, two Turing GPUs, three nvh264enc layers): enc=2.41
+        // at 30 fps, 2.81 at 20, 3.40 at 15, then a median 1.69 and never below 0.85 at 15 fps --
+        // per frame and layer 27 ms at 30 fps, 38-76 ms at 15. A busy-time reading halves with the
+        // frames; this one did not, so the controller cut send fps 30 -> 20 -> 15 within 6 s and,
+        // with stepping down needing 12 ticks in a row below 0.50, held 15 fps until hang-up (its
+        // layer steps did nothing: a Capable box keeps all three layers, PublishPipeline's
+        // m_layerFloor). The decode estimate was not the cause there (dec <= 0.27; a replay
+        // decides the same without it). What stands in for it: a Capable NVENC simulcast sender
+        // whose encoders really fall behind makes the leaky encoder input queue (3 buffers) drop
+        // frames, which the enc-queue flow above counts; two ticks of that trip the drop burst
+        // below, and five are logged by default. Whether that tester's encoders held 30 fps is NOT
+        // proven -- [MEDIA] encQDrop= and txFps= read against camIn= answer it in the next field
+        // log. Single-stream keeps the term (the evidence is three
+        // encoders summed, and the weak-tier fps ramp below steers on it), and so do QSV, MF and
+        // x264, whose reading was not shown to be latency. TALQ_TEST_SINGLE_STREAM is checked here
+        // because PublishPipeline::start builds one encoder for it while isSingleStream() stays
+        // false. The test seam (TALQ_TEST_ENCODE_USAGE) still adds on top; [MEDIA] keeps printing
+        // the raw enc.
+        const bool encodeReadsLatency = m_gpuClass == talq::GpuClass::Capable
+                                        && videoEncoder == QLatin1String("nvh264enc")
+                                        && m_publishPipeline && !m_publishPipeline->isSingleStream()
+                                        && !qEnvironmentVariableIsSet("TALQ_TEST_SINGLE_STREAM");
+        s.encodeUsage = (encodeReadsLatency ? 0.0 : enc) + m_synthEncodeUsage;
+        // 1.0.7 -- where the encode reading is left out, the enc-queue's drops stand in for it:
+        // behind (above) for 2 ticks in a row trips the controller's drop burst
+        // (MediaLoadController::onTick: two rungs at once, past the sustain count and cooldown).
+        // It fires on the tick the 2-tick streak completes and the streak restarts, because onTick
+        // steps two rungs on EVERY tick the flag is set: held, it would reach L6 in 3 s and need
+        // ~72 s of quiet to walk back. Not fired once videorate already caps below the camera's
+        // rate (2 fps of slack for the 1 s window's jitter): the controller has then made its
+        // move, and a chain whose bottleneck sits before videorate (the shared convert/scale run
+        // every camera frame) is not relieved by more fps rungs -- they would ratchet it to the
+        // floor and hold it there for a minute for nothing; the default-log line below still
+        // reports it. Nor when the two rungs would not take the send fps below the camera's own
+        // rate (the same 2 fps of slack): only the fps relieves anything here -- this path is a
+        // Capable box, whose layer rungs are ignored (PublishPipeline's m_layerFloor) and whose
+        // receive caps are disabled (below) -- so a camera that itself runs at ~15 fps (low light)
+        // gained nothing from bursts to fps 20 and 15 but L4-L6 held for ~72 s, its cap kept after
+        // the light came back. Known gap: a 20 fps camera now gets no burst from L0 either (two
+        // rungs land on fps 20), though fps 15 would relieve it. What the burst would set is read
+        // off a copy of the controller, fed the same sample. Nor at the top rung, where a burst
+        // changes nothing.
+        // Only here: on the other encoders the encode reading still trips the controller, and a
+        // two-rung jump on top of it was not validated there. Expect a sawtooth on a box that
+        // cannot hold 30 fps: with both terms left out the controller reads load 0 between bursts,
+        // so it walks back to fps 30 after ~24 quiet ticks (12 per rung) and re-trips ~2 ticks
+        // later -- 2-3 s of drops and one burst per ~27 s cycle, logged in full the first time and
+        // as a count at most once a minute after. Bounded, and better than no protection; a
+        // re-probe backoff would be new controller policy.
+        // The ladder the rungs come from: onTick picks it every tick from the sample
+        // (decodeUsage > encodeUsage = the RECEIVE ladder), and here the encode reading is 0. With
+        // the decode estimate counted (no hardware H.264 decoder found, or the software-decode
+        // demote or latch) and any peer video decoding, every rung came from the receive ladder,
+        // whose first two only cap the receive side, which is disabled: the first burst left the
+        // send chain as it was while its line said "send lyr2/fps30". The send side made dominant on
+        // the burst tick alone would not hold either: the next tick picks the receive ladder again
+        // and the same level gives fps 30 back. So from a burst until the controller is back at L0
+        // the sample goes in with the whole reading on the send side: the same load (the sum the
+        // thresholds read), the SEND ladder's rungs.
+        if (!encodeReadsLatency || m_loadController.loadLevel() == 0) m_encQBurstHeld = false;
+        talq::LoadSample sendSide = s;
+        sendSide.encodeUsage += sendSide.decodeUsage;
+        sendSide.decodeUsage = 0.0;
+        bool encQBurst = false;
+        if (encodeReadsLatency && m_encQBurstRun >= 2
+            && (sendFpsCap == 0 || sendFpsCap + 2 >= camInFps)
+            && m_loadController.loadLevel() < talq::MediaLoadController::maxLevel()) {
+            talq::MediaLoadController trial = m_loadController;
+            talq::LoadSample burst = sendSide;
+            burst.dropBurst = true;
+            encQBurst = trial.onTick(burst).sendFps + 2 < camInFps;
+        }
+        if (encQBurst) {
+            m_encQBurstRun = 0;
+            m_encQBurstHeld = true;
+        }
+        talq::LoadSample fed = m_encQBurstHeld ? sendSide : s;
+        fed.dropBurst = encQBurst;
+        caps = m_loadController.onTick(fed);
         loadLevel = m_loadController.loadLevel();
+        // The burst line: the first of each publisher build in full, then a count at most once a
+        // minute (1 s ticks): a sawtooth that lasts the call logged one per ~27 s cycle, outside the
+        // [MEDIA] gate. (The "send-FPS adapt" line PublishPipeline prints for each fps change it
+        // brings is not throttled here.)
+        ++m_encQBurstTicksSinceLine;
+        if (encQBurst) ++m_encQBurstUnlogged;
+        if (encQBurst && !m_encQBurstLogged) {
+            qInfo().noquote().nospace()
+                << "CallManager: load controller -- the camera encoder input queue dropped "
+                << encQDropped << " of " << encQ.in << " frames this tick, behind "
+                << m_encQBehindRun << " ticks in a row (" << videoEncoder
+                << " in simulcast, whose encode reading is not counted): drop burst, send lyr"
+                << caps.sendLayerCeiling << "/fps" << caps.sendFps << " (L" << loadLevel
+                << "); later bursts are counted, at most one line a minute";
+            m_encQBurstLogged = true;
+            m_encQBurstUnlogged = 0;
+            m_encQBurstTicksSinceLine = 0;
+        } else if (m_encQBurstUnlogged > 0 && m_encQBurstTicksSinceLine >= 60) {
+            qInfo().noquote().nospace()
+                << "CallManager: load controller -- " << m_encQBurstUnlogged << " more drop burst"
+                << (m_encQBurstUnlogged > 1 ? "s" : "") << " (camera encoder input queue behind, "
+                << videoEncoder << " in simulcast) since the last burst line " << m_encQBurstTicksSinceLine
+                << " s ago; now send lyr" << caps.sendLayerCeiling << "/fps" << caps.sendFps
+                << " (L" << loadLevel << ")";
+            m_encQBurstUnlogged = 0;
+            m_encQBurstTicksSinceLine = 0;
+        }
+        // Say so once, on the first tick where leaving a term out changes what the controller
+        // decides: its twin is fed the RAW estimate and encode reading, so "would have set" is
+        // what 1.0.6 would have done, and is the controller itself whenever nothing is left out.
+        if (!decodeOffCpu && !encodeReadsLatency) {
+            m_loadControllerRaw = m_loadController;
+        } else if (!m_loadExclusionLogged) {
+            talq::LoadSample raw = s;
+            raw.dropBurst = false;   // 1.0.6 had no drop burst (nor the send-side hold above)
+            raw.encodeUsage = enc + m_synthEncodeUsage;
+            raw.decodeUsage = dec + m_synthDecodeUsage;
+            const talq::LoadCaps would = m_loadControllerRaw.onTick(raw);
+            if (would.sendFps != caps.sendFps || would.sendLayerCeiling != caps.sendLayerCeiling) {
+                m_loadExclusionLogged = true;
+                QStringList leftOut;
+                if (decodeOffCpu)
+                    leftOut << QStringLiteral("received video decodes in hardware (%1) and the camera "
+                                              "encodes off that engine (%2), so the decode estimate "
+                                              "dec=%3 is not counted as load")
+                                   .arg(m_hwH264Decoder, videoEncoder, QString::number(dec, 'f', 2));
+                if (encodeReadsLatency)
+                    leftOut << QStringLiteral("the camera encodes on NVENC (%1) in simulcast, so the "
+                                              "encode reading enc=%2 (how late the encoders' output "
+                                              "comes, not encoder load) is not counted as load")
+                                   .arg(videoEncoder, QString::number(enc, 'f', 2));
+                qInfo().noquote().nospace()
+                    << "CallManager: load controller -- on this Capable box "
+                    << leftOut.join(QStringLiteral("; ")) << "; counting "
+                    << (leftOut.size() > 1 ? "them" : "it") << " would have set send lyr"
+                    << would.sendLayerCeiling << "/fps" << would.sendFps << " (L"
+                    << m_loadControllerRaw.loadLevel() << ") instead of lyr" << caps.sendLayerCeiling
+                    << "/fps" << caps.sendFps << " (L" << loadLevel << ")";
+            }
+        }
         if (m_publishPipeline) {
             int fps = caps.sendFps;
             if (m_publishPipeline->isSingleStream()) {
@@ -4880,6 +5251,31 @@ void CallManager::onLoadTick()
         applyReceiveLoadCaps(2, false);
     }
 
+    // 1.0.7 -- default-log trace of a camera send chain that falls behind (encQBehind above) for
+    // 5 ticks in a row: once per publisher build, and once more when it has kept up for 5 ticks
+    // again. Outside the m_mediaDiag gate on purpose: [MEDIA] is off by default and the enc-queue
+    // drops frames without a word, so a default field log could not otherwise tell an encoder
+    // that fell behind from a capped send rate or a slow camera. Every box, controller on or off.
+    if (!m_encQBehindLogged && m_encQBehindRun >= 5) {
+        m_encQBehindLogged = true;
+        qInfo().noquote().nospace()
+            << "CallManager: camera send chain is falling behind -- for " << m_encQBehindRun
+            << " s the encoder input queue has dropped frames; this tick it passed "
+            << encQ.out << " of " << encQ.in << " camera frames (camIn=" << camInFps
+            << " fps, send cap "
+            << (sendFpsCap > 0 ? QString::number(sendFpsCap) + QStringLiteral(" fps") : QStringLiteral("none"))
+            << ", encoder " << (m_publishPipeline ? m_publishPipeline->videoEncoderFactory() : QString())
+            << ", load L" << loadLevel << ")";
+    } else if (m_encQBehindLogged && !m_encQRecoveredLogged && m_encQCleanRun >= 5) {
+        m_encQRecoveredLogged = true;
+        qInfo().noquote().nospace()
+            << "CallManager: camera send chain caught up -- for " << m_encQCleanRun
+            << " s the encoder input queue has kept up; this tick it passed " << encQ.out
+            << " of " << encQ.in << " camera frames (send cap "
+            << (sendFpsCap > 0 ? QString::number(sendFpsCap) + QStringLiteral(" fps") : QStringLiteral("none"))
+            << ", load L" << loadLevel << ")";
+    }
+
     // Everything below is the verbose freeze/leak diagnostics, OFF by default
     // (m_mediaDiag — Settings "Verbose call diagnostics" or TALQ_MEDIA_DIAG).
     // It's the last work in this tick, so just bail when disabled rather than
@@ -4903,9 +5299,26 @@ void CallManager::onLoadTick()
     // (-1 = not watched / none yet). `aec=` only says the probe ELEMENT exists, so it read 1
     // for the 254 s the reference was dead on 2026-10-29; this is the field that grows.
     const qint64 aecRefAge = m_publishPipeline ? m_publishPipeline->aecReferenceAgeMs() : -1;
+    // txFps = layer-0 frames per second out of the encoder: what is actually sent, after the
+    // controller's videorate cap and any frames the leaky encoder queue dropped (caps= is only
+    // what the controller asked for; 1.0.6 logged no send rate, so a 15 fps cap could not be
+    // told from an encoder that could not keep up). It is the 2 s cache updateCallStats() drains
+    // for the self-tile badge -- draining sendFps() here as well would corrupt both -- so two
+    // lines in a row can share one window. A publisher's first drain reads 0 by construction (no
+    // earlier read to measure from), so txFps=0 for ~2 s after entering Active or a rebuild is
+    // not "sending nothing". -1 while the stats timer is stopped (not Active): the cache is then
+    // a previous window's, possibly a previous call's. Read it against camIn= (frames per second
+    // into the encoder queue: the camera's rate after the background stage, whatever its mode;
+    // this tick's 1 s window, where txFps is the 2 s one) and encQDrop= (frames per second that
+    // queue dropped because the chain after it fell behind): txFps under caps= with encQDrop=0 is
+    // a camera or background stage delivering fewer frames, which camIn= shows; with encQDrop>0
+    // it is the chain after the queue (encoders, per-layer scaling). [LEAK] bgPass counts only
+    // background-off pass-through frames, so it is no camera rate with a background effect on.
+    const int txFps = m_statsTimer.isActive() ? m_sendFps : -1;
     qInfo().noquote() << QString(
         "[MEDIA] st=%1 cam=%2 camFrame=%3 pub=%4 aec=%5 enc=%6 dec=%7 load=L%8 "
-        "caps=lyr%9/fps%10 rxPeers=%11 rxPeak=%12p share=%13 lc=%14 aecRefAge=%15")
+        "caps=lyr%9/fps%10 rxPeers=%11 rxPeak=%12p share=%13 lc=%14 aecRefAge=%15 txFps=%16 "
+        "camIn=%17 encQDrop=%18")
         .arg(int(m_state))
         .arg(camOn ? 1 : 0).arg(camFrame ? 1 : 0).arg(pubRun ? 1 : 0).arg(aecOn ? 1 : 0)
         .arg(QString::number(enc, 'f', 2))
@@ -4916,7 +5329,10 @@ void CallManager::onLoadTick()
         .arg(peerPeakRxHeight())
         .arg(m_screenSharing ? 1 : 0)
         .arg(m_loadControllerEnabled ? 1 : 0)
-        .arg(aecRefAge);
+        .arg(aecRefAge)
+        .arg(txFps)
+        .arg(camInFps)
+        .arg(talq::fpsFromCount(encQDropped, encQ.elapsedNs));
 
     // [LEAK] 0.51.x OOM hunt: per-frame cross-thread delivery gauges. prevPend /
     // subPend = frames POSTED to the Qt main thread minus those DELIVERED — if
@@ -5932,10 +6348,10 @@ void CallManager::startCallMedia()
                                       " session (field 2026-07-13). Ending call.";
                         teardown("Call ended before media could be established");
                     }
-                    // A group call that went Active before the first tick is never
-                    // adopted, so this poll never stops: once every other row has a
-                    // tile, ask at the slow rate (talq::callPeerPollIntervalMs); back
-                    // to the fast one as soon as a row has none. A handler above can
+                    // A group call is never adopted, so this poll never stops: once
+                    // every other row has a tile (none at all while we wait alone),
+                    // ask at the slow rate (talq::callPeerPollIntervalMs); back to
+                    // the fast one as soon as a row has none. A handler above can
                     // end the call (the timer is then gone) or a newer call can own it.
                     if (pollGen == m_callGen && m_callPollTimer && m_state != Idle
                         && m_remoteSessionId.isEmpty()) {
@@ -6037,9 +6453,10 @@ void CallManager::noteRestPeerEvidence(const QString &ncSid, const QString &disp
 
     // Promote on the FIRST evidence, from Outgoing ONLY: an outgoing call we
     // placed, not yet adopted. Never from Incoming/acceptCall (an HPB-detected ring
-    // latches m_remoteSessionId before the poll can even start; a REST-detected
-    // ring does NOT -- 2026-11-02 -- and relies on the adopt gate in
-    // onParticipantJoinedCall instead), never from
+    // latches m_remoteSessionId before the poll can even start, and in a known
+    // group room acceptCall lets it go so the poll registers everyone; a
+    // REST-detected ring does NOT latch -- 2026-11-02 -- and relies on the adopt
+    // gate in onParticipantJoinedCall instead), never from
     // Ending/teardown, and never twice (m_restPromoted). The normal HPB adopt
     // path remains the sole owner of m_remoteSessionId.
     if (m_state == Outgoing && !m_restPromoted && m_remoteSessionId.isEmpty()) {
@@ -6225,6 +6642,7 @@ void CallManager::stopAllPipelines()
     // session id. Reset them with the rest of the per-call subscriber state.
     m_subStall.clear();
     m_signalQuality.clear();   // per-tile signal-quality glyph — same lifecycle as m_subStall
+    m_ownDeviceSids.clear();   // applyOwnDeviceAudio's log-once set is per call
     m_pubStall.reset();
     m_subCandidates.clear();
     m_pubRetryTimer.stop();
@@ -6471,6 +6889,9 @@ CallParticipant *CallManager::ensureParticipant(const QString &sessionId, const 
     auto *p = new CallParticipant(sessionId, /*isSelf*/false, this);
     p->setDisplayName(name);
     m_participants.insert(sessionId, p);
+    // The subscribers read how many remote peers the call has; self is never in m_participants,
+    // so its size is that count.
+    SubscribeWebrtcSrc::setRemotePeerCount(int(m_participants.size()));
     m_participantOrder.append(p);
     connect(p, &CallParticipant::changed, this, &CallManager::participantsChanged);
     emit participantAdded(p);
@@ -6509,6 +6930,7 @@ void CallManager::removeParticipant(const QString &sessionId)
     if (it == m_participants.end()) return;
     CallParticipant *p = it.value();
     m_participants.erase(it);
+    SubscribeWebrtcSrc::setRemotePeerCount(int(m_participants.size()));   // see ensureParticipant
     m_participantOrder.removeOne(p);
     emit participantRemoved(sessionId);
     emit participantsChanged();
@@ -6563,7 +6985,14 @@ void CallManager::handleParticipantJoined(const QString &sessionId, int flags, c
         return;
     }
 
-    if ((m_state == Outgoing || m_state == Connecting
+    // Connecting adopts for a one-to-one call only. A group call is joined at
+    // once (startCall) or accepted into Connecting, and there the first joiner
+    // is not "the peer": adopting it would stop the participant poll and end
+    // our call when that one person leaves. Group joiners take the
+    // registration path at the end, as any join into a running group call does.
+    // Outgoing is one-to-one only and stays ungated: its only ways out are this
+    // adopt and the REST backstop.
+    if ((m_state == Outgoing || (m_state == Connecting && isOneToOneCall())
          // 2026-07-13 — REST-evidence backstop follow-through: when the HPB
          // never announced the answered callee, noteRestPeerEvidence()
          // promoted us to Connecting on the REST poll's evidence alone, and
@@ -7245,6 +7674,8 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
     });
 
     m_subscribePipelines[fromSessionId] = sub;
+    // Before start(), so the first audio pad of another device of ours is already silent.
+    applyOwnDeviceAudio(fromSessionId);
     // A re-subscribe after a failure never narrows its TURN hosts: the relay
     // it lost can belong to a POP that still answers the RTT probe.
     const bool subRecovery = m_subscriberRecoveries.value(fromSessionId) > 0;
@@ -7281,6 +7712,34 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
         qInfo() << "CallManager: flushed" << int(early.size())
                 << "queued remote ICE candidates into subscriber" << fromSessionId.left(20)
                 << "sid=" << sid;
+}
+
+// 2026-12-02 live call: the phone of the same account joined the call this desktop was in.
+// The desktop played the phone's microphone through the laptop speakers, the phone picked
+// that up again and sent it back: an audible feedback loop until the phone was muted. The
+// user is in the room already, so another device of theirs has nothing to be heard for;
+// its video stays (the Android app does the same since 0.13.4).
+// Same user = the userId the signaling server gave that session equals ours. BOTH must be
+// known: a guest, a session whose userId has not arrived yet, or us as a guest is never
+// silenced, and nothing is undone on an unknown id. A userId can arrive after the subscriber
+// was built, hence the re-apply from updateCallStats. Only this peer's own playback chain
+// is muted (SubscribeWebrtcSrc::setPlaybackMuted); the AEC reference, the loopback of what
+// the speaker really plays, is not touched and simply no longer carries this peer.
+void CallManager::applyOwnDeviceAudio(const QString &sessionId)
+{
+    SubscribeWebrtcSrc *sub = m_subscribePipelines.value(sessionId);
+    if (!sub || !m_signaling) return;
+    const QString peerUser = m_signaling->userIdForSession(sessionId);
+    if (peerUser.isEmpty()) return;   // not known yet: leave the playback as it is
+    const bool own = talq::isOwnOtherSession(!m_signaling->userId().isEmpty(),
+                                             peerUser == m_signaling->userId(),
+                                             sessionId == m_signaling->sessionId());
+    sub->setPlaybackMuted(own);
+    if (own && !m_ownDeviceSids.contains(sessionId)) {
+        m_ownDeviceSids.insert(sessionId);
+        qInfo().noquote() << "CallManager:" << sessionId.left(8)
+                          << "is another device of this user -- its sound is not played (would echo)";
+    }
 }
 
 // An answer/candidate for a camera sid this call has already replaced was

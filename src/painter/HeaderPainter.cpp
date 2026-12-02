@@ -24,6 +24,20 @@
 #include <QTimer>
 #include <QLinearGradient>
 
+namespace {
+// How long a running call has lasted: "m:ss", or "h:mm:ss" from an hour on.
+QString callElapsedText(qint64 secs)
+{
+    const qint64 h = secs / 3600;
+    const qint64 m = (secs % 3600) / 60;
+    const qint64 s = secs % 60;
+    if (h > 0)
+        return QStringLiteral("%1:%2:%3").arg(h)
+            .arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
+    return QStringLiteral("%1:%2").arg(m).arg(s, 2, 10, QLatin1Char('0'));
+}
+} // namespace
+
 // ═══════════════════════════════════════════════════════
 // Constructor
 // ═══════════════════════════════════════════════════════
@@ -55,6 +69,12 @@ HeaderPainter::HeaderPainter(QWidget *parent)
         if (m_loadingPhase > 1.0) m_loadingPhase -= 1.0;
         update();
     });
+
+    // Ticks the "Join call · m:ss" pill. Runs only while a call with a known
+    // start time is offered (setCallInProgress).
+    m_callClock = new QTimer(this);
+    m_callClock->setInterval(1000);
+    connect(m_callClock, &QTimer::timeout, this, [this]() { update(); });
 }
 
 // ═══════════════════════════════════════════════════════
@@ -228,6 +248,16 @@ void HeaderPainter::setCallDuration(int v) {
 void HeaderPainter::setCallsAvailable(bool v) {
     if (m_callsAvailable == v) return;
     m_callsAvailable = v;
+    update();
+}
+
+void HeaderPainter::setCallInProgress(bool running, qint64 startedSecs) {
+    if (!running) startedSecs = 0;
+    if (m_callInProgress == running && m_callStartedSecs == startedSecs) return;
+    m_callInProgress = running;
+    m_callStartedSecs = startedSecs;
+    if (running && startedSecs > 0) m_callClock->start();
+    else m_callClock->stop();
     update();
 }
 
@@ -418,13 +448,66 @@ void HeaderPainter::paintEvent(QPaintEvent *)
                         m_hoveredButton == 3, m_pressedButton == 3);   // Video camera
         rightX -= spacing;
 
-        // Audio call button
-        rightX -= ButtonSize;
-        m_audioCallRect = QRectF(rightX, btnY, ButtonSize, ButtonSize);
-        paintCallButton(painter, m_audioCallRect, m_theme.success,
-                        QStringLiteral("\uE717"),
-                        m_hoveredButton == 2, m_pressedButton == 2);   // Phone
-        rightX -= spacing;
+        if (m_callInProgress) {
+            // A call is running here and this app is in none: the audio button
+            // becomes a labelled "Join call" pill, with how long the call has run
+            // when the server says when it started. It keeps the audio button's
+            // id (2), so its click joins exactly as that button starts a call;
+            // the video button beside it joins with the camera on.
+            QFont pillFont = m_theme.bodyFont();
+            pillFont.setPixelSize(m_theme.fontSizeSmall);
+            pillFont.setWeight(QFont::DemiBold);
+            const QFontMetricsF pillFM(pillFont);
+            // Every digit is measured as its widest, so the pill does not twitch
+            // as the seconds tick (it grows only when a digit is added).
+            auto pillWidth = [&pillFM](const QString &text) {
+                QString widest = text;
+                for (QChar &ch : widest)
+                    if (ch.isDigit()) ch = QLatin1Char('0');
+                return qreal(qCeil(10 + 14 + 6 + pillFM.horizontalAdvance(widest) + 12));
+            };
+            // The title keeps at least 120 px: a narrow header drops the time
+            // first, then the label (search, reminders and info still sit left
+            // of the pill). Without a label the plain audio button stands in,
+            // its handset green at rest so the running call still shows; its
+            // tooltip says it joins.
+            const qreal toolsW = m_conversationToken.isEmpty() ? 0 : 3 * (ButtonSize + spacing);
+            auto leavesTitleRoom = [&](qreal needW) { return rightX - needW - toolsW - x >= 120; };
+            QString label = tr("Join call");
+            if (!leavesTitleRoom(pillWidth(label))) {
+                label.clear();
+            } else if (m_callStartedSecs > 0) {
+                // Clamped: a clock behind the server's must not show a negative time.
+                const qint64 secs = qMax<qint64>(0, QDateTime::currentSecsSinceEpoch()
+                                                        - m_callStartedSecs);
+                const QString timed = tr("Join call \u00B7 %1").arg(callElapsedText(secs));
+                if (leavesTitleRoom(pillWidth(timed)))
+                    label = timed;
+            }
+            if (label.isEmpty()) {
+                rightX -= ButtonSize;
+                m_audioCallRect = QRectF(rightX, btnY, ButtonSize, ButtonSize);
+                paintCallButton(painter, m_audioCallRect, m_theme.success,
+                                QStringLiteral("\uE717"),
+                                m_hoveredButton == 2, m_pressedButton == 2,
+                                m_theme.success);   // Phone, green at rest
+            } else {
+                const qreal pillW = pillWidth(label);
+                rightX -= pillW;
+                m_audioCallRect = QRectF(rightX, btnY, pillW, ButtonSize);
+                paintJoinCallPill(painter, m_audioCallRect, label, pillFont,
+                                  m_hoveredButton == 2, m_pressedButton == 2);
+            }
+            rightX -= spacing;
+        } else {
+            // Audio call button
+            rightX -= ButtonSize;
+            m_audioCallRect = QRectF(rightX, btnY, ButtonSize, ButtonSize);
+            paintCallButton(painter, m_audioCallRect, m_theme.success,
+                            QStringLiteral("\uE717"),
+                            m_hoveredButton == 2, m_pressedButton == 2);   // Phone
+            rightX -= spacing;
+        }
     }
 
     // Search button (shown when a conversation is active)
@@ -790,6 +873,43 @@ void HeaderPainter::paintButtonChrome(QPainter *p, const QRectF &rect,
     }
 }
 
+void HeaderPainter::paintJoinCallPill(QPainter *p, const QRectF &rect, const QString &label,
+                                      const QFont &font, bool hovered, bool pressed)
+{
+    // The success green, the colour of the audio button's pressed glyph: calls
+    // are green in the header. The fill is the same in every state, so its ink
+    // is one pair to keep readable: inkOn() picks whichever of the theme's inks
+    // reads best on it. Hover rings the pill in its own colour; pressed sinks
+    // it by a pixel.
+    const qreal d = ButtonChrome;
+    const QRectF pill(rect.left(), rect.center().y() - d / 2.0, rect.width(), d);
+    p->save();
+    p->setPen(Qt::NoPen);
+    if (hovered && !pressed) {
+        QColor halo = m_theme.success;
+        halo.setAlphaF(0.45);
+        p->setBrush(halo);
+        const QRectF ring = pill.adjusted(-2, -2, 2, 2);
+        p->drawRoundedRect(ring, ring.height() / 2.0, ring.height() / 2.0);
+    }
+    const QRectF body = pressed ? pill.adjusted(1, 1, -1, -1) : pill;
+    p->setBrush(m_theme.success);
+    p->drawRoundedRect(body, body.height() / 2.0, body.height() / 2.0);
+
+    // Laid out as paintEvent measured it: 10 | glyph 14 | 6 | text | 12.
+    const QColor ink = m_theme.inkOn(m_theme.success);
+    constexpr qreal kGlyph = 14;
+    VectorIcons::draw(*p, QStringLiteral("call"),
+                      QRectF(pill.left() + 10, pill.center().y() - kGlyph / 2.0, kGlyph, kGlyph),
+                      ink);
+    p->setPen(ink);
+    p->setFont(font);
+    const qreal textX = pill.left() + 10 + kGlyph + 6;
+    p->drawText(QRectF(textX, pill.top(), pill.right() - 12 - textX, pill.height()),
+                Qt::AlignLeft | Qt::AlignVCenter, label);
+    p->restore();
+}
+
 void HeaderPainter::paintBackButton(QPainter *p, const QRectF &rect,
                                     bool hovered, bool pressed)
 {
@@ -816,13 +936,15 @@ void HeaderPainter::paintBackButton(QPainter *p, const QRectF &rect,
 }
 
 void HeaderPainter::paintCallButton(QPainter *p, const QRectF &rect, const QColor &accentColor,
-                                     const QString &icon, bool hovered, bool pressed)
+                                     const QString &icon, bool hovered, bool pressed,
+                                     const QColor &restColor)
 {
     paintButtonChrome(p, rect, hovered, pressed);
 
-    // Calm at rest (secondary ink), the button's own accent only on intent.
-    // Pressed reads one notch brighter than hover so the click registers.
-    QColor drawColor = m_theme.textSecondary;
+    // Calm at rest (secondary ink, or `restColor` when the button has news to
+    // show), the button's own accent only on intent. Pressed reads one notch
+    // brighter than hover so the click registers.
+    QColor drawColor = restColor.isValid() ? restColor : m_theme.textSecondary;
     if (pressed)      drawColor = accentColor;
     else if (hovered) drawColor = m_theme.textPrimary;
     const QPointF c = rect.center();
@@ -1113,8 +1235,8 @@ QString HeaderPainter::tooltipFor(int id) const
     switch (id) {
     case 0: return tr("Expand sidebar");
     case 1: return tr("Back");
-    case 2: return tr("Audio call");
-    case 3: return tr("Video call");
+    case 2: return m_callInProgress ? tr("Join the call in progress") : tr("Audio call");
+    case 3: return m_callInProgress ? tr("Join with video") : tr("Video call");
     case 4: return tr("Search in conversation");
     case 5: return tr("Upcoming reminders");
     case 6: return tr("Conversation info");

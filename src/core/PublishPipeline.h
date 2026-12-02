@@ -71,12 +71,28 @@ public:
     void setRemoteAnswer(const QString &sdp);
     void addIceCandidate(const QString &candidate, int sdpMLineIndex, const QString &sdpMid);
     void setMuted(bool muted);
+    // 1.0.7 -- move the live microphone to another capture endpoint WITHOUT rebuilding the
+    // publisher: no new webrtcbin, SSRCs or offer, the camera and the mute state untouched, so
+    // the peers never see the stream go away. Empty = the system default. Only a wasapi2src
+    // can do it (a "device" set while PLAYING makes it build the new WASAPI context in the
+    // background, swap it in with the format it already negotiated, and restart); returns
+    // false for anything else -- the silent fallback, a test source, the comms appsrc,
+    // wasapisrc, autoaudiosrc -- and when not running, and the caller rebuilds instead.
+    // The set runs on GStreamer's pool thread (it waits for wasapi2's I/O thread); this
+    // only dispatches it and watches the result: micSwitchFailed() if it does not take.
+    bool switchMicrophoneInPlace(const QString &deviceId);
     bool isRunning() const { return m_running; }
     bool isSingleStream() const { return m_singleStream; }
     bool isCameraOn() const { return m_cameraEnabled; }
     bool usesH264() const { return m_useH264; }
     // e.g. "H264 · nvh264enc · hw" — for the call codec/quality telemetry.
     QString encoderDescription() const { return m_encoderDesc; }
+    // The factory the video encoders were actually built from ("nvh264enc", "qsvh264enc",
+    // "mfh264enc", "x264enc", "vp8enc"), set by start() from layer 0 (every layer takes the same
+    // one); empty before that. What was built, not what the ladder predicts: an mfh264enc stuck
+    // in UVBR falls through to x264enc. CallManager's load controller reads it to tell whether
+    // encoding can share the hardware H.264 decoder's engine.
+    QString videoEncoderFactory() const { return m_encoderFactory; }
     // Sum of nominal bitrates of currently-active layers — what the UI
     // telemetry chip reads. The actual wire rate matches this within the
     // RTP/RTCP overhead margin baked into the BWE thresholds.
@@ -191,6 +207,7 @@ public:
         return m_bgBridgeFramesDropped.load(std::memory_order_relaxed);
     }
 
+    // Sends on the "status" data channel; dropped unless that channel is OPEN.
     void sendStatusMessage(const QByteArray &json);
 
     // Outbound-RTP stall watchdog support (PublisherStallPolicy). CallManager
@@ -215,6 +232,25 @@ public:
     // commanded) integer send fps. Mutating — call exactly ONCE per stats tick
     // (CallManager::updateCallStats caches the result); never from paint code.
     int sendFps();
+
+    // 1.0.7 camera encoder-queue flow: DRAINS the buffers that entered (in) and left (out) the
+    // camera branch's enc-queue since the previous call, and the wall time between the two calls
+    // (elapsedNs = 0 on a publisher's first drain: no earlier read to measure from). Everything
+    // after that queue -- the shared convert/scale and videorate, then each layer's videoscale
+    // and encoder -- runs on the queue's one streaming thread, so a chain that cannot keep up
+    // makes the queue (3 buffers, leaky downstream) discard frames, silently: in - out is those
+    // drops, give or take the up to 3 frames the queue holds. `in` is the camera's rate into the
+    // encoders whatever the background mode. videorate sits after the src-pad count, so frames it
+    // drops for the send-fps cap are not in in - out. Mutating -- call exactly ONCE per load tick
+    // (CallManager::onLoadTick).
+    struct EncQueueFlow { long long in = 0; long long out = 0; long long elapsedNs = 0; };
+    EncQueueFlow encQueueFlow();
+
+    // The send-fps cap the shared videorate applies now: setLoadCaps' fps where the fps-adapt
+    // path runs and it is below 30 (applySharedFramerate); 0 = no cap, the camera's rate passes.
+    int sendFpsCap() const {
+        return (m_fpsAdaptActive && m_sharedRate && m_loadFps > 0 && m_loadFps < 30) ? m_loadFps : 0;
+    }
 
 signals:
     void localOfferReady(const QString &sdp);
@@ -252,6 +288,12 @@ signals:
     // SYSTEM-DEFAULT device — the common "selected device id won't resolve"
     // case — does NOT emit this; the mic works, it's just a different device.)
     void audioError(const QString &reason);
+    // 1.0.7 -- a switchMicrophoneInPlace() did not take: the new device failed to open (an
+    // ERROR from pub-audiosrc while the switch was watched), the source stopped delivering
+    // audio, or the set itself never returned. The mic of THIS publisher is not usable;
+    // CallManager falls back to the rebuild, whose start() runs the selected -> default ->
+    // silent chain. Never emitted for an error outside a switch (those stay log-only).
+    void micSwitchFailed(const QString &reason);
     // Self-healing: emitted when a forced exact camera caps fails to
     // produce any frames within the watchdog window (mfvideosrc couldn't
     // deliver that mode). The persisted choice is reset to Auto here;
@@ -389,11 +431,15 @@ private:
         std::atomic<long long> busyNs{0};                  // accumulated encode busy time (ns)
         std::array<std::atomic<long long>, 3> sinkNs{};    // per-layer last sink-entry time (ns)
         std::atomic<long long> framesEncoded{0};           // layer-0 encoded-frame count (send-fps badge)
+        std::atomic<long long> encQueueIn{0};              // 1.0.7: buffers into the camera enc-queue
+        std::atomic<long long> encQueueOut{0};             // 1.0.7: buffers out of it (encQueueFlow())
     };
     std::shared_ptr<EncodeLoadCell> m_encodeLoad{std::make_shared<EncodeLoadCell>()};
     long long m_encodeLoadLastReadNs = 0;   // wall time of the last encodeUsage() read
     long long m_sendFpsLastReadNs = 0;      // wall time of the last sendFps() read
+    long long m_encQueueFlowLastReadNs = 0; // wall time of the last encQueueFlow() read
     struct EncProbeCtx { std::shared_ptr<EncodeLoadCell> cell; int layer; bool isSrc; };
+    struct EncQueueProbeCtx { std::shared_ptr<EncodeLoadCell> cell; bool isSrc; };
     // GPU encode-capability class from CallManager (set before start()); drives
     // the encode-load cap in start().
     talq::GpuClass m_gpuClass = talq::GpuClass::Software;
@@ -542,6 +588,38 @@ private:
     std::shared_ptr<PreDspCell> m_preDsp{std::make_shared<PreDspCell>()};
     void installPreDspTap(GstElement *capsFilter);
 
+    // 1.0.7 in-place microphone switch (switchMicrophoneInPlace). The set runs on GStreamer's
+    // pool thread with its own copy of this cell and a ref on the element, never `this`;
+    // cleanup() clears `alive` and replaces the cell, so a set (or its report) that outlives
+    // the pipeline stands down, and one from an earlier pipeline can never count for a later.
+    // Same shape as SubscribeWebrtcSrc::AudioOutputCell: each set applies the id wanted when it
+    // RUNS, one set at a time, so whichever runs last applies the newest pick.
+    struct MicSwitchCell {
+        std::atomic<bool> alive{true};
+        std::mutex        wantedMx;     // guards wanted / wantedSeq; never held while calling into the element
+        QByteArray        wanted;       // WASAPI endpoint id; empty = the system default
+        quint64           wantedSeq = 0;
+        std::mutex        applyMx;      // one device set (or source "mute" set, see setMuted) at a time
+        std::atomic<bool> wantedMute{false};   // setMuted: the source-level mute the next "mute" task applies
+        std::atomic<bool> muteQueued{false};   // a "mute" task is queued and has not taken applyMx yet
+    };
+    std::shared_ptr<MicSwitchCell> m_micSwitchCell{std::make_shared<MicSwitchCell>()};
+    // The watch, main thread only. Armed at dispatch (an ERROR from the new device can be on
+    // the bus before the set's report hops back), ended by a confirmation or a failure.
+    QTimer        m_micSwitchWatch;            // 250 ms tick while a switch is watched
+    QElapsedTimer m_micSwitchClock;            // since the newest dispatch
+    quint64       m_micSwitchSeq = 0;          // newest dispatched pick
+    bool          m_micSwitchWatching = false;
+    qint64        m_micSwitchSetAtMs = -1;     // when that pick's set returned; -1 = not yet
+    qint64        m_micLevelAtMs = 0;          // newest pub-level message (m_micSwitchClock)
+    qint64        m_micDrainedAtMs = 0;        // end of the newest pollBus (m_micSwitchClock)
+    QString       m_micSwitchShown;            // the new device, for the log lines
+    bool          m_micSwitchedInPlace = false; // this pipeline has had an in-place switch (pollBus); cleanup() clears it
+    void onMicSwitchSet(quint64 seq);
+    void onMicSwitchWatchTick();
+    void endMicSwitchWatch();
+    void failMicSwitch(const QString &reason);
+
 public:
     // "AEC align" (docs/aec-reference-alignment-plan.md, 2026-10-30): the canceller can only
     // subtract an echo whose loopback reference it received EARLIER, and the reference's
@@ -595,9 +673,13 @@ public:
         std::atomic<qint64>    discontCount{0};       // reference DISCONT buffers (counted, never acted on)
         std::atomic<qint64>    refSegStartNs{kUnknown};
         std::atomic<qint64>    micSegStartNs{kUnknown};
-        std::atomic<int>       epoch{0};              // bumped when the reference is re-opened
+        std::atomic<int>       epoch{0};              // bumped when the reference is re-opened (or the mic switched in place)
+        std::atomic<bool>      micSwitched{false};    // an epoch bump was an in-place mic switch: the worker keeps the drift correction
+        std::atomic<bool>      refReopened{false};    // an epoch bump was a reference re-open (set BEFORE the bump): the labels are
+                                                      // re-anchored, so no drift correction is kept, mic switch or not
         std::atomic<int>       segEpoch{0};           // bumped when either pad's stream or segment changes
         std::atomic<bool>      reopenInFlight{false};
+        std::atomic<bool>      micSwitchInFlight{false};  // an in-place mic switch is dispatched, not yet confirmed (no estimates)
 
         // ---- the two timelines the estimator correlates (8 kHz, running time)
         talq::PtsRing8k        refRing;
@@ -611,7 +693,24 @@ public:
         bool                   stop = false;          // under mx
     };
 
+    // 1.0.7 "[TXSTATS]" (requestTxStats): every 10 s, per outbound SSRC, what we sent and what
+    // Janus's receiver reports say about it -- packets sent, NACKs and PLIs received, and the
+    // reported loss, fraction lost and round-trip time. It answers whether Janus NACKs this
+    // publisher at all and how lossy each layer's uplink is, which decides whether sender RTX is
+    // worth building. The read runs on GStreamer's pool thread and never touches `this`, so the
+    // previous values live in this shared cell; the 10 s clock is the Qt thread's
+    // (pollOutboundRtp). Public ONLY so the .cpp's file-local task context can name it.
+    struct TxStatsCell {
+        struct Prev { quint64 sent = 0; quint32 nack = 0; quint32 pli = 0; qint64 lost = 0; };
+        std::mutex mx;                    // a slow reply can overlap the next one
+        QHash<quint32, Prev> prev;        // by SSRC
+    };
+
 private:
+    std::shared_ptr<TxStatsCell> m_txStats{std::make_shared<TxStatsCell>()};
+    QElapsedTimer m_txStatsClock;            // Qt thread: since the last [TXSTATS] request
+    guint32       m_audioSsrc = 0;           // the audio leg's pinned SSRC (start()), for the [TXSTATS] label
+    void requestTxStats();                   // pollOutboundRtp, every 10 s
     std::shared_ptr<AecAlignCell> m_align;   // null: the controller is not built for this publisher
     int  m_aecBuildId = 0;                   // unique per start() iteration; names the dumps and the log lines
     void armAlignController();               // main thread, once the pipeline is PLAYING
@@ -645,6 +744,7 @@ private:
     bool    m_camRebuildInFlight = false;      // a re-arm is settling — don't stack another
     bool m_useH264 = false;
     QString m_encoderDesc;   // human codec/encoder/hw-sw, for telemetry/pill
+    QString m_encoderFactory;   // layer 0's encoder factory (videoEncoderFactory())
     int m_lvlDbg = 0;
     GstWebRTCDataChannel *m_statusDataChannel = nullptr;
 
@@ -714,6 +814,9 @@ private:
     // 0.51.x encode-load probe callback (one per encoder sink+src pad). Times
     // each frame's encode and accumulates it into the shared EncodeLoadCell.
     static GstPadProbeReturn onEncodeProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user);
+    // 1.0.7 camera enc-queue flow probe (its sink and src pads): counts the buffers through into
+    // the shared EncodeLoadCell -- never `this` (encQueueFlow() drains it).
+    static GstPadProbeReturn onEncQueueProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user);
     static GstFlowReturn onPreviewSample(GstAppSink *sink, gpointer userData);
     // #20 Phase 3.3b — bridge appsink that feeds the BG engine and
     // pushes the (processed or pass-through) buffer back via m_bgAppsrc.

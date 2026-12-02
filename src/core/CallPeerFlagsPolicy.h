@@ -9,7 +9,7 @@
 //  2. shouldAdoptPeerWhileActive: when a call that is already Active must still
 //     adopt its 1:1 peer, so the REST discovery poll can stop.
 //  3. callPeerPollIntervalMs: how often that poll asks while nobody is adopted
-//     (a group call that went Active first is never adopted).
+//     (a call in a room known to be a group never is).
 //
 // No Qt -- see tests/call_peer_flags_policy_test.cpp. CallManager gathers the
 // facts (the poll row, the signaling server's flag cache, the subscriber maps)
@@ -120,21 +120,23 @@ inline bool shouldAdoptPeerWhileActive(bool callActive, bool oneToOne, bool remo
         && !joinerIsOwnUser && joinerHasSubscriber;
 }
 
-// The REST call-list poll stops once a peer is adopted. A GROUP call that reached
-// Active before the poll's first tick (rung from the conversation list, with a
-// fast publisher) never adopts anyone (shouldAdoptPeerWhileActive is 1:1 only),
-// so the poll asked every 3 s for the whole call: about 20 GETs a minute. Its
-// own job is to turn a row the signaling server never announced into a tile;
-// once every other row has one, later joiners come with the server's join
-// events, and the poll stays only as a slow backup for one that does not.
+// The REST call-list poll stops once a peer is adopted. A GROUP call never adopts
+// anyone (only a one-to-one call has "the peer"; see CallManager's adopt gates,
+// acceptCall, and shouldAdoptPeerWhileActive above), so the poll asked every 3 s
+// for the whole call: about 20 GETs a minute, for hours when someone waits alone.
+// Its own job is to turn a row the signaling server never announced into a tile;
+// once every other row has one (or there is no other row), later joiners come
+// with the server's join events, and the poll stays only as a slow backup for one
+// that does not.
 //
 //  groupCall       a 1:1 keeps the fast rate: its peer is adopted on the next
 //                  tick after the stream request, and a peer returning from a
 //                  drop must be found inside the grace window.
-//  callActive      Outgoing/Connecting adopt the first joiner and stop the poll.
+//  callActive      before Active the call is still finding who is already in it
+//                  (a one-to-one adopts its peer there, which stops the poll).
 //  restPromoted    the REST-evidence backstop is waiting for the HPB session and
 //                  times out a vanished peer after 10 s without a fresh tick.
-//  otherRows       rows of the call list that are not our own account.
+//  otherRows       rows of the call list that are not our own account (0: alone).
 //  registeredRows  of those, rows that resolved to a signaling session with a tile.
 constexpr int kCallPeerPollFastMs = 3000;
 constexpr int kCallPeerPollSlowMs = 15000;
@@ -143,7 +145,7 @@ inline int callPeerPollIntervalMs(bool groupCall, bool callActive, bool restProm
                                   int otherRows, int registeredRows)
 {
     const bool settled = groupCall && callActive && !restPromoted
-                      && otherRows > 0 && registeredRows >= otherRows;
+                      && registeredRows >= otherRows;
     return settled ? kCallPeerPollSlowMs : kCallPeerPollFastMs;
 }
 

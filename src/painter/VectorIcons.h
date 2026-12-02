@@ -16,7 +16,8 @@
 // glyphs (Segoe UI Emoji) which ignore the QPainter pen entirely. This is
 // the call bar's idiom, lifted here so the whole app speaks one language.
 //
-// Used by CallStage (control bar) and TalqIconButton (every icon button).
+// Used by CallStage (control bar), TalqIconButton (every icon button), and the
+// header's "Join call" pill and the chat list's call mark ("call").
 
 namespace VectorIcons {
 
@@ -94,11 +95,14 @@ inline void draw(QPainter &p, const QString &id, const QRectF &box,
         p.drawPolyline(QPolygonF({{20.0-L,4.0},{20.0,4.0},{20.0,4.0+L}}));
         p.drawPolyline(QPolygonF({{4.0,20.0-L},{4.0,20.0},{4.0+L,20.0}}));
         p.drawPolyline(QPolygonF({{20.0-L,20.0},{20.0,20.0},{20.0,20.0-L}}));
-    } else if (id == "end") {
-        // Hang-up: a telephone handset — two ear/mouth cups on a CURVED grip —
-        // tilted down onto the hook (the universal "end call"). The concave grip
-        // (not a straight bar) is what makes it read as a receiver, not a dumbbell.
-        p.translate(12, 12); p.rotate(135); p.translate(-12, -12);
+    } else if (id == "end" || id == "call") {
+        // A telephone handset — two ear/mouth cups on a CURVED grip. "end" tilts
+        // it down onto the hook (the universal "end call"); "call" holds it the
+        // usual phone way, earpiece top-left, mouthpiece bottom-right, cups
+        // facing up-right. The concave grip (not a straight bar) is what makes it
+        // read as a receiver, not a dumbbell. Filled, so it stays solid at small
+        // sizes and on a coloured fill.
+        p.translate(12, 12); p.rotate(id == "end" ? 135 : 45); p.translate(-12, -12);
         QPen hp(stroke, 4.2); hp.setCapStyle(Qt::RoundCap);
         p.setPen(hp); p.setBrush(Qt::NoBrush);
         QPainterPath grip;

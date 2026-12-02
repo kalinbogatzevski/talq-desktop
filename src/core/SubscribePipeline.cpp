@@ -629,10 +629,12 @@ void SubscribePipeline::createVideoChain(GstPad *pad, const gchar *encoding)
         // gst_element_send_event() on the PIPELINE routes the upstream event to
         // the sink elements and walks it up to webrtcbin — exactly what the camera
         // subscriber (SubscribeWebrtcSrc) and PublishPipeline already do.
+        // all-headers=FALSE makes it a PLI: Janus drops a subscriber's FIR unheard (see the
+        // keyframe notes in SubscribeWebrtcSrc.cpp).
         const gboolean ok = gst_element_send_event(m_pipeline,
             gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
                 gst_structure_new("GstForceKeyUnit",
-                    "all-headers", G_TYPE_BOOLEAN, TRUE, nullptr)));
+                    "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr)));
         qInfo().nospace() << "SubscribePipeline: screen PLI -> "
                           << (ok ? "ACCEPTED (RTCP keyframe requested)"
                                  : "REJECTED (no element handled it)");
@@ -664,7 +666,7 @@ void SubscribePipeline::requestKeyframe()
     const gboolean ok = gst_element_send_event(m_pipeline,
         gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
             gst_structure_new("GstForceKeyUnit",
-                "all-headers", G_TYPE_BOOLEAN, TRUE, nullptr)));
+                "all-headers", G_TYPE_BOOLEAN, FALSE, nullptr)));
     qInfo().nospace() << "SubscribePipeline: screen PLI (on-demand) -> "
                       << (ok ? "ACCEPTED (RTCP keyframe requested)"
                              : "REJECTED (no element handled it)");

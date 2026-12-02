@@ -1,5 +1,47 @@
 # Changelog
 
+## v1.0.7 "ONE" — STABLE (2026-12-02)
+
+### New
+* **Join a call that is already running.** When a call is going on in the chat you have open, the
+  header shows a green **Join call** button with how long the call has been running. Click it to
+  join, or the camera button beside it to join with video. In the chat list, a small green phone
+  marks every chat with a call in progress.
+* **Group calls start at once.** Starting a call in a group puts you straight into it: no ringing
+  tone, no "Calling…" screen, and the call no longer ends after a minute when nobody has joined
+  yet. The others are still rung and appear as they join. Calls between two people ring as before.
+
+### Fixed
+* **A group call you answered keeps going when the caller leaves.** It used to end for you as soon
+  as the person who called hung up, even with others still talking.
+* **"End call for everyone" ends the call here too.** When a moderator ended a call for everyone,
+  this app stayed in it alone until you hung up.
+* **Changing the microphone during a call no longer interrupts it.** The other side keeps hearing
+  and seeing you while the new microphone takes over; before, the call reconnected for a few seconds.
+* **Video that breaks up recovers.** When part of someone's video was lost on the way, TalQ asked
+  the sender for a fresh picture in a form the call server quietly ignored, so the picture stayed
+  broken until the sender happened to send a whole one. Computers running TalQ do that every second
+  or two, so it was barely noticed; a phone does it only when asked, so a phone's video could stay
+  scrambled for the rest of the call. TalQ now asks in a form the server passes on, asks at once,
+  keeps asking until a whole picture arrives, and asks less often while the loss goes on, so a
+  struggling sender is not flooded.
+* **Your video keeps its full frame rate on computers with an NVIDIA graphics card.** TalQ read the
+  normal delay of the card's video encoder, and the video it received, as an overloaded computer and
+  lowered what you send to 15 frames a second for the rest of the call. Other people saw you jerky.
+  TalQ now watches for frames it really has to drop before they are encoded instead.
+* **A phone held upright shows whole.** Its video used to be cropped to the wide call window and
+  blown up; it now shows completely, with bars at the sides.
+* **Your own other devices are not heard.** When you are in a call from your phone as well, TalQ shows
+  its camera but no longer plays its sound, which echoed back and forth between the two.
+* **The device arrows sit right next to the microphone and camera buttons.**
+* **People using Talk in a web browser get your camera without constant renegotiation.** Their
+  browser asked the server for your camera again about twice a second for the whole call, because
+  TalQ never opened the small data channel browsers expect next to a camera. TalQ opens it now.
+* **Echo cancellation keeps working in long calls.** With a USB microphone and separate speakers
+  (or any two devices that run on their own clocks), the timing between the sound TalQ plays and
+  what the microphone hears drifts by a few milliseconds a minute. After about five minutes the
+  other person heard their own voice back. TalQ now follows that drift for the whole call.
+
 ## v1.0.6 "ONE" — STABLE (2026-12-01)
 
 ### Fixed

@@ -84,6 +84,12 @@ public:
     bool callsAvailable() const { return m_callsAvailable; }
     void setCallsAvailable(bool v);
 
+    // A call is running in this conversation (anyone's). While this app is in
+    // no call, the audio call button becomes a "Join call" pill, with how long
+    // the call has run when `startedSecs` (unix seconds; 0 = unknown) is known.
+    bool callInProgress() const { return m_callInProgress; }
+    void setCallInProgress(bool running, qint64 startedSecs);
+
     QString callsUnavailableReason() const { return m_callsUnavailableReason; }
     void setCallsUnavailableReason(const QString &v);
 
@@ -175,8 +181,14 @@ private:
                            bool hovered, bool pressed);
     void paintBackButton(QPainter *p, const QRectF &rect,
                          bool hovered, bool pressed);
+    // `restColor`: the glyph's ink at rest when valid (else the calm secondary ink).
     void paintCallButton(QPainter *p, const QRectF &rect, const QColor &accentColor,
-                         const QString &icon, bool hovered, bool pressed);
+                         const QString &icon, bool hovered, bool pressed,
+                         const QColor &restColor = QColor());
+    // The "Join call" pill drawn in the audio button's place (same id, 2) while
+    // a call runs here; `rect` is its hit rect, `font` the one it was measured in.
+    void paintJoinCallPill(QPainter *p, const QRectF &rect, const QString &label,
+                           const QFont &font, bool hovered, bool pressed);
     void paintAvatar(QPainter *p, const QRectF &rect);
 
     // ── State ──
@@ -208,6 +220,9 @@ private:
     int m_callDuration = 0;
     bool m_callsAvailable = true;
     QString m_callsUnavailableReason;
+    bool m_callInProgress = false;
+    qint64 m_callStartedSecs = 0;           // unix seconds; 0 = unknown
+    class QTimer *m_callClock = nullptr;    // repaints the pill's elapsed time each second
     bool m_darkMode = true;
     PainterTheme::Theme m_themeId = PainterTheme::Theme::Vivid;
 

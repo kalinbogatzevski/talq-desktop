@@ -136,6 +136,12 @@ PublishPipeline::PublishPipeline(QObject *parent)
     m_farRefWatchdog.setInterval(1000);
     connect(&m_farRefWatchdog, &QTimer::timeout, this, [this]() { onFarRefWatchdogTick(); });
 
+    // 1.0.7 -- watches an in-place microphone switch (switchMicrophoneInPlace) until it is
+    // confirmed or has failed; idle otherwise (its limits: the kMicSwitch* constants).
+    m_micSwitchWatch.setSingleShot(false);
+    m_micSwitchWatch.setInterval(250);
+    connect(&m_micSwitchWatch, &QTimer::timeout, this, [this]() { onMicSwitchWatchTick(); });
+
     // Upstream Talk's BlackVideoEnforcer paints the canvas for 5 s after
     // every transition to "video muted" and then disables the track so
     // RTP halts. We mirror that timing: 5 s after the pipeline enters
@@ -936,6 +942,7 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
     // the SDP and on the wire. Without this, rtpbin generates its own SSRC
     // which doesn't match the SDP, causing Janus to drop packets.
     guint32 audioSsrc = g_random_int();
+    m_audioSsrc = audioSsrc;   // labels the audio leg in [TXSTATS]
     g_object_set(rtpopuspay, "ssrc", audioSsrc, nullptr);
     GstElement *audioCapsFilter = gst_element_factory_make("capsfilter", "pub-audio-ssrc-filter");
     if (!audioCapsFilter) {
@@ -1141,6 +1148,13 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
         // Layer 0 decides the codec/encoder for all layers; if it resolved to
         // the software (x264) encoder, tell the user once (higher CPU).
         if (i == 0 && layerIsSoftware) emit softwareVideoEncoderUsed();
+        // Layer 0's factory, as built, for the load controller (videoEncoderFactory()): whether
+        // the camera encodes on the hardware decoder's engine decides if the receive-decode
+        // estimate counts as load.
+        if (i == 0) {
+            GstElementFactory *ef = L.encoder ? gst_element_get_factory(L.encoder) : nullptr;
+            m_encoderFactory = ef ? QString::fromUtf8(GST_OBJECT_NAME(ef)) : QString();
+        }
         // The branch elements are created here but only bin-added below.
         // On any early-exit before gst_bin_add_many, they're floating refs
         // the bin never adopts, so cleanup() (which only nulls pointers +
@@ -1522,16 +1536,35 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
                        << (m_simulcast ? " simulcast branches" : " branch (single 720p)")
                        << " built, codec=" << (m_useH264 ? "H264" : "VP8");
 
-    // Add a data channel — Janus videoroom requires it for publisher registration.
-    // The browser's Talk client creates "status" + "simplewebrtc" data channels.
-    // Without at least one, Janus doesn't properly initialize the publisher
-    // and drops all incoming RTP as "Unknown SSRC".
+    // "status" data channel -- what Talk web needs from every camera publisher. Talk web
+    // calls getDataChannel('status') on each video receiver peer; when the Janus subscriber
+    // offer carries no m=application (because the publisher never offered one), the browser
+    // fires negotiationneeded after every answer and re-requests the offer for ever (a
+    // "Started listener" / "Updating existing session" line about every 600 ms on the HPB).
+    // Janus itself does NOT need the channel: audio and video published and decoded without
+    // it in every release up to 1.0.6 (the old "Unknown SSRC" note here was wrong).
+    //
+    // webrtcbin REFUSES create-data-channel while it is in NULL: it returns NULL and logs
+    // nothing, which is why this block silently created no channel since 0.29. So bring
+    // webrtcbin alone to READY first; the pipeline's own change to PLAYING below takes it on
+    // from there, and set_state(NULL) on the pipeline (cleanup) takes it back down whether or
+    // not PLAYING was ever reached (a bin always passes its state on to a child bin).
+    //
+    // No offer starts early because of this: webrtcbin holds on-negotiation-needed back
+    // until every sink pad has caps or codec-preferences, and the video pad has neither
+    // until data flows. Giving the VIDEO transceiver codec-preferences would change that:
+    // the signal would then fire here, before the handlers below are connected, and be lost.
     {
+        if (gst_element_set_state(m_webrtcbin, GST_STATE_READY) == GST_STATE_CHANGE_FAILURE)
+            qWarning() << "PublishPipeline: webrtcbin did not reach READY before the data channel";
         GstWebRTCDataChannel *dc = nullptr;
         g_signal_emit_by_name(m_webrtcbin, "create-data-channel", "status", nullptr, &dc);
         if (dc) {
             m_statusDataChannel = dc;  // takes ownership of the ref
             qDebug() << "PublishPipeline: created data channel 'status'";
+        } else {
+            qWarning() << "PublishPipeline: NO 'status' data channel -- Talk web subscribers "
+                          "will renegotiate in a loop";
         }
     }
 
@@ -1692,6 +1725,15 @@ void PublishPipeline::cleanup()
                       "pool thread (wasapi2 activation not returning?) -- if the pipeline then fails to release, "
                       "this is why";
     m_farRefCell->alive.store(false);
+    // 1.0.7: retire an in-place microphone switch the same way. A set still queued on the pool
+    // thread stands down, a report from one already running is ignored (the cell is no longer
+    // ours), and the watch can neither fire on a pipeline that is going away nor raise
+    // micSwitchFailed for it.
+    m_micSwitchCell->alive.store(false);
+    m_micSwitchCell = std::make_shared<MicSwitchCell>();
+    endMicSwitchWatch();
+    m_micSwitchedInPlace = false;
+    if (m_align) m_align->micSwitchInFlight.store(false, std::memory_order_release);
     // AEC align: its worker never touches an element, but it must be gone before the pipeline
     // is handed to the NULL worker below (the join waits for one estimate at most, a few ms).
     stopAlignController();
@@ -1906,11 +1948,231 @@ void PublishPipeline::setMuted(bool muted)
     // Belt-and-suspenders: also mute the source itself when it supports it
     // (wasapi2src does) so capture stops at the device too, not just the
     // graph. Harmless no-op on sources without the property.
+    //
+    // 1.0.7: set on GStreamer's pool thread, never here. wasapi2src's set_property holds the
+    // element's lock for the whole call, and an in-place microphone switch's "device" set holds
+    // it while it waits (INFINITE) for wasapi2's I/O thread -- the case kMicSwitchSetTimeoutMs
+    // exists for, and the lock stays held through that failure's rebuild deferral too. A "mute"
+    // set here in that window (a user whose mic just seemed to break presses mute) would freeze
+    // the UI for good; before the in-place switch it never blocked (wasapi2 only queues a mute).
+    // pub-volume above already carries the mute synchronously, so the source only follows it.
+    // Never SKIPPED instead: wasapi2 re-applies its own mute flag to the new device's context on
+    // the swap, so a skipped unmute would leave the new microphone capturing silence. One task is
+    // queued at a time, under the cell's applyMx like the device set, and it applies the state
+    // wanted when it RUNS, so the newest press wins in whatever order the pool runs tasks.
     if (GstElement *src = gst_bin_get_by_name(GST_BIN(m_pipeline), "pub-audiosrc")) {
-        if (g_object_class_find_property(G_OBJECT_GET_CLASS(src), "mute"))
-            g_object_set(src, "mute", muted ? TRUE : FALSE, nullptr);
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(src), "mute")) {
+            MicSwitchCell &cell = *m_micSwitchCell;
+            cell.wantedMute.store(muted);
+            if (!cell.muteQueued.exchange(true)) {
+                gst_element_call_async(src,
+                    [](GstElement *el, gpointer user) {
+                        MicSwitchCell &c = **static_cast<std::shared_ptr<MicSwitchCell> *>(user);
+                        std::lock_guard<std::mutex> one(c.applyMx);
+                        c.muteQueued.store(false);    // a press from here on queues a task of its own
+                        if (!c.alive.load()) return;  // torn down before we ran
+                        g_object_set(el, "mute", c.wantedMute.load() ? TRUE : FALSE, nullptr);
+                    },
+                    new std::shared_ptr<MicSwitchCell>(m_micSwitchCell),
+                    [](gpointer user) { delete static_cast<std::shared_ptr<MicSwitchCell> *>(user); });
+            }
+        }
         gst_object_unref(src);
     }
+}
+
+// ---- 1.0.7: in-place microphone switch -------------------------------------------------------------
+//
+// What GStreamer 1.28.9 does with it (gstwasapi2src.cpp / gstwasapi2rbuf.cpp, read, not assumed): a
+// "device" set on a PLAYING wasapi2src sends SetDevice to the ring buffer's I/O thread and waits
+// (INFINITE) only for that command to be taken -- hence the pool thread, never the Qt thread. The I/O
+// thread has the process-wide device-manager thread build the new context in the background, with
+// the mix format the source already negotiated (shared mode converts for a device whose own format
+// differs), while the OLD context keeps capturing. Once it is built, UpdateDevice swaps it in,
+// re-applies mute and volume, and restarts streaming. The caps never change, so nothing downstream
+// renegotiates, and the encoder, the SSRCs and the offer are untouched. When the new context cannot
+// be built or started the source posts GST_ELEMENT_ERROR (RESOURCE, OPEN_READ_WRITE, "Failed to open
+// device ...") -- continue-on-error is off on our sources -- and captures nothing from then on.
+//
+// The clock. The pipeline normally runs on THIS source's clock (the mic leg is the deepest; the AEC
+// timing line and armAlignController log the owner). It is GstAudioBaseSrc's clock: ring-buffer
+// samples done plus the device delay, which wasapi2 reports as 0. A device change is not a state
+// change: no CLOCK_LOST, no new clock selection, and the restart (process_start without an offset
+// reset) keeps the ring buffer's sample count. So the clock holds still only between the old
+// device's last packet and the new one's first -- about one device period, because the new context
+// was built and warmed up while the old one still captured -- and then runs on at the new device's
+// rate: monotonic, no step back, a few ms behind wall time, the kind of offset the slaved reference
+// source and sinks absorb all the time. A FAILED open is different: nothing advances the ring
+// buffer, so the publisher's clock freezes with it. That is why an ERROR (or silence) ends the switch
+// at once with a rebuild, which replaces the pipeline and its clock, instead of waiting it out.
+namespace {
+constexpr int kMicSwitchSetTimeoutMs = 5000;   // the set itself must return (wasapi2 only queues the change)
+constexpr int kMicSwitchSilenceMs    = 4000;   // no pub-level message this long: the source stopped
+constexpr int kMicSwitchSettleMs     = 5000;   // after the set returned: the new context is in by then
+constexpr int kMicSwitchFlowingMs    = 1000;   // "audio is flowing" = a pub-level message this recent
+}
+
+bool PublishPipeline::switchMicrophoneInPlace(const QString &deviceId)
+{
+    if (!m_running || m_shuttingDown.load() || !m_pipeline) return false;
+    GstElement *mic = gst_bin_get_by_name(GST_BIN(m_pipeline), "pub-audiosrc");
+    if (!mic) return false;
+    // By factory, not by the "device" property: wasapisrc has one too, without a live switch.
+    GstElementFactory *f = gst_element_get_factory(mic);
+    const gchar *kind = f ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)) : nullptr;
+    if (g_strcmp0(kind, "wasapi2src") != 0) {
+        qInfo() << "PublishPipeline: the microphone source is" << (kind ? kind : "unknown")
+                << "- it cannot change device in place";
+        gst_object_unref(mic);
+        return false;
+    }
+    bool onMicClock = false;
+    if (GstClock *pc = gst_element_get_clock(m_pipeline)) {
+        if (GstClock *mc = gst_element_provide_clock(mic)) {
+            onMicClock = (mc == pc);
+            gst_object_unref(mc);
+        }
+        gst_object_unref(pc);
+    }
+
+    const quint64 seq = ++m_micSwitchSeq;
+    {
+        std::lock_guard<std::mutex> lk(m_micSwitchCell->wantedMx);
+        m_micSwitchCell->wanted = deviceId.toUtf8();
+        m_micSwitchCell->wantedSeq = seq;
+    }
+    // Watch from NOW: the new device's ERROR can be on the bus before the set's report hops back.
+    // A newer pick restarts the watch for itself.
+    m_micSwitchShown = deviceId.isEmpty() ? QStringLiteral("<default>") : deviceId;
+    m_micSwitchClock.start();
+    m_micSwitchSetAtMs = -1;
+    m_micLevelAtMs = 0;
+    m_micDrainedAtMs = 0;
+    m_micSwitchWatching = true;
+    m_micSwitchWatch.start();
+    m_micSwitchedInPlace = true;   // pollBus: a later open error on this source belongs to a switch
+    // The AEC align worker must not estimate until the swap is confirmed: its rings would straddle
+    // the old and the new microphone, and a lock or a raised shift taken on them would stand until
+    // the confirmation's epoch reset, about 5 s on. Not reopenInFlight: the reference re-open's
+    // destroy-notify clears that whenever a re-open ends.
+    if (m_align) m_align->micSwitchInFlight.store(true, std::memory_order_release);
+    qInfo().noquote() << "PublishPipeline: microphone ->" << m_micSwitchShown
+                      << "in place (wasapi2src live device change); the pipeline clock is"
+                      << (onMicClock ? "this source's own (it holds still for the swap itself)"
+                                     : "another element's");
+
+    // The set waits for wasapi2's I/O thread, so it runs on GStreamer's pool thread, which holds
+    // a ref on the element for the call. The task owns a copy of the cell and never touches
+    // `this` there; its report hops to the Qt thread, where the alive token and the cell decide
+    // whether this pipeline is still the one it was for.
+    struct SetCtx {
+        std::shared_ptr<MicSwitchCell> cell;
+        std::weak_ptr<char> alive;    // m_aliveToken: tested on the Qt thread only
+        PublishPipeline *self;        // dereferenced only after that test, on the Qt thread
+    };
+    gst_element_call_async(mic,
+        [](GstElement *el, gpointer user) {
+            SetCtx &ctx = *static_cast<SetCtx *>(user);
+            MicSwitchCell &c = *ctx.cell;
+            quint64 applied = 0;
+            {
+                std::lock_guard<std::mutex> one(c.applyMx);
+                if (!c.alive.load()) return;   // torn down before we ran
+                QByteArray id;
+                {
+                    std::lock_guard<std::mutex> lk(c.wantedMx);
+                    id = c.wanted;
+                    applied = c.wantedSeq;
+                }
+                // NULL for the system default, explicitly: leaving the property alone would keep
+                // the endpoint the source is on.
+                g_object_set(el, "device", id.isEmpty() ? nullptr : id.constData(), nullptr);
+            }
+            // qApp outlives every pipeline, so the hop itself is safe.
+            QMetaObject::invokeMethod(qApp, [alive = ctx.alive, self = ctx.self, cell = ctx.cell, applied]() {
+                if (alive.expired() || !cell->alive.load() || cell != self->m_micSwitchCell) return;
+                self->onMicSwitchSet(applied);
+            }, Qt::QueuedConnection);
+        },
+        new SetCtx{m_micSwitchCell, m_aliveToken, this},
+        [](gpointer user) { delete static_cast<SetCtx *>(user); });
+    gst_object_unref(mic);
+    return true;
+}
+
+void PublishPipeline::onMicSwitchSet(quint64 seq)
+{
+    // A set applies the id wanted when it RUNS, so an earlier task can report a later pick; the
+    // first report of the newest pick is the one that counts.
+    if (!m_micSwitchWatching || seq != m_micSwitchSeq || m_micSwitchSetAtMs >= 0) return;
+    m_micSwitchSetAtMs = m_micSwitchClock.elapsed();
+    qInfo().noquote() << "PublishPipeline: microphone device set after" << m_micSwitchSetAtMs
+                      << "ms; wasapi2 opens" << m_micSwitchShown
+                      << "in the background while the old one keeps capturing";
+}
+
+void PublishPipeline::onMicSwitchWatchTick()
+{
+    if (!m_micSwitchWatching || m_shuttingDown.load() || !m_pipeline) { endMicSwitchWatch(); return; }
+    const qint64 now = m_micSwitchClock.elapsed();
+    // Judged against the newest pollBus, like the reference watchdog, so a stalled main thread
+    // does not look like a stalled microphone. The old device keeps capturing until the swap,
+    // so silence means the source stopped: a new device that opened but delivers nothing, or a
+    // failure that posted no ERROR.
+    const qint64 silentMs = m_micDrainedAtMs - m_micLevelAtMs;
+    if (silentMs >= kMicSwitchSilenceMs) {
+        failMicSwitch(QStringLiteral("no audio from the microphone source for %1 ms").arg(silentMs));
+        return;
+    }
+    if (m_micSwitchSetAtMs < 0) {
+        if (now >= kMicSwitchSetTimeoutMs)
+            failMicSwitch(QStringLiteral("the device change had not returned after %1 ms").arg(now));
+        return;
+    }
+    if (now - m_micSwitchSetAtMs < kMicSwitchSettleMs || silentMs >= kMicSwitchFlowingMs) return;
+    endMicSwitchWatch();
+    qInfo().noquote() << "PublishPipeline: microphone switch to" << m_micSwitchShown
+                      << "confirmed - audio still flowing" << now << "ms after it was issued";
+    // Echo cancelling on the new microphone. webrtcdsp has no reset (gstwebrtcdsp exposes none);
+    // its AEC3 re-adapts to the new echo path by itself. The "AEC align" controller is what a
+    // fresh build would start from scratch -- no lock, no shift -- and the in-place equivalent is
+    // the reset the reference re-open uses: bump the epoch. The worker then clears its tracker and
+    // both rings and measures the new mic's delay from nothing ("RESET reason=mic-switch").
+    // The shift is NOT asked back to 0 from here: the worker's watchEpoch() knows what the new
+    // timeline keeps (the drift rule's correction, which belongs to the reference source, not to the
+    // microphone) and issues the one urgent request for it, replacing any raise still pending. A 0
+    // from this thread first gave the reference two label steps within a tick (-80 -> 0 -> -80)
+    // and a log line that blamed the wrong one. armAlignController() must NOT be called again on a
+    // live cell: it would assign over a joinable worker thread.
+    if (m_align && !m_align->inert.load()) {
+        AecAlignCell &ac = *m_align;
+        ac.micSwitched.store(true, std::memory_order_release);
+        ac.epoch.fetch_add(1, std::memory_order_release);
+    }
+    // Estimates may run again -- only now, after the epoch bump: cleared before it, the worker
+    // could run one estimate on rings that still straddle the two microphones. The order alone
+    // does not close it: the worker's tick() reads the epoch (watchEpoch) before this flag, so a
+    // bump and clear landing between those two reads would let one estimate run on rings that
+    // were not reset. tick() therefore reads the epoch again after the flag and skips the
+    // estimate when it moved.
+    if (m_align) m_align->micSwitchInFlight.store(false, std::memory_order_release);
+}
+
+void PublishPipeline::endMicSwitchWatch()
+{
+    m_micSwitchWatching = false;
+    if (m_micSwitchWatch.isActive()) m_micSwitchWatch.stop();
+}
+
+void PublishPipeline::failMicSwitch(const QString &reason)
+{
+    endMicSwitchWatch();
+    // The rebuild replaces the align controller; until it runs, estimating is harmless again.
+    if (m_align) m_align->micSwitchInFlight.store(false, std::memory_order_release);
+    qWarning().noquote() << "PublishPipeline: in-place microphone switch to" << m_micSwitchShown
+                         << "FAILED -" << reason
+                         << "- handing the microphone to a publisher rebuild (selected -> default -> silent)";
+    emit micSwitchFailed(reason);
 }
 
 bool PublishPipeline::buildCameraChain(int deviceIndex, bool hd1080)
@@ -2218,6 +2480,24 @@ bool PublishPipeline::buildCameraChain(int deviceIndex, bool hd1080)
     if (r1 != GST_PAD_LINK_OK || r2 != GST_PAD_LINK_OK) {
         qWarning() << "PublishPipeline: tee pad link failed:" << r1 << r2;
         return false;
+    }
+
+    // 1.0.7 -- count the frames into and out of the enc-queue (encQueueFlow()). The queue drops
+    // frames without a word when the chain after it falls behind; these counts are how the load
+    // tick sees that. Same discipline as the encoder probes: each ctx holds a shared_ptr to the
+    // cell (freed by the pad's destroy-notify), never `this`.
+    {
+        const struct { const char *pad; bool isSrc; } encQueuePads[] = {
+            { "sink", false }, { "src", true } };
+        for (const auto &q : encQueuePads) {
+            if (GstPad *p = gst_element_get_static_pad(m_encQueue, q.pad)) {
+                gst_pad_add_probe(p, GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER
+                                                     | GST_PAD_PROBE_TYPE_BUFFER_LIST),
+                                  onEncQueueProbe, new EncQueueProbeCtx{ m_encodeLoad, q.isSrc },
+                                  [](gpointer c){ delete static_cast<EncQueueProbeCtx *>(c); });
+                gst_object_unref(p);
+            }
+        }
     }
 
     // Link cameraValve → funnel (permanent connection via request pad)
@@ -2651,7 +2931,11 @@ void PublishPipeline::reopenFarRefSource(bool deviceSwitch)
                 // The new timeline may sit anywhere relative to the old one, so a shift measured
                 // on the old one is void: back to 0 at the next buffer (a forced shift is a
                 // constant and stays), a raise still waiting for its quiet buffer is cancelled
-                // too, and the worker forgets its lock when it sees the epoch.
+                // too, and the worker forgets its lock when it sees the epoch. The flag goes up BEFORE
+                // the bump (release; the worker reads the epoch with acquire, then the flag): it tells
+                // watchEpoch() that this bump re-anchored the reference labels, so no drift correction
+                // survives it -- even when an in-place mic switch bumped the epoch in the same tick.
+                ctx.align->refReopened.store(true, std::memory_order_release);
                 if (!ctx.align->forced && alignHasShiftToUndo(*ctx.align))
                     alignRequestShift(*ctx.align, 0, true);
                 ctx.align->epoch.fetch_add(1, std::memory_order_release);
@@ -3069,10 +3353,20 @@ struct AlignWorker {
     qint64 seenApplied = 0;
     qint64 lastChangeMs = -1;                // -1 = never this build / epoch
     talq::AlignGuard guardState;             // the guard's streak, rate limit and ceiling (one timeline, one lock)
+    talq::DriftKeeper drift;                 // the drift rule's buckets and baseline (one timeline)
+    talq::MarginWarn marginWarn;             // "the reference no longer arrives in time" (once per timeline)
+    double lastDriftWould = std::numeric_limits<double>::quiet_NaN();
+    qint64 lastDriftWouldLogMs = 0;
+    talq::DriftHold lastDriftHold = talq::DriftHold::None;
+    qint64 lastDriftHoldLogMs = 0;
+    double driftTotalMs = 0.0;               // the drift rule's correction applied in this timeline (kept across a mic switch)
     struct Note {                            // what the worker asked for, until the probe applies it
         bool valid = false;
-        enum Kind { Controller, Backoff, Reset } kind = Controller;
+        enum Kind { Controller, Backoff, Reset, Drift } kind = Controller;
         double dMs = 0, lMs = 0, delayMs = 0, leadBefore = 0, leadAfter = 0, m10sMs = 0, m1sMs = 0;
+        double slideMs = 0, sinceS = 0, ppm = 0, baseShiftMs = 0, stepMs = 0;   // Drift
+        double reqFromMs = 0, reqToMs = 0;                                      // Drift: S when asked, S asked for
+        bool step = false;                                                      // Drift: a step given back
         qint64 setMs = 0;
         QString why;
     } note;
@@ -3128,9 +3422,21 @@ struct AlignWorker {
         watchEpoch(now);
         watchApplied(now);
         runGuard(now);
+        runDrift(now);
         if (++ticksSince >= periodTicks) {
             ticksSince = 0;
-            if (!c.reopenInFlight.load(std::memory_order_acquire)) estimate(now);
+            // Not while the reference is being re-opened or the microphone switched in place:
+            // either way the rings may straddle two devices until the epoch reset.
+            // Nor when the timeline moved after watchEpoch() read it above: the rings were not
+            // reset for that move, and the next tick's watchEpoch() will reset them. Both ends bump
+            // the epoch and only then clear their flag (release), so a flag read clear here
+            // (acquire) makes that bump visible to the epoch read after it. The epoch must be read
+            // LAST: read before the flags, a bump plus clear between the two would slip through.
+            // A segment change voids the timeline the same way (watchEpoch), so it is checked too.
+            if (!c.reopenInFlight.load(std::memory_order_acquire)
+                && !c.micSwitchInFlight.load(std::memory_order_acquire)
+                && c.epoch.load(std::memory_order_acquire) == seenEpoch
+                && c.segEpoch.load(std::memory_order_acquire) == seenSegEpoch) estimate(now);
         }
         logSegments();
         if (now >= nextSummaryMs) summary(now);
@@ -3170,6 +3476,17 @@ struct AlignWorker {
                          .arg(f1(note.dMs), f1(note.lMs), f0(note.delayMs), f1(note.leadBefore), f1(note.leadAfter), f0(note.m10sMs));
         } else if (note.valid && note.kind == Note::Backoff) {
             detail = QStringLiteral("backoff m1s=%1").arg(f0(note.m1sMs));
+        } else if (note.valid && note.kind == Note::Drift && note.step) {
+            detail = QStringLiteral("DRIFT step: the reference margin jumped %1 ms (as when the source re-syncs its labels), "
+                                    "that much of the drift correction given back; baseline S=%2")
+                         .arg(f0(note.stepMs), f0(note.baseShiftMs));
+        } else if (note.valid && note.kind == Note::Drift) {
+            // Not an echo measurement: a machine with no echo path shifts too. Saying so here keeps this
+            // line apart from the controller's SHIFT, which on a headset machine is the known-limit case.
+            detail = QStringLiteral("DRIFT clock, no echo lock needed: the reference margin slid %1 ms in %2 s = "
+                                    "%3 ms/min (%4 ppm); correction in total %5 ms")
+                         .arg(f0(note.slideMs), f0(note.sinceS), f1(note.ppm * 60.0e-3), f0(note.ppm),
+                              f0(to - note.baseShiftMs));
         } else if (note.valid && note.kind == Note::Reset) {
             detail = QStringLiteral("reset %1").arg(note.why);
             counts = false;
@@ -3181,6 +3498,10 @@ struct AlignWorker {
         alignLog(QStringLiteral("SHIFT %1 -> %2 ms (%3%4applied=%5 after %6s)")
                      .arg(f0(from), f0(to), detail, detail.isEmpty() ? QString() : QStringLiteral(" "), hn, f1(waited)));
         if (counts) lastChangeMs = at;
+        // The drift rule holds whatever state another actor chose: the controller's lead, the guard's
+        // give-back. Its own corrections keep the baseline (the raw margin it reads does not move with S).
+        if (counts && !(note.valid && note.kind == Note::Drift)) drift.rebase(to, at);
+        if (note.valid && note.kind == Note::Drift) driftTotalMs += to - from;
         note.valid = false;
     }
 
@@ -3189,7 +3510,34 @@ struct AlignWorker {
     {
         const int ep = c.epoch.load(std::memory_order_acquire), sg = c.segEpoch.load(std::memory_order_acquire);
         if (ep == seenEpoch && sg == seenSegEpoch) return;
-        const QString why = ep != seenEpoch ? QStringLiteral("ref-reopen") : QStringLiteral("segment");
+        // Both flags are taken whenever the epoch moved (no short-circuit: a flag left standing would
+        // mislabel the NEXT bump). One tick can hold both bumps: a headset plugged in, or a settings
+        // change, moves the input and the output device together.
+        const bool epochMoved = ep != seenEpoch;
+        const bool micSw = epochMoved && c.micSwitched.exchange(false, std::memory_order_acq_rel);
+        const bool reopened = epochMoved && c.refReopened.exchange(false, std::memory_order_acq_rel);
+        const QString why = micSw && reopened ? QStringLiteral("mic-switch+ref-reopen")
+                          : micSw             ? QStringLiteral("mic-switch")
+                          : epochMoved        ? QStringLiteral("ref-reopen")
+                                              : QStringLiteral("segment");
+        // A plain mic switch keeps the drift rule's correction (driftTotalMs, below), so the rule's
+        // latest step must be counted in it first, or the urgent request below undoes it: 15-20 ms the
+        // rule then holds as if made, the new baseline forms at the wrong S, and only the floor at +5
+        // brings it back. Nothing else asks for a shift across a plain mic switch (the main thread no
+        // longer asks for 0, and no re-open came with it), so an application the probe made since the
+        // last tick is the worker's own request: watchApplied() logs it under its own reason and, for
+        // a drift step, adds it to the total -- here, before the note is dropped and before the dwell
+        // clock is cleared (left to the tick, it would credit the step to this reset). A drift request
+        // still pending (non-urgent, up to 4 s) is counted from its note: the S it was asked at and the
+        // S it asks for, right whether or not the probe takes it before the request below replaces it
+        // (the probe clears the request before it bumps appliedSeq, so "not applied yet" cannot be
+        // read off the cell). Not on a re-open: there an application may be the re-open's own 0, and
+        // nothing is kept anyway; the tick's order (watchEpoch, then watchApplied) stays as it is, for
+        // the "reset ref-reopen" attribution.
+        if (micSw && !reopened) {
+            watchApplied(now);
+            if (note.valid && note.kind == Note::Drift) driftTotalMs += note.reqToMs - note.reqFromMs;
+        }
         seenEpoch = ep;
         seenSegEpoch = sg;
         tracker.reset();
@@ -3202,14 +3550,35 @@ struct AlignWorker {
         lastWould = std::numeric_limits<double>::quiet_NaN();
         // ... and so does the guard's ceiling: it says how much data the OLD timeline had.
         const bool freed = guardState.reset(params(), now);
-        if (!c.forced && alignHasShiftToUndo(c)) {
-            alignRequestShift(c, 0, true);
-            note = Note{};
+        // An in-place mic switch keeps the reference source, and with it the lag its labels built up
+        // against the pipeline clock that the drift rule was correcting (only a re-open re-anchors
+        // them, and a segment change is taken as a new timeline): so a mic switch puts THAT correction
+        // back instead of 0. The controller's part still goes: the new microphone's echo path is
+        // measured from nothing. A re-open inside the same tick wins: its labels are new, and a
+        // correction kept on them would put the lead off by that much with nothing to notice it (the
+        // new baseline forms at the wrong S, and MARGIN LOW stays quiet because the margin is high).
+        // This is the ONLY request a mic switch gets (the main thread no longer asks for 0 first), so
+        // the reference sees one label step, not two, and the SHIFT line carries this reason.
+        if (!micSw || reopened) driftTotalMs = 0.0;
+        const double keep = c.forced ? 0.0 : driftTotalMs;
+        const qint64 keepNs = static_cast<qint64>(std::llround(keep * 1.0e6));
+        note = Note{};        // a request still in flight belongs to the old timeline
+        // Ask only when there is something to change: a request still pending (it was measured on the
+        // old timeline, whatever it asks for) or a shift in effect other than the one to keep. A
+        // request for the shift already in effect would only log "SHIFT -80 -> -80".
+        if (!c.forced && (c.pendingReq.load(std::memory_order_acquire) != 0
+                          || c.shiftNs.load(std::memory_order_relaxed) != keepNs)) {
+            alignRequestShift(c, keepNs, true);
             note.valid = true;
             note.kind = Note::Reset;
-            note.why = why;
+            note.why = keep != 0.0 ? QStringLiteral("%1, drift correction %2 ms kept").arg(why, f0(keep)) : why;
             note.setMs = alignNowMs();
         }
+        drift.reset();        // ... and the drift rule's baseline, re-formed on the new timeline
+        if (keep != 0.0) drift.rebase(keep, now);   // holding the correction it keeps
+        marginWarn.reset();
+        lastDriftWould = std::numeric_limits<double>::quiet_NaN();
+        lastDriftHold = talq::DriftHold::None;
         alignLog(QStringLiteral("RESET reason=%1%2").arg(why, freed ? QStringLiteral(" (back-off ceiling released)") : QString()));
     }
 
@@ -3244,6 +3613,135 @@ struct AlignWorker {
         qWarning().noquote() << "PublishPipeline: AEC align BACKOFF shift" << f0(in.shiftMs) << "->" << f0(b.newShiftMs)
                              << "(m1s=" + f0(deficit) + " on" << p.backoffTicks << "ticks; ceiling " + f0(b.capLatchMs)
                                 + " ms until a reset, a re-lock or " + f0(p.capLatchTtlS) + " s)";
+    }
+
+    // The drift rule, every tick (AecLeadPolicy.h, DriftKeeper): with no echo lock (or beside one, while
+    // the controller is pinned at its lower clamp and the rule may still lower S), hold the reference's
+    // margin where the timeline started against two clocks that drift apart. And the once-per-timeline
+    // warning that the reference no longer arrives in time.
+    void runDrift(qint64 now)
+    {
+        const talq::AlignParams p = params();
+        if (p.mode == talq::AlignMode::Off || c.forced) return;
+        // A timeline in flux is no reading: the same gates as estimate() (see tick()).
+        if (c.reopenInFlight.load(std::memory_order_acquire) || c.micSwitchInFlight.load(std::memory_order_acquire)
+            || c.epoch.load(std::memory_order_acquire) != seenEpoch
+            || c.segEpoch.load(std::memory_order_acquire) != seenSegEpoch) return;
+        const qint64 seq = c.appliedSeq.load(std::memory_order_acquire);
+        const qint64 appliedAt = c.appliedAtMonoMs.load(std::memory_order_relaxed);
+        const double S = shiftMs();
+        double m1 = 0, m10 = 0, l = 0;
+        const qint64 arrived = c.refLastArrivalMonoMs.load(std::memory_order_relaxed);
+        const bool haveM = headroom(m1, m10) && latency(l) && arrived != 0 && now - arrived <= 200;
+
+        if (marginWarn.tick(p, S, haveM, m1, m10, now)) {
+            double rate = 0.0;
+            const bool haveRate = drift.rateMsPerMin(now, rate);
+            const QString rule = tracker.locked() && !talq::alignControllerPinnedLow(p, S)
+                                     ? QStringLiteral("stands down, the estimator is locked")
+                               : p.mode != talq::AlignMode::On ? QStringLiteral("observe only")
+                               : !p.driftOn ? QStringLiteral("off (TALQ_AEC_ALIGN_DRIFT=0)")
+                               : QStringLiteral("on");
+            qWarning().noquote() << QStringLiteral("PublishPipeline: AEC align MARGIN LOW m1s=%1 m10s=%2 S=%3 for %4 s: the "
+                                                   "loopback reference no longer arrives before the microphone needs it, so "
+                                                   "echo cancellation is probably failing (%5drift rule %6; estimator %7)")
+                                        .arg(f0(m1), f0(m10), f0(S), f0(p.warnHoldMs / 1000.0),
+                                             haveRate ? QStringLiteral("margin drift %1 ms/min; ").arg(f1(rate)) : QString(),
+                                             rule, QLatin1String(talq::trackStateName(tracker.state())));
+        }
+
+        // The margin on the raw labels (m1s + S): only once the 1 s minimum holds post-change samples
+        // (1.5 s after a shift landed), and with no change landing while it was read.
+        const bool settled = (appliedAt == 0 || now - appliedAt >= 1500) && c.appliedSeq.load(std::memory_order_acquire) == seq;
+        if (haveM && settled) drift.push(p, now, m1 + S, S);
+        if (c.pendingReq.load(std::memory_order_acquire) != 0) return;   // one change in flight at a time
+
+        talq::DriftInput in;
+        in.forced = c.forced;
+        in.locked = tracker.locked();
+        in.shiftMs = S;
+        in.headroomKnown = haveM;
+        in.m1sMs = m1;
+        in.m10sMs = m10;
+        in.capLatchMs = guardState.latchMs(p, now);
+        in.nowMs = now;
+        // Beside a lock the rule may not lower the controller's lead under its lower edge (decideDrift):
+        // the lead the controller would compute, from the lock's D_raw, at the S in effect.
+        double lNow = 0.0;
+        in.leadKnown = in.locked && latency(lNow);
+        if (in.leadKnown)
+            in.leadMs = talq::alignLeadMs(tracker.lagMs(), S, lNow, static_cast<double>(c.delayMs.load(std::memory_order_relaxed)));
+        const talq::DriftDecision d = talq::decideDrift(p, drift, in);
+        const bool act = p.mode == talq::AlignMode::On && p.driftOn;
+        if (d.step) {
+            alignLog(QStringLiteral("DRIFT STEP the reference margin jumped %1 ms between two 10 s readings: no clock does "
+                                    "that, so it is not chased%2")
+                         .arg(f0(d.stepMs), d.set ? QStringLiteral("; it gives back drift correction: S %1 -> %2%3")
+                                                        .arg(f0(S), f0(d.shiftMs), act ? QString() : QStringLiteral(" WOULD"))
+                                          : d.hold == talq::DriftHold::Locked
+                                              ? QStringLiteral("; the give-back would raise S beside the lock, which is "
+                                                               "the controller's (it re-locks on the re-sync)")
+                                              : QString()));
+            if (d.set && act) {
+                alignRequestShift(c, static_cast<qint64>(std::llround(d.shiftMs * 1.0e6)), false);
+                note = Note{};
+                note.valid = true;
+                note.kind = Note::Drift;
+                note.step = true;
+                note.stepMs = d.stepMs;
+                note.baseShiftMs = drift.baseShiftMs();
+                note.reqFromMs = S;
+                note.reqToMs = d.shiftMs;
+                note.setMs = now;
+            }
+            drift.rebase(d.set && act ? d.shiftMs : S, now);
+            return;
+        }
+        if (d.set) {
+            if (act) {
+                alignRequestShift(c, static_cast<qint64>(std::llround(d.shiftMs * 1.0e6)), false);
+                note = Note{};
+                note.valid = true;
+                note.kind = Note::Drift;
+                note.slideMs = d.slideMs;
+                note.sinceS = d.sinceS;
+                note.ppm = d.ppm;
+                note.baseShiftMs = drift.baseShiftMs();
+                note.reqFromMs = S;
+                note.reqToMs = d.shiftMs;
+                note.setMs = now;
+                drift.noteCorrection(d.levelMs, now);
+            } else if (talq::alignWouldLogDue(lastDriftWould, lastDriftWouldLogMs, d.shiftMs, now, p.driftTriggerMs)) {
+                lastDriftWould = d.shiftMs;
+                lastDriftWouldLogMs = now;
+                alignLog(QStringLiteral("WOULD DRIFT-SHIFT %1 -> %2 ms (%3; the reference margin slid %4 ms in %5 s = %6 ms/min, %7 ppm%8)")
+                             .arg(f0(S), f0(d.shiftMs),
+                                  p.driftOn ? QStringLiteral("observe") : QStringLiteral("TALQ_AEC_ALIGN_DRIFT=0"),
+                                  f0(d.slideMs), f0(d.sinceS), f1(d.ppm * 60.0e-3), f0(d.ppm),
+                                  d.capped ? QStringLiteral(", capped") : QString()));
+            }
+            return;
+        }
+        // Only "limited" says something about the machine: the margin slides and the rule cannot follow.
+        if (d.hold != talq::DriftHold::Limited) return;
+        if (d.hold == lastDriftHold && now - lastDriftHoldLogMs < 60000) return;
+        lastDriftHold = d.hold;
+        lastDriftHoldLogMs = now;
+        // The bound as decideDrift applies it: -driftMaxShiftMs (0 with ALLOW_NEG=0) up to the smaller of
+        // driftMaxShiftMs and TALQ_AEC_ALIGN_MAX_SHIFT_MS.
+        const double boundHi = std::min(p.driftMaxShiftMs, p.maxShiftMs);
+        QStringList boundWhy;
+        if (!p.allowNeg) boundWhy << QStringLiteral("TALQ_AEC_ALIGN_ALLOW_NEG=0");
+        if (boundHi < p.driftMaxShiftMs) boundWhy << QStringLiteral("TALQ_AEC_ALIGN_MAX_SHIFT_MS=%1").arg(f0(boundHi));
+        const QString bound = boundWhy.isEmpty()
+                                  ? QStringLiteral("+-%1 ms").arg(f0(p.driftMaxShiftMs))
+                                  : QStringLiteral("%1 .. +%2 ms (%3)")
+                                        .arg(p.allowNeg ? f0(-p.driftMaxShiftMs) : QStringLiteral("0"), f0(boundHi),
+                                             boundWhy.join(QStringLiteral(", ")));
+        alignLog(QStringLiteral("DRIFT HOLD reason=%1 S=%2 m1s=%3 m10s=%4 (the reference margin slid %5 ms in %6 s; the rate "
+                                "cap, the %7 bound, the headroom or a back-off ceiling leave too little to correct)")
+                     .arg(QLatin1String(talq::driftHoldName(d.hold)), f0(S), haveM ? f0(m1) : QStringLiteral("n/a"),
+                          haveM ? f0(m10) : QStringLiteral("n/a"), f0(d.slideMs), f0(d.sinceS), bound));
     }
 
     void estimate(qint64 now)
@@ -3365,6 +3863,11 @@ struct AlignWorker {
             line += QStringLiteral(" D=%1ms").arg(f1(tracker.lagMs()));
         } else if (st == talq::TrackState::NoCoupling) {
             line += QStringLiteral(" no echo path observed");
+        } else if (st == talq::TrackState::Ambiguous) {
+            // z passed and psr did not: the echo is there, a rival peak makes its delay ambiguous.
+            const talq::OffsetEstimate &a = tracker.lastAmbiguous();
+            line += QStringLiteral(" echo seen, delay ambiguous (z high, psr low: z=%1 psr=%2 peaks=%3/%4ms)")
+                        .arg(fz(a.z), fpsr(a.psr), f1(a.lagMs), f1(a.lag2Ms));
         } else {
             line += QStringLiteral(" reason=%1").arg(haveEst ? QLatin1String(tracker.reason()) : QLatin1String("warmup"));
         }
@@ -3372,6 +3875,8 @@ struct AlignWorker {
             line += QStringLiteral(" z=%1 psr=%2 sign=%3 refAct=%4% mic=%5dBFS")
                         .arg(fz(last.z), fpsr(last.psr), last.sign < 0 ? QStringLiteral("-") : QStringLiteral("+"),
                              f0(last.refActive * 100.0), f0(last.micDbfs));
+        if (haveEst && last.z > 0.0)   // both peaks psr compares (D_raw candidates); z = 0: the cheap gates stopped it first
+            line += QStringLiteral(" peaks=%1/%2ms").arg(f1(last.lagMs), f1(last.lag2Ms));
         double m1 = 0, m10 = 0, l = 0;
         const bool haveL = latency(l), haveM = headroom(m1, m10);
         const double S = shiftMs();
@@ -3381,6 +3886,9 @@ struct AlignWorker {
         line += QStringLiteral(" m1s=%1 m10s=%2 discont=%3 epoch=%4")
                     .arg(haveM ? f0(m1) : QStringLiteral("n/a"), haveM ? f0(m10) : QStringLiteral("n/a"))
                     .arg(c.discontCount.load()).arg(c.epoch.load() + c.segEpoch.load());
+        // The margin's average slide since the drift rule's baseline (raw labels): a clock, not an echo.
+        if (double rate = 0.0; drift.rateMsPerMin(now, rate))
+            line += QStringLiteral(" drift=%1ms/min").arg(f1(rate));
         const qint64 r = c.refSegStartNs.load(), m = c.micSegStartNs.load();
         line += QStringLiteral(" segStart=%1/%2")
                     .arg(r == AlignCell::kUnknown ? QStringLiteral("?") : f0(static_cast<double>(r) / 1.0e6),
@@ -3663,6 +4171,9 @@ void PublishPipeline::pollBus()
                     }
                 } else {
                     m_aecSendRms = rmsDb;
+                    // 1.0.7: an in-place mic switch judges the source alive by these messages
+                    // ARRIVING (a muted or quiet mic posts them too), never by their level.
+                    if (m_micSwitchWatching) m_micLevelAtMs = m_micSwitchClock.elapsed();
                     if (++m_lvlDbg <= 2) {
                         gchar *str = gst_structure_to_string(s);
                         qDebug() << "PublishPipeline: level raw:" << QString::fromUtf8(str).left(300);
@@ -3737,6 +4248,12 @@ void PublishPipeline::pollBus()
             // Mirrors #138 policy: non-main-stream failure must not drop
             // the call.
             GstObject *src = GST_MESSAGE_SRC(msg);
+            bool micSrc = false;   // the microphone source (pub-audiosrc), by name as in start()
+            if (src) {
+                gchar *sn = gst_object_get_name(src);
+                micSrc = g_strcmp0(sn, "pub-audiosrc") == 0;
+                g_free(sn);
+            }
             int branchIdx = -1;
             for (int i = 0; i < (int)m_layers.size(); ++i) {
                 const auto &L = m_layers[i];
@@ -3799,6 +4316,46 @@ void PublishPipeline::pollBus()
                            << dbgStr << "(camera unavailable; call stays up)";
                 emit cameraError(errMsg.isEmpty()
                                  ? tr("Camera unavailable") : errMsg);
+            } else if (micSrc && (m_micSwitchWatching
+                                  || (m_running && m_micSwitchedInPlace
+                                      && err->domain == GST_RESOURCE_ERROR
+                                      && err->code == GST_RESOURCE_ERROR_OPEN_READ_WRITE))) {
+                // 1.0.7: the new device of an in-place switch did not open (wasapi2 posts
+                // "Failed to open device ..." from the source, continue-on-error being off), or
+                // capture failed right after the swap. That source captures nothing from here
+                // on -- and when its clock is the pipeline's, nothing in the publisher advances
+                // -- so the mic goes back to the rebuild now. failMicSwitch only emits;
+                // CallManager defers the rebuild, so nothing is torn down under this loop.
+                //
+                // An OPEN error counts after the watch too. The watch's "confirmed" only proves
+                // the OLD context still captures: the set only queues the new context's
+                // activation on wasapi2's single process-wide device-manager thread, behind
+                // whatever else waits there (a speaker switch in the same applyDeviceSelection
+                // pass queues the reference re-open and every subscriber sink), so a slow
+                // activation -- a returning Bluetooth headset's profile switch -- can outlast it.
+                // When that context then fails, wasapi2 posts this error, starts no silence
+                // fallback, and the source captures nothing from then on; taking it here puts the
+                // mic back on the rebuild at once instead of leaving it to whatever notices the
+                // silence later.
+                // In 1.28.9 RESOURCE/OPEN_READ_WRITE comes only from
+                // gst_wasapi2_rbuf_post_open_error: Open, Acquire, process_start, UpdateDevice.
+                // Only on a pipeline that HAS switched in place: Acquire runs from caps
+                // negotiation on the source's streaming thread, after set_state has returned,
+                // so a startup open failure can reach this loop with m_running already true, and
+                // taking it would rebuild onto the same failing device again and again.
+                // failMicSwitch works after the watch has ended (endMicSwitchWatch is idempotent).
+                // Inside the watch any error still counts, READ included: with continue-on-error
+                // off, wasapi2 posts it and then captures nothing -- no silence fallback (its
+                // fallback timer runs only with continue-on-error on) -- so counting it rebuilds
+                // at once instead of after the 4 s silence check. Narrowing this to
+                // OPEN_READ_WRITE would also be safe: the silence check would still catch a READ
+                // failure, only later.
+                // Any other pub-audiosrc ERROR stays log-only (the else below).
+                qWarning() << (m_micSwitchWatching
+                                   ? "PublishPipeline: microphone source ERROR during an in-place switch --"
+                                   : "PublishPipeline: microphone source OPEN ERROR after an in-place switch --")
+                           << errMsg << dbgStr;
+                failMicSwitch(errMsg.isEmpty() ? QStringLiteral("the microphone source failed") : errMsg);
             } else {
                 qWarning() << "PublishPipeline ERROR:" << errMsg << dbgStr;
                 // Non-branch error (e.g., webrtcbin transport): log only,
@@ -3826,11 +4383,20 @@ void PublishPipeline::pollBus()
     // against (FarRefStallPolicy.h). If the main thread stalls and pollBus does not run,
     // this stands still and so does the staleness.
     if (m_farRefClock.isValid()) m_farRefDrainedMs = m_farRefClock.elapsed();
+    // Same for an in-place microphone switch's silence check (onMicSwitchWatchTick).
+    if (m_micSwitchWatching) m_micDrainedAtMs = m_micSwitchClock.elapsed();
 }
 
 void PublishPipeline::sendStatusMessage(const QByteArray &json)
 {
     if (!m_statusDataChannel || !m_running) return;
+    // m_running only says the pipeline started. The channel opens later (once Janus has
+    // answered and SCTP is up) and may never open; a message before that is dropped, not
+    // queued: mute state also travels on signalling (broadcastMediaState), and speaking is
+    // a passing state.
+    GstWebRTCDataChannelState st = GST_WEBRTC_DATA_CHANNEL_STATE_CONNECTING;
+    g_object_get(m_statusDataChannel, "ready-state", &st, nullptr);
+    if (st != GST_WEBRTC_DATA_CHANNEL_STATE_OPEN) return;
     gst_webrtc_data_channel_send_string(m_statusDataChannel, json.constData());
 }
 
@@ -4204,6 +4770,138 @@ void PublishPipeline::pollOutboundRtp()
     GstPromise *promise =
         gst_promise_new_with_change_func(onStatsReady, ctx, pubStatsCtxFree);
     g_signal_emit_by_name(m_webrtcbin, "get-stats", nullptr, promise);
+
+    // 1.0.7 [TXSTATS]: every 10 s on this 2 s tick. The first line comes 10 s after the first poll.
+    if (!m_txStatsClock.isValid()) {
+        m_txStatsClock.start();
+    } else if (m_txStatsClock.elapsed() >= 10000) {
+        m_txStatsClock.restart();
+        requestTxStats();
+    }
+}
+
+namespace {
+// [TXSTATS] task context: the shared cell plus the SSRC labels, copied on the Qt thread (the task
+// never touches the PublishPipeline). rid points at m_layers' string literals.
+struct TxStatsCtx {
+    std::shared_ptr<PublishPipeline::TxStatsCell> cell;
+    std::array<guint32, 3>      layerSsrc{};   // 0 = no such branch (single-stream builds one)
+    std::array<const char *, 3> layerRid{};
+    guint32                     audioSsrc = 0;
+};
+// Once per process, loudly: a stats shape this code does not expect would otherwise leave no
+// [TXSTATS] line at all, which reads exactly like "nothing is being sent". Every later 10 s
+// request still tries again; only the warning is once.
+void txStatsUnavailable(const char *why)
+{
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true))
+        qWarning() << "PublishPipeline: [TXSTATS] skipped --" << why << "(warned once; later requests retry)";
+}
+} // namespace
+
+void PublishPipeline::requestTxStats()
+{
+    // Not from webrtcbin's get-stats (onStatsReady). In 1.28.9 it reports a sink pad's RTP only for
+    // the SSRC in that pad's caps (gstwebrtcstats.c: _get_codec_stats_from_pad, then
+    // webrtc_stats_get_from_transport_for_one_ssrc), and our video pad's caps come from rtpfunnel,
+    // which never carries one: get-stats has the audio SSRC and none of the three layers. (The
+    // stall watchdog's packets-sent sum in onStatsReady is therefore the audio leg's -- read from
+    // the 1.28.9 sources, not observed.) Its numbers come from what is read here instead: the
+    // internal RTPSession's per-source stats, where 1.28.9 also files each receiver-report block
+    // under the SSRC it is about (rtp_session_process_rb), so every layer has its own loss and
+    // round-trip time. With max-bundle everything is in session 0. Read on GStreamer's pool
+    // thread, not here: the session lock is taken for every RTP packet sent.
+    if (!m_webrtcbin || m_shuttingDown.load()) return;
+    auto *ctx = new TxStatsCtx{ m_txStats, {}, {}, m_audioSsrc };
+    for (int i = 0; i < 3; ++i) {
+        ctx->layerSsrc[i] = m_layers[i].ssrc;
+        ctx->layerRid[i] = m_simulcast ? m_layers[i].rid : "single";   // one non-simulcast branch: not a layer
+    }
+    gst_element_call_async(m_webrtcbin,
+        [](GstElement *webrtc, gpointer user) {
+            const TxStatsCtx &ctx = *static_cast<TxStatsCtx *>(user);
+            GstElement *rtpbin = gst_bin_get_by_name(GST_BIN(webrtc), "rtpbin");
+            if (!rtpbin) { txStatsUnavailable("webrtcbin has no child named rtpbin"); return; }
+            GObject *session = nullptr;
+            g_signal_emit_by_name(rtpbin, "get-internal-session", 0u, &session);
+            gst_object_unref(rtpbin);
+            if (!session) { txStatsUnavailable("rtpbin has no RTP session 0"); return; }
+            GstStructure *st = nullptr;
+            g_object_get(session, "stats", &st, nullptr);
+            g_object_unref(session);
+            if (!st) { txStatsUnavailable("the RTP session returned no stats"); return; }
+            // rtpsession files source-stats only as a GValueArray (deprecated since GLib 2.32, with no
+            // GArray form to ask for), so the deprecation is silenced here. The type is named by its
+            // function, not G_TYPE_VALUE_ARRAY: that macro warns through a #pragma, which the block
+            // below cannot silence.
+            GValueArray *srcs = nullptr;
+            G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+            gst_structure_get(st, "source-stats", g_value_array_get_type(), &srcs, nullptr);
+            G_GNUC_END_IGNORE_DEPRECATIONS
+            gst_structure_free(st);
+            if (!srcs) { txStatsUnavailable("the RTP session stats have no source-stats"); return; }
+            std::lock_guard<std::mutex> lk(ctx.cell->mx);
+            bool anyInternal = false;
+            for (guint i = 0; i < srcs->n_values; ++i) {
+                const GstStructure *s = gst_value_get_structure(&srcs->values[i]);
+                gboolean internal = FALSE;
+                guint ssrc = 0;
+                if (!s || !gst_structure_get_boolean(s, "internal", &internal) || !internal
+                    || !gst_structure_get_uint(s, "ssrc", &ssrc))
+                    continue;   // a remote source (Janus), not one we send
+                anyInternal = true;
+                guint64 sent = 0;
+                guint nack = 0, pli = 0;
+                gst_structure_get_uint64(s, "packets-sent", &sent);
+                gst_structure_get_uint(s, "recv-nack-count", &nack);   // NACK messages about this SSRC
+                gst_structure_get_uint(s, "recv-pli-count", &pli);
+                // The newest receiver-report block about this SSRC (Janus's view of our uplink).
+                // packets-lost is cumulative and signed; fraction-lost is /256 over the RR's own
+                // interval; round-trip is 16.16 s, 0 until Janus has echoed one of our SRs.
+                gboolean haveRb = FALSE;
+                gint lost = 0;
+                guint fraction = 0, rtt1616 = 0;
+                gst_structure_get_boolean(s, "have-rb", &haveRb);
+                if (haveRb) {
+                    gst_structure_get_int(s, "rb-packetslost", &lost);
+                    gst_structure_get_uint(s, "rb-fractionlost", &fraction);
+                    gst_structure_get_uint(s, "rb-round-trip", &rtt1616);
+                }
+                PublishPipeline::TxStatsCell::Prev &prev = ctx.cell->prev[ssrc];
+                const quint64 dSent = sent - qMin<quint64>(sent, prev.sent);
+                const quint32 dNack = nack - qMin<quint32>(nack, prev.nack);
+                const quint32 dPli  = pli - qMin<quint32>(pli, prev.pli);
+                const qint64  dLost = qint64(lost) - prev.lost;
+                prev = PublishPipeline::TxStatsCell::Prev{ sent, nack, pli, qint64(lost) };
+                // Quiet only when nothing moved: an SSRC that sent, or was NACKed or reported
+                // lossy, always gets its line, so a missing layer means a layer not sending.
+                if (dSent == 0 && dNack == 0 && dPli == 0 && dLost == 0) continue;
+                QByteArray label;
+                for (int l = 0; l < 3; ++l)
+                    if (ctx.layerSsrc[l] && ctx.layerSsrc[l] == ssrc) label = QByteArray("video ") + ctx.layerRid[l];
+                if (label.isEmpty()) label = (ssrc == ctx.audioSsrc) ? QByteArray("audio") : QByteArray("other");
+                QDebug line = qInfo().nospace().noquote();
+                line << "[TXSTATS] " << label.constData() << " ssrc=" << ssrc
+                     << " sent=" << sent << "(+" << dSent << ")"
+                     << " nack=" << nack << "(+" << dNack << ")"
+                     << " pli=" << pli << "(+" << dPli << ")";
+                if (!haveRb) {
+                    line << " rr=none";
+                } else {
+                    line << " rr lost=" << lost << "(" << (dLost >= 0 ? "+" : "") << dLost << ")"
+                         << " fraction=" << QString::number(fraction * 100.0 / 256.0, 'f', 1) << "%";
+                    if (rtt1616) line << " rtt=" << qRound(rtt1616 * 1000.0 / 65536.0) << "ms";
+                    else         line << " rtt=?";
+                }
+            }
+            G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+            g_value_array_free(srcs);
+            G_GNUC_END_IGNORE_DEPRECATIONS
+            if (!anyInternal) txStatsUnavailable("session 0 lists none of our own (internal) sources");
+        },
+        ctx,
+        [](gpointer user) { delete static_cast<TxStatsCtx *>(user); });
 }
 
 void PublishPipeline::onStatsReady(GstPromise *promise, gpointer userData)
@@ -4834,6 +5532,37 @@ int PublishPipeline::sendFps()
     const long long elapsed = (m_sendFpsLastReadNs > 0) ? (now - m_sendFpsLastReadNs) : 0;
     m_sendFpsLastReadNs = now;
     return talq::fpsFromCount(frames, elapsed);
+}
+
+GstPadProbeReturn PublishPipeline::onEncQueueProbe(GstPad *, GstPadProbeInfo *info,
+                                                   gpointer user)
+{
+    // Runs on a GStreamer streaming thread (bg-appsrc's for the sink pad, the queue's own for the
+    // src pad). Touches ONLY the shared cell, never `this`: one relaxed add per frame.
+    auto *c = static_cast<EncQueueProbeCtx *>(user);
+    if (!c || !c->cell) return GST_PAD_PROBE_OK;
+    long long n = 0;
+    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER)
+        n = 1;
+    else if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER_LIST)
+        n = (long long)gst_buffer_list_length(GST_PAD_PROBE_INFO_BUFFER_LIST(info));
+    if (n > 0)
+        (c->isSrc ? c->cell->encQueueOut : c->cell->encQueueIn).fetch_add(n, std::memory_order_relaxed);
+    return GST_PAD_PROBE_OK;
+}
+
+PublishPipeline::EncQueueFlow PublishPipeline::encQueueFlow()
+{
+    // Same monotonic clock as encodeUsage() and sendFps(). The two counters are drained one after
+    // the other, so a frame crossing the queue between the two reads lands in the next window --
+    // one frame of noise; the caller clamps in - out at 0.
+    const long long now = (long long)g_get_monotonic_time() * 1000;
+    EncQueueFlow f;
+    f.in  = m_encodeLoad->encQueueIn.exchange(0, std::memory_order_relaxed);
+    f.out = m_encodeLoad->encQueueOut.exchange(0, std::memory_order_relaxed);
+    f.elapsedNs = (m_encQueueFlowLastReadNs > 0) ? (now - m_encQueueFlowLastReadNs) : 0;
+    m_encQueueFlowLastReadNs = now;
+    return f;
 }
 
 bool PublishPipeline::buildFarEndTail()

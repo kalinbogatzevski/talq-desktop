@@ -332,6 +332,11 @@ private:
     // Cheap and idempotent: called when a room opens, on Home, and after every
     // room-list refresh, because a moderator can change the room under the user.
     void applyRoomGuards();
+    // Tells the header whether a call is running in the open room (from the
+    // room list, so it follows every list refresh) and whether calls may be
+    // offered there. Joining a running call is allowed where starting one is
+    // not. Called when a room opens, on Home, and after every list refresh.
+    void syncHeaderCallOffer();
     void showThemeToast(const QString &name);  // brief "Theme: X" overlay
     void showToast(const QString &text);       // brief top-centre confirmation pill (1.6 s)
     // The same pill, held for `ms`. A separate name, not a default argument:
@@ -653,6 +658,17 @@ private:
     // restarted out from under an active session (Kalin, live 0.53.x testing).
     qint64 m_lastCallActiveMs = 0;
     static constexpr qint64 kPostCallInstallGraceMs = 180000;  // 3 min of no call
+    // The header's "Join call" right after our own call ends (syncHeaderCallOffer).
+    // m_ownCallToken / m_ownCallJoined: the room of the call this app is in, and
+    // whether it got as far as joining. m_endedCallToken: a room whose "call in
+    // progress" is not believed yet; m_endedCallListsToSkip: -1 until our leave
+    // is acknowledged, then how many list refreshes still predate it.
+    QString m_ownCallToken;
+    bool m_ownCallJoined = false;
+    QString m_endedCallToken;
+    int m_endedCallListsToSkip = -1;
+    quint32 m_endedCallGen = 0;                       // voids an older hold's timer
+    static constexpr int kEndedCallHoldMs = 10000;    // without a leave ack
     // 0.40.16 — fire the system-tray "1 min to install" notification
     // exactly once per auto-install cycle. Cleared whenever the cycle
     // resets (cancelled, install fired, gate-blocked, etc).

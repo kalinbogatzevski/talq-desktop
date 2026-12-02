@@ -423,6 +423,8 @@ struct OffsetEstimate {
     bool        valid = false;      // every gate passed
     const char *reason = "none";    // static string: ok | coverage | mic-silent | no-ref-activity | z-low | psr-low
     double      lagMs = 0.0;        // D_raw: mic echo time minus reference time (+ = echo later)
+    double      lag2Ms = 0.0;       // the best peak OUTSIDE +-psrGuardMs of that one (the peak psr compares
+                                    // against), whole 8 kHz samples: with psr near 1 either may be the echo
     double      z = 0.0;
     double      psr = 0.0;
     double      peak = 0.0;         // |cc| at the peak; about 0.85 x coherence
@@ -588,12 +590,13 @@ inline OffsetEstimate estimateOffset(const float *ref, const float *mic, int n, 
     double sq = 0.0;
     int cnt = 0;
     float second = 0.0f;
+    int kSecond = kPk;
     for (int i = 0; i <= 2 * L; ++i) {
         if (std::abs(i - kPk) <= guard) continue;
         const float a = std::fabs(cc[i]);
         sq += static_cast<double>(a) * a;
         ++cnt;
-        if (a > second) second = a;
+        if (a > second) { second = a; kSecond = i; }
     }
     const double rms = cnt > 0 ? std::sqrt(sq / cnt) : 0.0;
     e.peak = best;
@@ -609,6 +612,7 @@ inline OffsetEstimate estimateOffset(const float *ref, const float *mic, int n, 
         if (den != 0.0) delta = std::max(-0.5, std::min(0.5, 0.5 * (y0 - y2) / den));
     }
     e.lagMs = (kPk - L + delta) * 1000.0 / kAecEstRate;
+    e.lag2Ms = (kSecond - L) * 1000.0 / kAecEstRate;
 
     const char *why = aecClassify(coverage, e.micDbfs, e.refActive, e.z, e.psr, p);
     e.valid = why == nullptr;
@@ -661,10 +665,15 @@ struct TrackerParams {
     int64_t minSepNs  = kAecEstWindowNs;   // their window ends are at least this far apart
     double  emaAlpha  = 0.3;
     int     nullWindows = 3;               // null windows with an active reference => no coupling
+    int64_t ambiguousHoldNs = 60000000000LL;     // ... unless one of them, this recently, was psr-low: AMBIGUOUS
     int64_t candidateMaxAgeNs = 60000000000LL;   // an unconfirmed candidate this old is dropped
 };
 
-enum class TrackState { Search, Locked, NoCoupling };
+// NoCoupling and Ambiguous are both "no lock after nullWindows null windows", told apart for the log:
+// a psr-low window passed the z gate (gate order), so the echo WAS there, its delay just had a rival
+// peak (two speakers at different distances, a reflection, an enhancement effect). The field log that
+// asked for this said "no echo path observed" on a call whose echo was -14.5 dB and plainly audible.
+enum class TrackState { Search, Locked, NoCoupling, Ambiguous };
 enum class TrackEvent { None, Gated, Candidate, Inconsistent, Locked, Refined, Relocked };
 
 inline const char *trackStateName(TrackState s)
@@ -673,6 +682,7 @@ inline const char *trackStateName(TrackState s)
     case TrackState::Search: return "SEARCH";
     case TrackState::Locked: return "LOCKED";
     case TrackState::NoCoupling: return "NOCOUPLING";
+    case TrackState::Ambiguous: return "AMBIGUOUS";
     }
     return "?";
 }
@@ -689,7 +699,15 @@ public:
             m_reason = e.reason;
             // A null window: the reference was active, the mic was live and complete, and
             // still no echo showed. Other gates say nothing about coupling.
-            if (std::strcmp(e.reason, "z-low") == 0 || std::strcmp(e.reason, "psr-low") == 0) ++m_nullStreak;
+            const bool psrLow = std::strcmp(e.reason, "psr-low") == 0;
+            if (psrLow || std::strcmp(e.reason, "z-low") == 0) {
+                ++m_nullStreak;
+                m_lastNullEnd = windowEndNs;
+            }
+            if (psrLow) {   // the z gate passed: an echo with a rival peak, kept for the log
+                m_ambig = e;
+                m_ambigEnd = windowEndNs;
+            }
             return TrackEvent::Gated;
         }
         m_nullStreak = 0;
@@ -727,8 +745,12 @@ public:
     TrackState state() const
     {
         if (m_locked) return TrackState::Locked;
-        return m_nullStreak >= m_p.nullWindows ? TrackState::NoCoupling : TrackState::Search;
+        if (m_nullStreak < m_p.nullWindows) return TrackState::Search;
+        return m_ambigEnd >= 0 && m_lastNullEnd - m_ambigEnd <= m_p.ambiguousHoldNs ? TrackState::Ambiguous
+                                                                                    : TrackState::NoCoupling;
     }
+    // The newest psr-low window (z, psr, both peaks); meaningful once state() said Ambiguous.
+    const OffsetEstimate &lastAmbiguous() const { return m_ambig; }
     bool locked() const { return m_locked; }
     double lagMs() const { return m_lag; }             // meaningful only while locked
     int locks() const { return m_locks; }              // locks plus re-locks so far
@@ -762,6 +784,9 @@ private:
     int     m_locks = 0, m_good = 0, m_nullStreak = 0;
     int64_t m_lastGoodEnd = -1;
     double  m_lastGoodLag = 0.0;
+    int64_t m_lastNullEnd = -1;
+    int64_t m_ambigEnd = -1;
+    OffsetEstimate m_ambig;
     const char *m_reason = "none";
 };
 

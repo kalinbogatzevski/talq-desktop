@@ -1161,6 +1161,18 @@ void SignalingClient::onTextMessage(const QString &msg)
             TLOG_SIG("participants update:" << users.size() << "users in room" << update["roomid"].toString());
             if (update["roomid"].toString() == m_currentRoom)
                 m_participantsUpdateSeen = true;
+            // "End call for everyone" arrives as ONE update for the whole room,
+            // {"roomid", "incall": 0, "all": true}, with no user list (signaling
+            // API v1, "All participants incall changed"). Nobody is in that call
+            // any more: the cached flags go, silently (there is no per-session
+            // leave to report), so the joins of the next call are edges again.
+            if (update["all"].toBool() && update["incall"].toInt(-1) == 0
+                && !m_currentRoom.isEmpty()
+                && update["roomid"].toString() == m_currentRoom) {
+                qInfo() << "Signaling: the call in" << m_currentRoom << "was ended for everyone";
+                m_participantCallFlags.clear();
+                emit callEndedForEveryone(m_currentRoom);
+            }
             bool sawNewPeer = false;
             for (const QJsonValue &val : users) {
                 QJsonObject user = val.toObject();

@@ -1112,8 +1112,16 @@ void CallStage::paintTile(QPainter &p, const Tile &t, const PainterTheme &th, bo
         && (t.isScreen || !cp->videoMuted() || cp->videoUnknown())
         && !selfMonitorShare;
     if (showVideo) {
+        // Cameras fill their tile (crop-to-fill) while the shapes are close. A camera
+        // whose shape is far from the tile's -- a phone held upright (9:16) on a wide
+        // stage -- is shown whole with bars instead: filling would keep only a band
+        // across the middle, blown up 2-3x, and the picture reads as the wrong shape.
+        const qreal frameAr = qreal(frame.width()) / qMax(1, frame.height());
+        const qreal tileAr = rc.width() / qMax<qreal>(1.0, rc.height());
+        const qreal shapeGap = frameAr > tileAr ? frameAr / tileAr : tileAr / frameAr;
+        const bool fitWhole = t.isScreen || shapeGap > 1.4;
         QSize sc = frame.size().scaled(rc.size().toSize(),
-                       t.isScreen ? Qt::KeepAspectRatio : Qt::KeepAspectRatioByExpanding);
+                       fitWhole ? Qt::KeepAspectRatio : Qt::KeepAspectRatioByExpanding);
         QRectF dst(rc.center().x()-sc.width()/2.0, rc.center().y()-sc.height()/2.0,
                    sc.width(), sc.height());
         if (cp->isSelf() && !t.isScreen) {           // mirror own camera
@@ -1563,9 +1571,15 @@ void CallStage::buildButtons()
     // its cells. Widest case, at the 640 px window floor: 8 cells x 56 +
     // 2 carets x 18 + 2 x 8 pad + 14 gap + 58 hang-up = 572 px.
     const qreal cellW = 56, caretW = 18, cellH = 50, pad = 8, endW = 58, gap = 14;
-    auto widthOf = [&](const QString &id) { return isDeviceCaret(id) ? caretW : cellW; };
+    // A toggle with its device caret right after it gets a narrower cell, so the
+    // caret sits beside its icon instead of a full cell-margin away from it.
+    const qreal pairedW = 44;
+    auto widthAt = [&](int i) -> qreal {
+        if (isDeviceCaret(ctl[i])) return caretW;
+        return (i + 1 < ctl.size() && isDeviceCaret(ctl[i + 1])) ? pairedW : cellW;
+    };
     qreal pillW = 2*pad;
-    for (const QString &id : ctl) pillW += widthOf(id);
+    for (int i = 0; i < ctl.size(); ++i) pillW += widthAt(i);
     const qreal total  = pillW + gap + endW;
     qreal x = (width()-total)/2.0;
     const qreal y = height()-cellH-26;
@@ -1602,7 +1616,7 @@ void CallStage::buildButtons()
     };
 
     qreal cx = x + pad;
-    for (const QString &id : ctl) { add(id, QRectF(cx, y, widthOf(id), cellH)); cx += widthOf(id); }
+    for (int i = 0; i < ctl.size(); ++i) { add(ctl[i], QRectF(cx, y, widthAt(i), cellH)); cx += widthAt(i); }
     add("end", QRectF(x + pillW + gap, y, endW, cellH));
 }
 

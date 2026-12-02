@@ -19,6 +19,8 @@
 // the deployed webrtcdsp (gst-inspect): target-level-dbfs 0-31 (default 3),
 // compression-gain-db 0-90 (default 9), gain-control-mode adaptive-digital(1)
 // / fixed-digital(2). AGC values follow the 2026-05-28 call-quality spec.
+// CORRECTION (2026-12-02): the element ACCEPTS those AGC values but the library never
+// applies them; only gain-control on/off has an effect. See the AGC block below.
 namespace talq {
 
 inline void configureCaptureDsp(GstElement *dsp, bool nsEnabled, bool agcEnabled,
@@ -94,11 +96,32 @@ inline void configureCaptureDsp(GstElement *dsp, bool nsEnabled, bool agcEnabled
     }
 
     if (agcEnabled) {
-        // Bring quiet speakers up toward a consistent peak target without
-        // clipping loud ones. adaptive-digital (the plugin default) ties the
-        // gain to the signal envelope; target-level-dbfs=3 is a -3 dBFS peak
-        // target (leaves headroom); compression-gain-db=15 caps the digital
-        // boost; the hard limiter clamps anything that would exceed target.
+        // What we ASK for: bring quiet speakers up toward a -3 dBFS peak target
+        // (target-level-dbfs=3) with at most 15 dB of digital boost
+        // (compression-gain-db=15), adaptive-digital mode, and the hard limiter.
+        //
+        // CORRECTION (2026-12-02, read in the shipped sources: webrtcdsp 1.28.9 linked
+        // against webrtc-audio-processing 1.3): NONE of those four values reaches the
+        // library. gst_webrtc_dsp_setup copies target, compression gain and limiter into
+        // the APM config but never the mode, and it never clears
+        // gain_controller1.analog_gain_controller.enabled, which the library defaults to
+        // true. With that set, AudioProcessingImpl::InitializeGainController1 skips our
+        // three values and hands the gain to its own AgcManagerDirect, whose
+        // SetupDigitalGainControl sets the digital stage itself: fixed-digital, a 2
+        // (= -2 dBFS) target, the limiter on (the library's choice, not ours), and a 7 dB
+        // compression gain to start. It then adapts that gain between 2 and 12 dB, and up
+        // to 18 dB once clipping has lowered its mic-level ceiling. Its mic-level half never
+        // reaches the device: webrtcdsp never gives it the device volume or applies the one
+        // it recommends, so only that digital gain touches the signal. That half is not fully
+        // inert, though. With no device volume fed back, AgcManagerDirect moves a virtual mic
+        // level by itself (raised from 0 at startup, then moved by its own gain decisions and
+        // lowered at each clipping event), and the APM reports every move to the AEC3 as an
+        // echo-path gain change, which resets the AEC3's ERLE estimate. So AGC on/off also
+        // changes how the AEC3 behaves, not only the gain after it. It runs after the AEC
+        // and the library always tells it there is no echo (stream_has_echo is hard-coded
+        // false), so it lifts whatever residual echo the AEC leaves, like any quiet
+        // near-end, by the same gain. Changing the numbers below changes nothing; holding
+        // or capping that gain needs our own gain stage or our own APM instance.
         g_object_set(dsp,
                      "gain-control",        TRUE,
                      "target-level-dbfs",   3,
@@ -106,8 +129,12 @@ inline void configureCaptureDsp(GstElement *dsp, bool nsEnabled, bool agcEnabled
                      "limiter",             TRUE,
                      nullptr);
         // NOTE (2026-10-30 study): this plugin build never applies gain-control-mode, so the
-        // setting below changes nothing; the AGC that actually runs uses the library's default
-        // mode (adaptive analog). The call is kept so the element still reports the intent.
+        // setting below changes nothing. MADE PRECISE 2026-12-02: what runs is AgcManagerDirect,
+        // the library's analog AGC, chosen by analog_gain_controller.enabled rather than by any
+        // mode. Its mic-volume half never reaches the device (it still resets the AEC3's ERLE
+        // estimate on each move, as described above) and it drives the digital stage in
+        // fixed-digital mode with its own values, as described above. The call is kept, like
+        // the values above, so the element still reports the intent.
         gst_util_set_object_arg(G_OBJECT(dsp),
                                 "gain-control-mode", "adaptive-digital");
     } else {

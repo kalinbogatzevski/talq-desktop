@@ -66,6 +66,9 @@ public:
     QString status; // User status for 1:1 chats: "online", "away", "dnd", "offline"
     bool hasTopics = false;
     bool hasCall = false;   // someone is in a call in this room
+    // When the running call started, in unix seconds (Talk's `callStartTime`).
+    // 0 when no call runs or the server does not send it.
+    qint64 callStartTime = 0;
     int callFlag = 0;       // call flags (1=in-call, 2=audio, 4=video)
     // 0.41.8-beta — Talk's `participantInCallFlags`: bit-flags for
     // whether OUR user is currently in this call (from any device).
