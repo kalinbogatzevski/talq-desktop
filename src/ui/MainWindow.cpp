@@ -1339,14 +1339,24 @@ void MainWindow::buildChatPage()
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         connect(dlg, &SubscribedTopicsDialog::topicChosen, this,
                 [this](const QString &token, int threadId) {
+            // The room opens in General on its way to the topic. General is on screen only for
+            // that moment: it must not count as read (its first page and refresh would mark it
+            // seen and move the room's read marker past its unread messages).
+            if (m_messages)
+                m_messages->suspendReadsForTopicOpen(token);
             openConversation(token);
             // The topic bar is rebuilt by the conversation switch, so the
             // selection has to wait for it rather than race it.
-            QTimer::singleShot(500, this, [this, threadId]() {
-                if (!m_threads) return;
-                m_threads->selectTopic(threadId);
-                // The title comes from the model now that the bar has rebuilt.
-                openThread(threadId, m_threads->titleForThread(threadId));
+            QTimer::singleShot(500, this, [this, token, threadId]() {
+                // Not in another room the user went to meanwhile: the topic is not there.
+                if (m_threads && m_activeConvToken == token) {
+                    // The title comes from the model now that the bar has rebuilt. openThread
+                    // selects the topic itself, after the view has placed its "New messages"
+                    // divider (selecting first would mark the topic seen before that).
+                    openThread(threadId, m_threads->titleForThread(threadId));
+                }
+                if (m_messages)
+                    m_messages->resumeReads(token);
             });
         });
         dlg->show();
@@ -3143,9 +3153,14 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
             // same way messages and file shares now do.
             const int threadId = m_messages ? m_messages->threadId() : 0;
             const bool draft = dlg->saveAsDraft();
+            // Where the read marker stands before the poll's message moves it.
+            int markerBefore = 0;
+            const quint64 postTicket = m_messages ? m_messages->beginOwnPost(token, &markerBefore) : 0;
             m_api->createPoll(token, dlg->question(), dlg->options(),
                               dlg->resultMode(), dlg->maxVotes(), threadId,
-                              [this, token, draft](bool ok, const QJsonObject &data, int status) {
+                              [this, token, draft, threadId, markerBefore, postTicket](bool ok, const QJsonObject &data, int status) {
+                if (m_messages)
+                    m_messages->ownPostDone(token, postTicket);
                 if (!ok) {
                     // Talk's code is mapped, never shown (TalkRefusalPolicy.h).
                     QString why;
@@ -3182,6 +3197,10 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
                 }
                 if (m_messages && m_messages->conversationToken() == token)
                     m_messages->refresh();
+                // The poll's message moved the room's read marker to it: back below anything
+                // not seen yet in another topic (the poll's id is not the message's, so 0).
+                if (m_messages)
+                    m_messages->holdBackAfterOwnPost(token, threadId, markerBefore);
             }, draft);
         });
         dlg->show();
@@ -3530,7 +3549,22 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
     m_header->setIsInTopicMode(false);
     m_isInTopicMode = false;
 
-    m_conversations->clearUnreadForToken(token);
+    // Show the topics panel for any real conversation (1:1, group,
+    // public) once the server advertises threads support. Earlier
+    // `>= 2` gate excluded 1:1 chats, but topics there are just a
+    // sub-conversation between two people — same mechanism, same UX,
+    // useful for separating distinct conversation threads with the
+    // same contact. The panel hosts the "+ New topic" button — if we
+    // wait for m_threads to signal hasTopicsChanged, empty rooms
+    // never get it. (Applied at the end, by updateTopicMode.)
+    const bool topicsVisible = (convType >= 1) && m_auth->hasThreadsSupport();
+
+    // Without topics the first read takes the room to its last message, so its count goes at
+    // once. With topics the read marker stops below what another topic has not shown yet: the
+    // room keeps the server's count (the read's answer brings it), and a 0 here would come back
+    // with the next list as a "new" count and raise a popup for messages already read.
+    if (!topicsVisible)
+        m_conversations->clearUnreadForToken(token);
     // joinRoom handles both REST (/participants/active) and signaling WebSocket.
     //
     // CALL GUARD (field 2026-07-03, Kalin↔a field tester "total regression"): the
@@ -3621,16 +3655,7 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
         m_callManager->startCall(token, /*video*/false);
     }
 
-    // Show the topics panel for any real conversation (1:1, group,
-    // public) once the server advertises threads support. Earlier
-    // `>= 2` gate excluded 1:1 chats, but topics there are just a
-    // sub-conversation between two people — same mechanism, same UX,
-    // useful for separating distinct conversation threads with the
-    // same contact. The panel hosts the "+ New topic" button — if we
-    // wait for m_threads to signal hasTopicsChanged, empty rooms
-    // never get it.
-    const bool topicsVisible = (convType >= 1) && m_auth->hasThreadsSupport();
-    updateTopicMode(topicsVisible);
+    updateTopicMode(topicsVisible);   // worked out above, before the unread count
 }
 
 void MainWindow::openThread(int threadId, const QString &title)
@@ -7436,6 +7461,9 @@ void MainWindow::createNewTopic()
     // Seed message — shows up as the first visible message in the new topic.
     // Keep it short and recognizable so no one wonders where it came from.
     const QString seed = QStringLiteral("\U0001F4CC  ") + title;
+    // Where the read marker stands before the seed message moves it (holdBackAfterOwnPost).
+    int markerBefore = 0;
+    const quint64 postTicket = m_messages ? m_messages->beginOwnPost(token, &markerBefore) : 0;
 
     // Single-call thread creation: Talk's POST /chat/{token} accepts a
     // `threadTitle` form field; when non-empty (and replyTo == 0), the
@@ -7445,7 +7473,9 @@ void MainWindow::createNewTopic()
     // return 998 Invalid query), so the seed-message-as-topic actually
     // shipped as a plain chat line with no thread metadata.
     m_api->sendChatMessage(token, seed, this,
-        [this, token, messageId_title = title](bool ok, int messageId, const QString &err) {
+        [this, token, messageId_title = title, markerBefore, postTicket](bool ok, int messageId, const QString &err) {
+            if (m_messages)
+                m_messages->ownPostDone(token, postTicket);
             if (!ok || messageId <= 0) {
                 QMessageBox::warning(this, tr("Couldn't create topic"),
                     err.isEmpty() ? tr("The server refused the seed message.")
@@ -7456,6 +7486,10 @@ void MainWindow::createNewTopic()
             // model), so an archived chat comes back out of the archive.
             if (m_conversations)
                 m_conversations->unarchiveIfArchived(token);
+            // The seed message, the new topic's first, moved the room's read marker to it:
+            // back below anything not seen yet in another topic. Whatever room is open by now.
+            if (m_messages)
+                m_messages->holdBackAfterOwnPost(token, messageId, markerBefore, messageId);
             // User may have switched rooms while the create was in flight —
             // don't yank them into a topic on a different room.
             if (m_activeConvToken != token) return;

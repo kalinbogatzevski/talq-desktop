@@ -13,11 +13,14 @@
 #include "core/TaskListLogic.h"
 #include "core/TalqLog.h"
 #include "core/TempFileLogic.h"
+#include "core/ToastGatePolicy.h"
 #include "core/UploadPathLogic.h"
 #include "painter/BodyHtml.h"
 #include "models/ConversationListModel.h"
+#include "models/ThreadListModel.h"
 #include <QCryptographicHash>
 #include <QSet>
+#include <climits>
 #include <QUrlQuery>
 #include <QJsonObject>
 #include <QJsonDocument>
@@ -47,6 +50,9 @@ namespace {
 // all and can take much longer on a large file, so it gets its own, longer allowance.
 constexpr int kUploadStallMs = 120 * 1000;
 constexpr int kUploadAssembleMs = 20 * 60 * 1000;
+// An own post outside the outbox whose answer never came stops counting as still out after this
+// long (beginOwnPost). Its answer comes well within it: a 30 s transfer timeout, one retry.
+constexpr qint64 kOwnPostOutMaxMs = 120 * 1000;
 } // namespace
 
 // ============================================================================
@@ -392,6 +398,11 @@ void MessageListModel::setConversationToken(const QString &token)
     int newBoundary = (m_conversations && !token.isEmpty())
         ? m_conversations->lastReadMessageForToken(token)
         : 0;
+    // The room opens in General. Its marker can stop below General messages already seen here
+    // (an unseen message in a topic holds it, core/ChatSyncLogic.h H9), so the divider starts
+    // after what General has shown.
+    if (m_threadsModel && !token.isEmpty())
+        newBoundary = qMax(newBoundary, talq::seenIn(m_threadsModel->seenFloors(token), 0));
     if (newBoundary != m_unreadBoundary) {
         m_unreadBoundary = newBoundary;
         emit unreadBoundaryChanged();
@@ -441,6 +452,12 @@ void MessageListModel::setConversationToken(const QString &token)
     m_generation++;  // invalidate all in-flight async callbacks
     m_oldestMessageId = 0;
     m_threadId = 0;
+    // What was read in the previous room's view is done with. A read-marker run still out for
+    // that room goes on (it works on that room's own marker and seen points), and so does a
+    // put-back still due there (holdBackAfterOwnPost).
+    m_readSyncSeenView = false;
+    m_readSyncMoveDivider = false;
+    m_readSyncDismiss = false;
 
     // #26 — figure out whether to enable bot auto-mention for this
     // room. Conditions: room type == 1 (one_to_one), AND exactly one
@@ -506,20 +523,21 @@ void MessageListModel::setConversationToken(const QString &token)
 
     // Opening a room is a good moment to try an unsent message in it.
     kickOutbox();
+    // ...and a put-back of its read marker that is still due (it failed, or never ran).
+    {
+        const auto hs = m_readSyncs.constFind(token);
+        if (hs != m_readSyncs.cend() && hs->holdFloor > 0 && !hs->busy)
+            syncReadMarker(token);
+    }
 
     // Show the most recent page from the local cache instantly, then fetch
     // fresh from the API in the background (triggered after the cache loads).
     m_cache->loadMessages(token, kChatPageLimit);
 
-    // Mark as read on open — but ONLY if TalQ is the foreground app. Opening a
-    // room while TalQ is in the background (a notification raising it, or a
-    // saved room restored on launch into the tray) must not mark it read; focus
-    // returning later does, via the applicationStateChanged hook in the ctor.
-    if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
-        QJsonObject body;
-        m_api->post("apps/spreed/api/v1/chat/" + token + "/read", body,
-            [](bool, const QJsonObject &, int) {});
-    }
+    // No read on open here. A /read without an id sets the marker to the room's last message,
+    // which read every topic on every device. The first refresh marks read through markAsRead
+    // instead: only while TalQ is in front, and in a topic or General view only as far as
+    // everything is seen (syncReadMarker).
 
     // Begin the periodic read-marker pull while this chat is open.
     m_readMarkerTimer.start();
@@ -539,8 +557,14 @@ void MessageListModel::setThreadId(int id)
 
     m_threadId = id;
     m_oldestMessageId = 0;
+    // A read noted in the previous view must not count for this one before it has loaded.
+    m_readSyncSeenView = false;
+    m_readSyncMoveDivider = false;
+    if (id > 0)
+        m_readsSuspendedFor.clear();   // the topic it was opened for is open now
     reinsertOutboxTemps();   // the reset above dropped unsent messages of this view
     emit threadIdChanged();
+    placeDividerForView();
 
     m_poller->setThreadId(id);
 
@@ -553,7 +577,10 @@ void MessageListModel::setHideThreadMessages(bool hide)
     if (m_hideThreadMessages == hide)
         return;
     m_hideThreadMessages = hide;
+    m_readSyncSeenView = false;   // as in setThreadId
+    m_readSyncMoveDivider = false;
     emit hideThreadMessagesChanged();
+    placeDividerForView();
 
     // Reload to apply the filter
     if (!m_token.isEmpty()) {
@@ -600,11 +627,13 @@ void MessageListModel::loadHistory()
     if (m_threadId > 0)
         params.addQueryItem("threadId", QString::number(m_threadId));
 
+    // The first page of a view (room, topic or General just opened), not a scroll-back page.
+    const bool firstPage = m_oldestMessageId <= 0;
     QString currentToken = m_token;
     auto *reply = m_api->getRaw("apps/spreed/api/v1/chat/" + m_token, params);
     m_historyReply = reply;
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, currentToken]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, currentToken, firstPage]() {
         if (m_historyReply == reply) m_historyReply = nullptr;
         reply->deleteLater();
 
@@ -682,6 +711,13 @@ void MessageListModel::loadHistory()
 
         if (!m_messages.isEmpty())
             m_oldestMessageId = oldestRealId();  // oldest is at the end
+
+        // A topic or General view has just opened: what it shows is seen now, and only that
+        // lets the read marker pass it (H9). Nothing else marks read on a view switch. The
+        // divider stays above what this view had not shown (placeDividerForView) until the
+        // next read.
+        if (firstPage && (m_threadId > 0 || m_hideThreadMessages))
+            markAsReadImpl(false, true);
 
         // Don't emit newMessagesAtEnd() — these are OLDER messages appended
         // at the end (top of BottomToTop view). No scroll needed.
@@ -1243,6 +1279,14 @@ bool MessageListModel::replaceTempByReferenceId(const Message &real)
             // also removes the H2 mid-loop index-invalidation hazard).
             // Bug: "send two messages, the first one disappears", 2026-06-04.
             const int tempId = t.id;
+            // Read before the entry is dropped below (holdBackAfterOwnPost).
+            QString heldToken;
+            int heldBucket = 0, heldBefore = 0;
+            if (const OutboxEntry *sent = findEntry(tempId)) {
+                heldToken = sent->token;
+                heldBucket = sent->threadId;
+                heldBefore = sent->readMarkerAtSend;
+            }
             m_messageIds.remove(tempId);
             m_messageIds.insert(real.id);
             m_messages[i] = real;
@@ -1250,9 +1294,12 @@ bool MessageListModel::replaceTempByReferenceId(const Message &real)
             emit dataChanged(mi, mi);
             // The server has it: the outbox is no longer responsible for it, and
             // its reply callback (if still outstanding) must not touch it.
-            if (dropOutboxEntry(tempId))
+            if (dropOutboxEntry(tempId)) {
                 qInfo().nospace() << "SendOutbox: delivered via echo token=" << m_token
                                   << " temp=" << tempId << " id=" << real.id;
+                // The server moved the read marker to this message.
+                holdBackAfterOwnPost(heldToken, heldBucket, heldBefore, real.id);
+            }
             return true;
         }
     }
@@ -1750,6 +1797,9 @@ void MessageListModel::startAttempt(int tempId)
     if (!e || e->inFlight) return;
 
     e->postAttempts++;
+    // Where the read marker stands before this message can move it (holdBackAfterOwnPost).
+    if (!e->everPosted && m_conversations)
+        e->readMarkerAtSend = readFloorFor(e->token);
     // From here on this message may be on the server. A queued one that has not
     // reached this line cannot be, so the history window proves nothing about it
     // and cannot give it up (see afterProbe). A forced re-send (manual) is spent
@@ -1849,7 +1899,20 @@ void MessageListModel::onAttemptFinished(int tempId, quint64 seq, const QString 
 
 void MessageListModel::deliverReal(const QString &token, int tempId, const Message &real)
 {
+    // Read before the entry is dropped: its topic, and where the read marker was when it was sent.
+    int heldBucket = 0, heldBefore = 0;
+    const OutboxEntry *sent = findEntry(tempId);
+    const bool tracked = sent != nullptr;
+    if (sent) {
+        heldBucket = sent->threadId;
+        heldBefore = sent->readMarkerAtSend;
+    }
     dropOutboxEntry(tempId);
+    // The server moved the read marker to this message; in a topic or General view it goes
+    // back below anything unseen elsewhere. Only once per message: the echo path does it when
+    // it drops the entry first.
+    if (tracked)
+        holdBackAfterOwnPost(token, heldBucket, heldBefore, real.id);
     // A room that is not open has nothing to redraw; opening it later reads the
     // message from the server like any other.
     if (m_token != token) return;
@@ -3211,13 +3274,19 @@ void MessageListModel::shareExistingFile(const QString &path, const QString &tok
     body["path"]        = path;
     body["permissions"] = 1;           // read-only for recipients
     body["referenceId"] = talq::clientref::make();   // which app sent it (core/ClientRef.h)
+    // Where the read marker stands before the share moves it (holdBackAfterOwnPost).
+    int markerBefore = 0;
+    const quint64 ticket = beginOwnPost(token, &markerBefore);
     m_api->post("apps/files_sharing/api/v1/shares", body,
-        [this, token](bool ok, const QJsonObject &, int) {
+        [this, token, markerBefore, ticket](bool ok, const QJsonObject &, int) {
+            ownPostDone(token, ticket);
             if (!ok) {
                 emit errorOccurred(tr("Could not forward the attachment."));
                 return;
             }
             if (m_token == token) refreshLatest();
+            // The share went to General (no topic) and moved the read marker to its message.
+            holdBackAfterOwnPost(token, 0, markerBefore);
         });
 }
 
@@ -3270,8 +3339,13 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
     if (!metaData.isEmpty())
         body["talkMetaData"] = QString::fromUtf8(QJsonDocument(metaData).toJson(QJsonDocument::Compact));
 
+    // Where the read marker stands before the share moves it (holdBackAfterOwnPost).
+    int markerBefore = 0;
+    const quint64 ticket = beginOwnPost(token, &markerBefore);
+    const int shareThread = share.threadId;
     m_api->post("apps/files_sharing/api/v1/shares", body,
-        [this, fileName, token, gen](bool ok, const QJsonObject &, int) {
+        [this, fileName, token, gen, markerBefore, shareThread, ticket](bool ok, const QJsonObject &, int) {
+            ownPostDone(token, ticket);
             if (gen != m_uploadGen) {
                 // This upload was given up on while its share was in flight; the progress state
                 // now belongs to another file. If the share went through anyway, finish the
@@ -3280,6 +3354,7 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
                 if (ok) {
                     if (!temp.isEmpty()) QFile::remove(temp);
                     if (m_token == token) refreshLatest();
+                    holdBackAfterOwnPost(token, shareThread, markerBefore);
                 }
                 return;
             }
@@ -3299,6 +3374,8 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
                 if (m_token == token) {
                     refreshLatest();
                 }
+                // The share moved the read marker to its message.
+                holdBackAfterOwnPost(token, shareThread, markerBefore);
             } else {
                 m_tempUploadSources.remove(fileName);
                 reportUploadFailure(fileName, tr("the server refused to share it into the conversation"));
@@ -3854,9 +3931,17 @@ void MessageListModel::sendMessageToToken(const QString &targetToken, const QStr
     body["message"] = text;
     body["replyTo"] = 0;
 
+    // Where the read marker stands before the post moves it (holdBackAfterOwnPost).
+    int markerBefore = 0;
+    const quint64 ticket = beginOwnPost(targetToken, &markerBefore);
     QString path = QStringLiteral("apps/spreed/api/v1/chat/%1").arg(targetToken);
-    m_api->post(path, body, [](bool, const QJsonObject &, int) {
-        // Fire and forget
+    m_api->post(path, body, [this, targetToken, markerBefore, ticket](bool ok, const QJsonObject &data, int) {
+        ownPostDone(targetToken, ticket);
+        // Otherwise fire and forget. The post went to General (no topic) and moved the read
+        // marker to it; the answer is the message, so its id is known.
+        if (ok)
+            holdBackAfterOwnPost(targetToken, 0, markerBefore,
+                                 data.value(QStringLiteral("id")).toInt());
     });
 }
 
@@ -3875,6 +3960,8 @@ void MessageListModel::setConversationListModel(ConversationListModel *c)
     connect(c, &ConversationListModel::countChanged, this, [this]() {
         if (!m_token.isEmpty())
             markHiddenRowsRead();
+        // A put-back of the read marker still due in any room is tried again with the fresh list.
+        retryPendingReadHolds();
     });
 }
 
@@ -3883,9 +3970,12 @@ void MessageListModel::markAsRead()
     markAsReadImpl(false);
 }
 
-void MessageListModel::markAsReadImpl(bool onlyHiddenRows)
+void MessageListModel::markAsReadImpl(bool onlyHiddenRows, bool keepDivider)
 {
     if (m_token.isEmpty()) return;
+    // On its way to a topic (Subscribed topics): General is only passing through.
+    if (m_threadId <= 0 && !m_readsSuspendedFor.isEmpty() && m_readsSuspendedFor == m_token)
+        return;
 
     // Read marker only advances while TalQ is the FOREGROUND/active app —
     // opening a room (or having one open in the background) must NOT mark its
@@ -3923,6 +4013,59 @@ void MessageListModel::markAsReadImpl(bool onlyHiddenRows)
     if (onlyHiddenRows && !talq::hiddenRowsReadAllowed(lastId, knownServerRead))
         return;
 
+    // H9 (ChatSyncLogic.h): the room has ONE read marker, but a topic view shows one topic and
+    // the General view leaves the topics out. Posting this view's newest id passed unread
+    // messages in every other view, so here the marker moves only as far as syncReadMarker
+    // finds everything seen. A room without topics keeps the path below.
+    if (isTopicView() && m_threadsModel && m_conversations) {
+        const int viewBucket = m_threadId > 0 ? m_threadId : 0;
+        // What this view shows is seen: the next run raises the view's seen point over what the
+        // view has loaded, never over a message it has not (the General view's first page is the
+        // room's newest page filtered here, so older General messages after the marker may not
+        // be loaded yet), and moves the divider below it. Not for the triggers that bring nothing
+        // new to the screen: they must not undo a "Mark as unread" (lowerSeen).
+        if (!onlyHiddenRows) {
+            m_readSyncSeenView = true;
+            if (!keepDivider)
+                m_readSyncMoveDivider = true;
+            m_readSyncDismiss = true;
+        }
+        // Nothing can lie after the marker: no request for it. The poll cursor counts too, since
+        // the poll also brings what this view leaves out.
+        Conversation room;
+        const bool haveRoom = m_conversations->conversationForToken(m_token, &room);
+        const int pollSeen = (m_poller->isPolling() && m_poller->currentToken() == m_token)
+            ? m_poller->lastKnownMessageId() : 0;
+        const int newestKnown = qMax(lastId, qMax(haveRoom ? room.lastMessageId : 0, pollSeen));
+        const auto hs = m_readSyncs.constFind(m_token);
+        const bool holdDue = hs != m_readSyncs.cend() && hs->holdFloor > 0;
+        // Not by the list's marker alone while an own post is out: it may be the server's move to
+        // that post, with a put-back still to come, and this view's seen point would pass what it
+        // has not loaded (readFloorFor).
+        if (!holdDue && haveRoom && readFloorFor(m_token) >= newestKnown) {
+            // Everything this view shows is read on the server: it is seen, with no window.
+            if (!onlyHiddenRows) {
+                m_threadsModel->noteSeen(m_token, viewBucket, lastId);
+                if (!keepDivider && lastId > m_unreadBoundary) {
+                    m_unreadBoundary = lastId;
+                    emit unreadBoundaryChanged();
+                }
+                m_readSyncSeenView = false;
+                m_readSyncMoveDivider = false;
+            }
+            // The read on open that this path replaced cleared the room's chat notifications
+            // (mentions, replies, reactions, all messages in a room set so). With no read
+            // request to carry that, one request does it alone.
+            if (m_readSyncDismiss) {
+                m_readSyncDismiss = false;
+                dismissChatNotifications(m_token, newestKnown);
+            }
+            return;
+        }
+        syncReadMarker(m_token);
+        return;
+    }
+
     // H8 (ChatSyncLogic.h): in a one-to-one room Talk makes a reaction the
     // room's lastMessage and counts it as unread, but it is never a row here, so
     // the newest visible id leaves the room at "1 unread" while it is open. Move
@@ -3946,13 +4089,14 @@ void MessageListModel::markAsReadImpl(bool onlyHiddenRows)
     QJsonObject body;
     body["lastReadMessage"] = lastId;
     m_api->post("apps/spreed/api/v1/chat/" + token + "/read", body,
-        [this, token, lastId](bool ok, const QJsonObject &, int) {
+        [this, token, lastId](bool ok, const QJsonObject &data, int) {
             if (!ok || !m_conversations) return;
-            // Mirror the server-side state into our cache. Without this the
+            // Mirror the server-side state into our cache: the room as the
+            // server answered it (marker and unread numbers). Without this the
             // ConversationListModel would still think this room had old
             // unread messages until the next 30 s auto-refresh — and a
             // chat switch in that window would re-show the divider.
-            m_conversations->markReadAt(token, lastId);
+            m_conversations->applyReadAnswer(token, data, lastId);
             // Advance the local "New messages" divider anchor on this confirmed
             // read so the separator moves below the messages we just read
             // WITHIN the session — not only after navigating away and back
@@ -3962,6 +4106,653 @@ void MessageListModel::markAsReadImpl(bool onlyHiddenRows)
                 emit unreadBoundaryChanged();
             }
         });
+}
+
+void MessageListModel::setThreadListModel(ThreadListModel *t)
+{
+    m_threadsModel = t;
+    if (!t) return;
+    // Its seeds and caps of seen points stand no higher than a post's floor (readFloorFor).
+    QPointer<MessageListModel> self(this);
+    t->setReadFloorSource([self](const QString &token) { return self ? self->readFloorFor(token) : 0; });
+}
+
+void MessageListModel::placeDividerForView()
+{
+    if (m_token.isEmpty() || !(m_threadId > 0 || m_hideThreadMessages)
+        || !m_threadsModel || !m_conversations)
+        return;
+    int seenHere = talq::seenIn(m_threadsModel->seenFloors(m_token), m_threadId > 0 ? m_threadId : 0);
+    if (seenHere == INT_MAX)
+        seenHere = 0;   // a silenced topic has no seen point of its own: the marker decides
+    const int boundary = qMax(m_conversations->lastReadMessageForToken(m_token), seenHere);
+    if (boundary != m_unreadBoundary) {
+        m_unreadBoundary = boundary;
+        emit unreadBoundaryChanged();
+    }
+}
+
+void MessageListModel::syncReadMarker(const QString &token)
+{
+    if (token.isEmpty() || !m_conversations || !m_threadsModel) return;
+    Conversation room;
+    if (!m_conversations->conversationForToken(token, &room))
+        return;   // not in the room list (yet): its marker is not known; a put-back waits for it
+    ReadSync &s = m_readSyncs[token];
+    if (s.busy) {
+        s.again = true;   // run again once the current run is over
+        return;
+    }
+    const bool hold = s.holdFloor > 0;
+    // Only the open room in a topic or General view reads forward: a room that is not open has
+    // nothing on screen. Any room carries out a put-back after our own post.
+    const bool open = token == m_token && isTopicView();
+    if (!hold && !open) return;
+    if (hold)
+        s.lastAttemptMs = QDateTime::currentMSecsSinceEpoch();
+
+    ReadRun run;
+    run.token = token;
+    run.hold = hold;
+    // A forward run starts no higher than below an own post still out: the list's marker may be
+    // that post's own move, with its put-back still to come (readFloorFor).
+    run.floorId = qMax(0, hold ? s.holdFloor : readFloorFor(token));
+    run.holdSeq = s.holdSeq;
+    const bool inFront = QGuiApplication::applicationState() == Qt::ApplicationActive;
+    if (open) {
+        run.viewBucket = m_threadId > 0 ? m_threadId : 0;
+        run.viewThreadId = m_threadId;
+        run.viewHide = m_hideThreadMessages;
+        run.viewRows = int(m_messages.size());
+        run.viewNewest = newestRealId();
+        run.seenView = inFront && m_readSyncSeenView;
+        run.moveDivider = m_readSyncMoveDivider;
+    }
+    // A visible read since the last run, with TalQ in front: this request also dismisses the
+    // room's chat notifications (mentions, replies, and every message in a room set to all
+    // messages). A POST /read dismisses them only when it sets the marker to the room's last
+    // message, and a held marker stops short of it, so a mention read here would stay in the
+    // notification list and on other devices. Like the read on open that this replaced, it also
+    // dismisses those of topics not seen yet: the server clears all of the room's at once.
+    const bool dismiss = open && inFront && m_readSyncDismiss;
+
+    // Request volume: a forward run that could only find what the last one found is not sent.
+    // That one posted nothing from this same floor, and nothing it judged has changed (the seen
+    // points, the view's rows); either it stopped below a message of another view, which nothing
+    // newer can move, or it reached the room's end and nothing newer is known.
+    // The cap is judged against the list's marker, which the floor is unless an own post is out.
+    if (!hold && s.lastValid && s.lastFloor == run.floorId && s.lastCap <= room.lastReadMessage
+        && s.lastViewBucket == run.viewBucket && s.lastViewRows == run.viewRows
+        && s.lastViewNewest == run.viewNewest) {
+        const talq::SeenFloors seenNow = m_threadsModel->seenFloors(token);
+        const int pollSeen = (m_poller->isPolling() && m_poller->currentToken() == token)
+            ? m_poller->lastKnownMessageId() : 0;
+        const int newestKnown = qMax(run.viewNewest, qMax(room.lastMessageId, pollSeen));
+        const bool unchanged = s.lastSeen == seenNow
+            && (s.lastBlockedBucket >= 0 ? s.lastBlockedBucket != run.viewBucket
+                                         : (!s.lastFull && newestKnown <= s.lastEnd));
+        if (unchanged) {
+            m_readSyncSeenView = false;
+            m_readSyncMoveDivider = false;
+            // The view's seen point is where the last run left it: the divider may follow it.
+            const int top = talq::seenIn(seenNow, run.viewBucket);
+            if (run.moveDivider && top != INT_MAX && top > m_unreadBoundary) {
+                m_unreadBoundary = top;
+                emit unreadBoundaryChanged();
+            }
+            if (dismiss) {
+                m_readSyncDismiss = false;
+                dismissChatNotifications(token, newestKnown);
+            }
+            return;
+        }
+    }
+
+    s.busy = true;
+    s.again = false;
+    s.lastValid = false;
+    run.seq = ++s.seq;
+    if (open) {
+        m_readSyncSeenView = false;
+        m_readSyncMoveDivider = false;
+        if (dismiss)
+            m_readSyncDismiss = false;
+    }
+
+    // The room's messages after the floor, oldest first: at once (timeout 0), and without
+    // moving the marker or touching the user's status. No threadId: every view counts.
+    QUrlQuery params;
+    params.addQueryItem("lookIntoFuture", "1");
+    params.addQueryItem("lastKnownMessageId", QString::number(run.floorId));
+    params.addQueryItem("limit", QString::number(kChatPageLimit));
+    params.addQueryItem("timeout", "0");
+    params.addQueryItem("includeLastKnown", "0");
+    params.addQueryItem("setReadMarker", "0");
+    params.addQueryItem("markNotificationsAsRead", dismiss ? QStringLiteral("1") : QStringLiteral("0"));
+    params.addQueryItem("noStatusUpdate", "1");
+    QNetworkReply *reply = m_api->getRaw("apps/spreed/api/v1/chat/" + token, params);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, run]() { onReadWindow(reply, run); });
+}
+
+bool MessageListModel::runViewStillOpen(const ReadRun &run) const
+{
+    return run.viewBucket >= 0 && run.token == m_token && isTopicView()
+        && m_threadId == run.viewThreadId && m_hideThreadMessages == run.viewHide;
+}
+
+void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
+{
+    reply->deleteLater();
+    {
+        const auto it = m_readSyncs.constFind(run.token);
+        if (it == m_readSyncs.cend() || it->seq != run.seq)
+            return;   // superseded: "Mark as unread" moved the marker since (it ends the run)
+    }
+
+    // 304 means nothing after the floor. Anything that is not a clean answer posts nothing;
+    // the next trigger tries again (a put-back: its retry).
+    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    QJsonArray page;
+    bool answered = false;
+    if (reply->error() == QNetworkReply::NoError) {
+        if (httpStatus == 304) {
+            answered = true;
+        } else {
+            const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+            const QJsonObject ocs = doc.object().value(QStringLiteral("ocs")).toObject();
+            if (!doc.isNull() && ocs.value(QStringLiteral("data")).isArray()) {
+                page = ocs.value(QStringLiteral("data")).toArray();
+                answered = true;
+            }
+        }
+    }
+    if (!answered) { readRunFailed(run); return; }
+    // Another post of ours since this window was asked for: decide on a fresh window.
+    if (run.hold) {
+        auto it = m_readSyncs.find(run.token);
+        if (it != m_readSyncs.end() && it->holdSeq != run.holdSeq) {
+            it->again = true;
+            finishReadSync(run.token, false);
+            return;
+        }
+    }
+
+    Conversation room;
+    const bool haveRoom = m_conversations && m_conversations->conversationForToken(run.token, &room);
+    // Ours: the room's own actor is this user, as the room list judges it (Conversation.cpp).
+    const QString me = (haveRoom && !room.actorId.isEmpty()) ? room.actorId : m_api->user();
+    std::vector<talq::ReadEntry> after;
+    after.reserve(size_t(page.size()));
+    for (const QJsonValue &v : page) {
+        const QJsonObject o = v.toObject();
+        talq::ReadEntry e;
+        e.id = o.value(QStringLiteral("id")).toInt();
+        if (e.id <= run.floorId) continue;
+        // The topic, by Message::fromJson's rule: threadId comes on every message, and only
+        // isThread says the message is in a topic.
+        e.bucket = o.value(QStringLiteral("isThread")).toBool()
+            ? o.value(QStringLiteral("threadId")).toInt() : 0;
+        const bool own = o.value(QStringLiteral("actorType")).toString() == QLatin1String("users")
+            && o.value(QStringLiteral("actorId")).toString() == me;
+        const std::string type = o.value(QStringLiteral("messageType")).toString().toStdString();
+        const std::string sys = o.value(QStringLiteral("systemMessage")).toString().toStdString();
+        e.counts = talq::lastEntryIsReadable(type, sys, own);
+        // The server counts our own messages after the marker as unread too.
+        e.ownPost = own && talq::lastEntryIsReadable(type, sys, false);
+        if (e.counts) {
+            // A mention of the user, @all, a group, or a reply to one of ours: what can set the
+            // room's unread-mention flag. Any doubt counts as one (the flag then stays).
+            const QJsonObject parent = o.value(QStringLiteral("parent")).toObject();
+            e.mention = talq::toastgate::mentionsUser(
+                            o.value(QStringLiteral("messageParameters")).toObject(), me)
+                || (parent.value(QStringLiteral("actorType")).toString() == QLatin1String("users")
+                    && parent.value(QStringLiteral("actorId")).toString() == me);
+        }
+        after.push_back(e);
+    }
+    std::sort(after.begin(), after.end(),
+              [](const talq::ReadEntry &a, const talq::ReadEntry &b) { return a.id < b.id; });
+    // Rows the server keeps from this user (expired ones, replies meant for someone else)
+    // leave a full window short. X-Chat-Last-Given still names the last row it covered: it
+    // goes in as a row that does not count, so the cap may pass it and the next window
+    // starts after it.
+    const int lastGiven = reply->rawHeader("X-Chat-Last-Given").toInt();
+    const bool cutShort = lastGiven > (after.empty() ? run.floorId : after.back().id);
+    if (cutShort) {
+        talq::ReadEntry tail;
+        tail.id = lastGiven;
+        after.push_back(tail);
+    }
+
+    // The open view: what it has loaded is seen now (H9), never what it has not. Its seen point
+    // goes over its own entries in this window while each one is loaded in the view, and the
+    // divider goes below that.
+    const bool viewOpen = runViewStillOpen(run);
+    if (viewOpen && run.seenView && m_threadsModel
+        && QGuiApplication::applicationState() == Qt::ApplicationActive) {
+        const int was = talq::seenIn(m_threadsModel->seenFloors(run.token), run.viewBucket);
+        int top = was;
+        if (was != INT_MAX) {
+            // The rows really in the view now. Not m_messageIds: it can hold ids that are not in
+            // the list (see refreshLatest), and such an id would count as shown.
+            QSet<int> loaded;
+            loaded.reserve(int(m_messages.size()));
+            for (const Message &m : m_messages) {
+                if (m.id > 0)
+                    loaded.insert(m.id);
+            }
+            top = talq::seenTopInView(after, run.viewBucket, was,
+                                      [&loaded](int id) { return loaded.contains(id); });
+            if (top > was)
+                m_threadsModel->noteSeen(run.token, run.viewBucket, top);
+        } else {
+            top = newestRealId();   // a silenced topic has no seen point: the divider follows the view
+        }
+        if (run.moveDivider && top > m_unreadBoundary) {
+            m_unreadBoundary = top;
+            emit unreadBoundaryChanged();
+        }
+    }
+
+    const talq::SeenFloors seen = m_threadsModel ? m_threadsModel->seenFloors(run.token)
+                                                 : talq::SeenFloors();
+    const int capEnd = talq::readCap(after, run.floorId, seen);
+    // The window may not reach the room's end.
+    const bool full = page.size() >= kChatPageLimit || cutShort;
+    // A full window read to its end: there may be more after it.
+    const bool more = full && !after.empty() && capEnd == after.back().id;
+    const int windowEnd = after.empty() ? run.floorId : after.back().id;
+    // The message the cap stopped below (none when it reached the window's end).
+    int blockerId = 0, blockerBucket = -1;
+    for (const talq::ReadEntry &e : after) {
+        if (e.id > capEnd) {
+            blockerId = e.id;
+            blockerBucket = e.bucket;
+            break;
+        }
+    }
+    // It is in a topic the bar does not show (the server lists only the most recently active
+    // topics): put it in the bar, or nothing here could ever read it.
+    if (blockerBucket > 0 && run.token == m_token && m_threadsModel) {
+        QString title;
+        for (const QJsonValue &v : page) {
+            const QJsonObject o = v.toObject();
+            if (o.value(QStringLiteral("id")).toInt() == blockerId) {
+                title = o.value(QStringLiteral("threadTitle")).toString();
+                break;
+            }
+        }
+        m_threadsModel->ensureTopicListed(run.token, blockerBucket, blockerId, title);
+    }
+
+    auto sit = m_readSyncs.find(run.token);
+    if (sit == m_readSyncs.end()) return;
+    int target = 0;
+    if (run.hold) {
+        if (more) {
+            // Nothing unseen in this window: look at the next one before deciding.
+            sit->holdFloor = capEnd;
+            if (viewOpen) {
+                m_readSyncSeenView = m_readSyncSeenView || run.seenView;
+                m_readSyncMoveDivider = m_readSyncMoveDivider || run.moveDivider;
+            }
+            finishReadSync(run.token, true);
+            return;
+        }
+        if (full && !after.empty() && capEnd < after.back().id) {
+            // The window stops at a message not seen here, and more may follow before our
+            // post, unseen ones in another view among them. Back below it rather than leave
+            // those read.
+            target = capEnd;
+        } else {
+            // H10: back below anything unseen in another view, or leave the server's move.
+            // This may move the marker back, so H1 does not gate it.
+            target = talq::heldMarkerAfterOwnPost(after, run.floorId, sit->holdBucket, seen);
+        }
+        if (target <= 0) {
+            // Nothing unseen in another view: the server's move to our post stands.
+            clearReadHold(run.token, run.holdSeq);
+            if (haveRoom)
+                noteUnreadHere(run.token, after, run.floorId, room.lastReadMessage, windowEnd);
+            finishReadSync(run.token, false);
+            return;
+        }
+    } else {
+        const int known = haveRoom ? room.lastReadMessage : 0;
+        if (!talq::shouldPostReadMarker(capEnd, known)) {
+            // Nothing to move. Remember this window (the next run that could only find the same
+            // is not sent), and what the room's number should say.
+            sit->lastValid = true;
+            sit->lastFloor = run.floorId;
+            sit->lastCap = capEnd;
+            sit->lastEnd = windowEnd;
+            sit->lastFull = full;
+            sit->lastBlockedBucket = blockerBucket;
+            sit->lastViewBucket = run.viewBucket;
+            sit->lastViewRows = run.viewRows;
+            sit->lastViewNewest = run.viewNewest;
+            sit->lastSeen = seen;
+            noteUnreadHere(run.token, after, run.floorId, known, windowEnd);
+            finishReadSync(run.token, false);
+            return;
+        }
+        target = capEnd;   // H1: forward only
+    }
+    // The next window, after this POST, goes on with what this run was asked for.
+    if (more && viewOpen) {
+        m_readSyncSeenView = m_readSyncSeenView || run.seenView;
+        m_readSyncMoveDivider = m_readSyncMoveDivider || run.moveDivider;
+    }
+    confirmAndPostRead(run, target, more, after, windowEnd);
+}
+
+void MessageListModel::confirmAndPostRead(const ReadRun &run, int target, bool more,
+                                          const std::vector<talq::ReadEntry> &after, int windowEnd)
+{
+    // The server's marker now. The room list's can be 30 s old: another device may have moved it
+    // back since (its own put-back, a "Mark as unread"), and a forward POST from that stale floor
+    // would pass messages this window never judged; or it may have read further, and a POST below
+    // that would make what it read unread again.
+    m_api->get(QStringLiteral("apps/spreed/api/v4/room/") + run.token,
+        [this, run, target, more, after, windowEnd](bool ok, const QJsonObject &fresh, int) {
+        {
+            const auto it = m_readSyncs.constFind(run.token);
+            if (it == m_readSyncs.cend() || it->seq != run.seq) return;
+        }
+        if (!ok || !fresh.contains(QStringLiteral("lastReadMessage"))) {
+            readRunFailed(run);
+            return;
+        }
+        const int now = fresh.value(QStringLiteral("lastReadMessage")).toInt();
+        // The room as the server has it now, for the list too.
+        if (m_conversations)
+            m_conversations->applyReadAnswer(run.token, fresh, now);
+        auto sit = m_readSyncs.find(run.token);
+        if (sit == m_readSyncs.end() || sit->seq != run.seq) return;
+        if (run.hold) {
+            // Read on past our post on another device (that read stands), or the marker is
+            // already at or below where it would go back to: nothing to put back. Not the first
+            // while another post of ours is still out: the marker past ours may be its move.
+            if ((sit->holdPostId > 0 && now > sit->holdPostId && !ownPostOut(run.token))
+                || target >= now) {
+                clearReadHold(run.token, run.holdSeq);
+                noteUnreadHere(run.token, after, run.floorId, now, windowEnd);
+                finishReadSync(run.token, false);
+                return;
+            }
+        } else {
+            if (now < run.floorId) {
+                // Behind the list's marker (moved back on another device): the window began too
+                // late, and this POST would pass what it never judged. Again from the server's
+                // marker, which the list holds now; never from the same floor twice.
+                if (m_conversations && m_conversations->lastReadMessageForToken(run.token) == now)
+                    sit->again = true;
+                finishReadSync(run.token, false);
+                return;
+            }
+            if (target <= now) {
+                // Read as far or further elsewhere: a POST would only move it back.
+                noteUnreadHere(run.token, after, run.floorId, now, windowEnd);
+                finishReadSync(run.token, false);
+                return;
+            }
+        }
+        QJsonObject body;
+        body[QStringLiteral("lastReadMessage")] = target;
+        m_api->post(QStringLiteral("apps/spreed/api/v1/chat/") + run.token + QStringLiteral("/read"), body,
+            [this, run, target, more, after, windowEnd](bool okPost, const QJsonObject &data, int) {
+                // The room list takes the server's answer, whatever room is open by now.
+                if (okPost && m_conversations)
+                    m_conversations->applyReadAnswer(run.token, data, target);
+                {
+                    const auto it = m_readSyncs.constFind(run.token);
+                    if (it == m_readSyncs.cend() || it->seq != run.seq) return;
+                }
+                if (!okPost) {
+                    // A put-back stays due until a POST of it has gone through.
+                    readRunFailed(run);
+                    return;
+                }
+                if (run.hold)
+                    clearReadHold(run.token, run.holdSeq);
+                if (!more)
+                    noteUnreadHere(run.token, after, run.floorId,
+                                   data.value(QStringLiteral("lastReadMessage")).toInt(target),
+                                   windowEnd);
+                // The next window only once the marker really is at the end of this one.
+                finishReadSync(run.token, more && m_conversations
+                               && m_conversations->lastReadMessageForToken(run.token) >= target);
+            });
+    });
+}
+
+void MessageListModel::finishReadSync(const QString &token, bool more)
+{
+    auto it = m_readSyncs.find(token);
+    if (it == m_readSyncs.end()) return;
+    it->busy = false;
+    if (!more && !it->again) return;
+    it->again = false;
+    syncReadMarker(token);
+}
+
+void MessageListModel::readRunFailed(const ReadRun &run)
+{
+    if (run.hold)
+        scheduleHoldRetry(run.token);
+    finishReadSync(run.token, false);
+}
+
+bool MessageListModel::clearReadHold(const QString &token, quint64 holdSeq)
+{
+    auto it = m_readSyncs.find(token);
+    if (it == m_readSyncs.end()) return true;
+    if (it->holdSeq != holdSeq) {
+        it->again = true;   // another post since: its put-back runs next
+        return false;
+    }
+    it->holdFloor = 0;
+    it->holdBucket = -1;
+    it->holdPostId = 0;
+    it->failures = 0;
+    return true;
+}
+
+void MessageListModel::scheduleHoldRetry(const QString &token)
+{
+    auto it = m_readSyncs.find(token);
+    if (it == m_readSyncs.end() || it->holdFloor <= 0 || it->retryQueued) return;
+    ++it->failures;
+    // A few quick tries (after 2, 4, 8, 16 s). After that the room list's refresh (every 30 s)
+    // and opening the room try again, for as long as the put-back is due.
+    if (it->failures > 4) return;
+    it->retryQueued = true;
+    QTimer::singleShot(1000 << it->failures, this, [this, token]() {
+        auto t = m_readSyncs.find(token);
+        if (t == m_readSyncs.end()) return;
+        t->retryQueued = false;
+        if (t->holdFloor > 0)
+            syncReadMarker(token);
+    });
+}
+
+void MessageListModel::retryPendingReadHolds()
+{
+    // The list refreshes on every chat event in any room: a put-back that keeps failing is tried
+    // from here at most every 30 s once its quick retries are spent.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    QStringList due;
+    for (auto it = m_readSyncs.cbegin(); it != m_readSyncs.cend(); ++it) {
+        if (it->holdFloor <= 0 || it->busy)
+            continue;
+        if (it->failures > 4 && nowMs - it->lastAttemptMs < 30000)
+            continue;
+        due.append(it.key());
+    }
+    for (const QString &token : due)
+        syncReadMarker(token);   // nothing for a room the list does not hold
+}
+
+void MessageListModel::noteUnreadHere(const QString &token, const std::vector<talq::ReadEntry> &after,
+                                      int floorId, int marker, int windowEnd)
+{
+    // The window starts at floorId: it tells nothing about a lower marker's messages below it.
+    if (!m_conversations || !m_threadsModel || marker <= 0 || marker < floorId) return;
+    talq::MutedBuckets muted;
+    const talq::SeenFloors seen = m_threadsModel->seenFloors(token, &muted);
+    const talq::UnreadHere u = talq::unreadHere(after, marker, seen, muted);
+    m_conversations->setLocalUnread(token, marker, qMax(windowEnd, marker), u.serverCounted,
+                                    u.unseen, u.muted, !u.mention);
+}
+
+void MessageListModel::dismissChatNotifications(const QString &token, int lastKnownId)
+{
+    if (token.isEmpty() || lastKnownId <= 0 || m_dismissInFlight.contains(token)) return;
+    m_dismissInFlight.insert(token);
+    // Nothing after the newest message is asked for, at once, and no marker moves; the server
+    // clears the room's chat notifications for any such request (markNotificationsAsRead=1).
+    QUrlQuery params;
+    params.addQueryItem("lookIntoFuture", "1");
+    params.addQueryItem("lastKnownMessageId", QString::number(lastKnownId));
+    params.addQueryItem("limit", "1");
+    params.addQueryItem("timeout", "0");
+    params.addQueryItem("includeLastKnown", "0");
+    params.addQueryItem("setReadMarker", "0");
+    params.addQueryItem("markNotificationsAsRead", "1");
+    params.addQueryItem("noStatusUpdate", "1");
+    QNetworkReply *reply = m_api->getRaw("apps/spreed/api/v1/chat/" + token, params);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, token]() {
+        reply->deleteLater();
+        m_dismissInFlight.remove(token);
+    });
+}
+
+void MessageListModel::suspendReadsForTopicOpen(const QString &token)
+{
+    m_readsSuspendedFor = token;
+}
+
+void MessageListModel::resumeReads(const QString &token)
+{
+    if (m_readsSuspendedFor == token)
+        m_readsSuspendedFor.clear();
+}
+
+void MessageListModel::holdBackAfterOwnPost(const QString &token, int bucket, int before, int postId)
+{
+    if (token.isEmpty() || !m_threadsModel || !m_conversations) return;
+    // Only where the room is read per topic: the open room in a topic or General view, and any
+    // other room while the server has topics (every room then opens in its General view). The
+    // put-back is carried out for that room whatever is open by then. A view of the whole room
+    // keeps the server's move.
+    if (token == m_token ? !isTopicView() : !m_threadsModel->threadsCapable()) return;
+    // `before` can be old: the room list refreshes every 30 s, and a message kept while offline
+    // is sent much later. Meanwhile another device may have read further, or a read or put-back
+    // from here moved the marker, and the server keeps whatever is posted. So the list's marker
+    // now is the floor whenever it cannot be this post's own move: below a known post's id. It
+    // counts no higher than a put-back still due or another own post still out (readFloorFor):
+    // the list may show that post's move. Past a known post, something moved the marker on: the
+    // server's move stands; but not while another post of ours is out, which may have moved it.
+    const int known = readFloorFor(token);
+    if (postId > 0 && known > postId && !ownPostOut(token)) return;
+    if (postId > 0) {
+        if (known > 0 && known < postId)
+            before = known;
+    } else if (known > 0 && before > 0) {
+        // The post's id is not known (a file share, a forwarded file, a poll): the list's marker
+        // may already be the server's move to the post itself, which cannot be told apart. It may
+        // only lower the floor; a floor too low only makes something unread again.
+        before = qMin(before, known);
+    }
+    if (before <= 0) return;
+    // An unseen message in the post's own topic counts too (-1): one the view never loaded (the
+    // General view filters the room's newest page here), and any in a room that is not open (a
+    // forward or a share into General there) would otherwise be passed by the server's move.
+    Q_UNUSED(bucket);
+    ReadSync &s = m_readSyncs[token];
+    // The newest of the hold's posts whose id is known: a marker past it was moved on elsewhere
+    // (confirmAndPostRead). Once a post without a known id is in the hold, a marker past the known
+    // ones may be that post's own move, so no post id is trusted until the hold is done.
+    const bool newHold = s.holdFloor <= 0;
+    if (postId <= 0)
+        s.holdPostId = 0;
+    else if (newHold)
+        s.holdPostId = postId;
+    else if (s.holdPostId > 0)
+        s.holdPostId = qMax(s.holdPostId, postId);
+    s.holdBucket = -1;
+    s.holdFloor = newHold ? before : qMin(s.holdFloor, before);
+    ++s.holdSeq;
+    s.failures = 0;
+    s.lastValid = false;
+    syncReadMarker(token);
+}
+
+int MessageListModel::readFloorFor(const QString &token) const
+{
+    const int known = m_conversations ? m_conversations->lastReadMessageForToken(token) : 0;
+    if (token.isEmpty() || known <= 0) return known;
+    int floor = known;
+    const auto sit = m_readSyncs.constFind(token);
+    if (sit != m_readSyncs.cend()) {
+        if (sit->holdFloor > 0)
+            floor = qMin(floor, sit->holdFloor);
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        for (auto it = sit->postsOut.cbegin(); it != sit->postsOut.cend(); ++it) {
+            if (it->before > 0 && nowMs - it->sinceMs < kOwnPostOutMaxMs)
+                floor = qMin(floor, it->before);
+        }
+    }
+    for (const OutboxEntry &e : m_outbox) {
+        if (e.token == token && e.everPosted && !e.permanent && e.readMarkerAtSend > 0)
+            floor = qMin(floor, e.readMarkerAtSend);
+    }
+    return floor;
+}
+
+bool MessageListModel::ownPostOut(const QString &token) const
+{
+    for (const OutboxEntry &e : m_outbox) {
+        if (e.token == token && e.everPosted && !e.permanent)
+            return true;
+    }
+    const auto sit = m_readSyncs.constFind(token);
+    if (sit == m_readSyncs.cend()) return false;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    for (auto it = sit->postsOut.cbegin(); it != sit->postsOut.cend(); ++it) {
+        if (nowMs - it->sinceMs < kOwnPostOutMaxMs)
+            return true;
+    }
+    return false;
+}
+
+quint64 MessageListModel::beginOwnPost(const QString &token, int *before)
+{
+    const int floor = readFloorFor(token);
+    if (before) *before = floor;
+    if (token.isEmpty()) return 0;
+    ReadSync &s = m_readSyncs[token];
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    // One whose answer never came stops counting (see kOwnPostOutMaxMs).
+    for (auto it = s.postsOut.begin(); it != s.postsOut.end();) {
+        if (nowMs - it->sinceMs >= kOwnPostOutMaxMs)
+            it = s.postsOut.erase(it);
+        else
+            ++it;
+    }
+    ReadSync::PostOut out;
+    out.before = floor;
+    out.sinceMs = nowMs;
+    const quint64 ticket = ++m_ownPostTickets;
+    s.postsOut.insert(ticket, out);
+    return ticket;
+}
+
+void MessageListModel::ownPostDone(const QString &token, quint64 ticket)
+{
+    auto it = m_readSyncs.find(token);
+    if (it != m_readSyncs.end())
+        it->postsOut.remove(ticket);
 }
 
 void MessageListModel::scheduleMessage(const QString &text, qint64 sendAt,
@@ -4049,16 +4840,43 @@ void MessageListModel::markAsUnread(int messageId)
         m_unreadBoundary = newBoundary;
         emit unreadBoundaryChanged();
     }
+    // No seen point of this room may stay above it either, or the next read from another view
+    // would pass the message again (H9).
+    if (m_threadsModel)
+        m_threadsModel->lowerSeen(m_token, newBoundary);
+    // A read-marker run still out was worked out against the old marker: its answer is
+    // dropped, and the next run waits until the server has this post. A put-back still due
+    // stays: it goes on from the lowered marker afterwards (holdBackAfterOwnPost).
+    ReadSync &rs = m_readSyncs[m_token];
+    ++rs.seq;
+    rs.busy = true;
+    rs.again = false;
+    rs.lastValid = false;
+    const quint64 seq = rs.seq;
+    m_readSyncSeenView = false;
+    m_readSyncMoveDivider = false;
+    m_readSyncDismiss = false;
 
     QString token = m_token;
     QJsonObject body;
     body["lastReadMessage"] = newBoundary;
     m_api->post("apps/spreed/api/v1/chat/" + token + "/read", body,
-        [this, token](bool ok, const QJsonObject &, int) {
-            if (!ok) return;
-            // Refresh the conversation list so the sidebar's unread badge
-            // and last-read pointer pick up the change immediately, without
-            // waiting for the next 30 s auto-refresh.
-            if (m_conversations) m_conversations->refresh();
+        [this, token, seq, newBoundary](bool ok, const QJsonObject &data, int) {
+            if (ok && m_conversations) {
+                // The lowered marker at once (only from a full answer: markReadAt, the
+                // fallback, cannot lower it).
+                if (data.contains(QStringLiteral("unreadMessages")))
+                    m_conversations->applyReadAnswer(token, data, newBoundary);
+                // Refresh the conversation list so the sidebar's unread badge
+                // and last-read pointer pick up the change immediately, without
+                // waiting for the next 30 s auto-refresh.
+                m_conversations->refresh();
+            }
+            auto it = m_readSyncs.find(token);
+            if (it != m_readSyncs.end() && it->seq == seq) {
+                if (it->holdFloor > 0)
+                    it->again = true;
+                finishReadSync(token, false);
+            }
         });
 }

@@ -5,6 +5,9 @@
 // encodes one invariant that, when violated, produced a shipped 0.41.9 bug —
 // see docs/superpowers/specs/2026-05-29-chat-sync-hardening-design.md.
 #include <algorithm>
+#include <climits>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -141,6 +144,138 @@ inline int readMarkerTarget(int lastVisibleId, int roomLastId, bool roomLastIsRe
 inline bool hiddenRowsReadAllowed(int lastVisibleId, int knownServerRead)
 {
     return lastVisibleId > 0 && knownServerRead >= lastVisibleId;
+}
+
+// H9 — Talk keeps ONE read marker per room and none per topic. A view that shows one topic, or
+// General without the topics, must not move it past a message the user has not seen in another
+// view: that message would stop counting as unread, here and on every other device.
+//   id       the message id
+//   bucket   its topic id; 0 for General (no topic)
+//   counts   lastEntryIsReadable() of it: false for our own, system and deleted rows
+//   ownPost  our own message of a kind the server counts as unread (it counts every comment
+//            after the marker, ours included)
+//   mention  counts, and may mention the user or reply to them
+struct ReadEntry {
+    int id = 0;
+    int bucket = 0;
+    bool counts = false;
+    bool ownPost = false;
+    bool mention = false;
+};
+
+// Per bucket, the newest id the user has seen in it on this device. A topic silenced (Never) is
+// INT_MAX, so it never holds the marker: the user chose, on the server, not to follow it. No entry
+// means nothing seen there yet.
+using SeenFloors = std::map<int, int>;
+
+// Topics whose messages are not shown in the room's number on this device: silenced (Never), or
+// hidden here. A hidden topic still holds the marker: it is hidden on this device only.
+using MutedBuckets = std::set<int>;
+
+inline int seenIn(const SeenFloors &seen, int bucket)
+{
+    const auto it = seen.find(bucket);
+    return it == seen.end() ? 0 : it->second;
+}
+
+// The highest id the marker may take. `after` holds the room's messages after `floor`, in
+// ascending id order. The cap passes rows that do not count and rows at or below their bucket's
+// seen point, and stops just below the oldest message of ANY bucket the user has not seen. It is
+// never below `floor` and never past the last entry.
+inline int readCap(const std::vector<ReadEntry> &after, int floor, const SeenFloors &seen)
+{
+    int cap = floor;
+    for (const ReadEntry &e : after) {
+        if (e.id <= cap)
+            continue;
+        if (e.counts && e.id > seenIn(seen, e.bucket))
+            break;
+        cap = e.id;
+    }
+    return cap;
+}
+
+// H10 — the server moves the marker to every message the user posts (files too). After a post
+// from here: where to put the marker back, or 0 to leave the server's move alone.
+//   after       the room's messages after `before`, ascending
+//   before      where the marker was when the post was sent
+//   postBucket  the topic the post went to (0 = General; -1 when posts went to several topics,
+//               so an unseen message in any of them counts)
+// It is put back only when something the user has not seen waits in ANOTHER bucket, and only to
+// readCap(), which stops below it. This moves the marker BACK, so H1 must not gate it.
+inline int heldMarkerAfterOwnPost(const std::vector<ReadEntry> &after, int before, int postBucket,
+                                  const SeenFloors &seen)
+{
+    if (before <= 0 || after.empty())
+        return 0;
+    bool other = false;
+    for (const ReadEntry &e : after) {
+        if (e.counts && e.bucket != postBucket && e.id > seenIn(seen, e.bucket)) {
+            other = true;
+            break;
+        }
+    }
+    if (!other)
+        return 0;
+    const int cap = readCap(after, before, seen);
+    return cap < after.back().id ? cap : 0;
+}
+
+// H9 — how far the open view's seen point may go after a read there. From `seenBefore` it crosses
+// the view's own entries (`bucket`) in `after`, oldest first, while each is loaded in the view
+// (`loaded(id)`) or does not count, and stops at the first counting one the view has not loaded:
+// a page that starts above it (the General view filters the room's newest page on the client) must
+// not pass what was never on screen. Entries of other buckets are not looked at.
+template <typename Loaded>
+inline int seenTopInView(const std::vector<ReadEntry> &after, int bucket, int seenBefore,
+                         Loaded loaded)
+{
+    int top = seenBefore;
+    for (const ReadEntry &e : after) {
+        if (e.bucket != bucket || e.id <= top)
+            continue;
+        if (e.counts && !loaded(e.id))
+            break;
+        top = e.id;
+    }
+    return top;
+}
+
+// What the room's number on this device should say about the messages after `marker` in `after`
+// (ascending): the server counts every one of them that is a message, ours and the ones seen here
+// included; the number shows only those from others not seen here.
+struct UnreadHere {
+    int serverCounted = 0;  // what the server counts: messages from others and our own posts
+    int unseen = 0;         // from others, not seen here, outside muted buckets
+    int muted = 0;          // from others, in a muted bucket and not seen there
+    bool mention = false;   // one of the unseen ones may mention the user
+};
+
+inline UnreadHere unreadHere(const std::vector<ReadEntry> &after, int marker,
+                             const SeenFloors &seen, const MutedBuckets &muted)
+{
+    UnreadHere r;
+    for (const ReadEntry &e : after) {
+        if (e.id <= marker)
+            continue;
+        if (e.counts || e.ownPost)
+            ++r.serverCounted;
+        if (!e.counts)
+            continue;
+        const int s = seenIn(seen, e.bucket);
+        if (muted.count(e.bucket) > 0) {
+            // A silenced topic has no seen point of its own (INT_MAX): all of it is muted.
+            if (s == INT_MAX || e.id > s)
+                ++r.muted;
+            continue;
+        }
+        if (e.id > s) {
+            ++r.unseen;
+            if (e.mention)
+                r.mention = true;
+        }
+    }
+    return r;
 }
 
 } // namespace talq

@@ -577,10 +577,7 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         if (m_state != Connecting && m_state != Active) return;
         bool hadVideo = (oldFlags & CALL_FLAG_WITH_VIDEO) != 0;
         bool hasVideo = (newFlags & CALL_FLAG_WITH_VIDEO) != 0;
-        if (auto *p = m_participants.value(sessionId)) {
-            p->setAudioMuted(!(newFlags & CALL_FLAG_WITH_AUDIO));
-            p->setVideoMuted(!(newFlags & CALL_FLAG_WITH_VIDEO));
-        }
+        applyPeerFlags(m_participants.value(sessionId), newFlags);
         if (!hadVideo && hasVideo) {
             qInfo() << "CallManager: peer" << sessionId.left(20)
                     << "enabled video, re-requesting stream";
@@ -2413,7 +2410,11 @@ void CallManager::reconcilePeerSubscriptions(const char *why)
         CallParticipant *p = it.value();
         if (!p || p->isSelf()) continue;
         const QString &sid = it.key();
-        if ((!p->audioMuted() || !p->videoMuted())
+        // The server's flags (a muted browser still publishes) or the tile's live
+        // state (an unmute message can arrive before the flags): talq::peerPublishes.
+        const bool publishes = talq::peerPublishes(m_signaling->callFlagsForSession(sid),
+                                                   p->audioMuted(), p->videoMuted());
+        if (publishes
             && !m_subscribePipelines.contains(sid)
             && !m_pendingRequestOffers.contains(sid)) {
             qInfo() << "CallManager: subscribe-reconcile — in-call peer without a"
@@ -2950,6 +2951,16 @@ bool CallManager::buildAndStartPublisher()
     return true;
 }
 
+void CallManager::applyPeerFlags(CallParticipant *p, int flags)
+{
+    if (!p) return;
+    const talq::PeerMuteFromFlags m = talq::muteFromFlags(p->appliedFlags(), flags);
+    if (m.setAudio) p->setAudioMuted(m.audioMuted);
+    // A real report ends "video unknown" even when the bit did not change.
+    if (m.setVideo || p->videoUnknown()) p->setVideoMuted(m.videoMuted);
+    p->setAppliedFlags(flags);
+}
+
 void CallManager::recoverPublisher(const QString &reason)
 {
     // Never ends the call — only schedules the next rebuild. teardown owns all
@@ -3428,10 +3439,7 @@ void CallManager::seedRingParticipants(const QString &token, const QString &peer
             continue;
         const QString name = (sid == peerSessionId && !callerName.isEmpty())
                                  ? callerName : m_signaling->displayNameForSession(sid);
-        if (auto *p = ensureParticipant(sid, name)) {
-            p->setAudioMuted(!(flags & CALL_FLAG_WITH_AUDIO));
-            p->setVideoMuted(!(flags & CALL_FLAG_WITH_VIDEO));
-        }
+        applyPeerFlags(ensureParticipant(sid, name), flags);
         if (isOneToOneCall() && isPeerUserSession(sid))
             m_peerInCallSids.insert(sid);
     }
@@ -7220,9 +7228,15 @@ int CallManager::registerPeerTile(const QString &sessionId, const QString &displ
             flagsSynthesized, participantExisted, flags,
             m_signaling->callFlagsForSession(sessionId));
         if (fd.apply) {
-            p->setAudioMuted(!(fd.flags & CALL_FLAG_WITH_AUDIO));
-            if (fd.videoUnknown) p->markVideoUnknown();
-            else                 p->setVideoMuted(!(fd.flags & CALL_FLAG_WITH_VIDEO));
+            if (fd.videoUnknown) {
+                // A new tile seeded from the REST guess: audio by the bit rule, video unknown.
+                const talq::PeerMuteFromFlags m = talq::muteFromFlags(p->appliedFlags(), fd.flags);
+                if (m.setAudio) p->setAudioMuted(m.audioMuted);
+                p->markVideoUnknown();
+                p->setAppliedFlags(fd.flags);
+            } else {
+                applyPeerFlags(p, fd.flags);
+            }
         }
         subscribeFlags = talq::subscribablePeerFlags(fd);
     }

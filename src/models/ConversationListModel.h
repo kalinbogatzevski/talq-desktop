@@ -131,6 +131,25 @@ public:
     // doesn't reload a stale lastReadMessage (which would re-show the
     // "New messages" divider).
     Q_INVOKABLE void markReadAt(const QString &token, int lastReadMessageId);
+    // Take the server's answer to POST /chat/{token}/read, or to GET room/{token} (the room as the
+    // server now has it): its read marker, in either direction, and its unread numbers. The
+    // marker may stop short of the room's last message (a topic view does not read the other
+    // topics), so the room keeps the server's count rather than 0, and the next refresh sees no
+    // rise and raises no popup.
+    // An answer without the numbers falls back to markReadAt(token, postedId).
+    void applyReadAnswer(const QString &token, const QJsonObject &room, int postedId);
+    // The read-marker sync's own figures for a room whose marker it keeps below a message not
+    // seen yet in another topic (MessageListModel::syncReadMarker). The server counts every
+    // message after the marker, our own posts and what was already read here included; the room's
+    // number shows only what is from others and not seen here. They hold while the room's marker
+    // is `lastRead`; messages after `upTo` are added as the server counts them (too high rather
+    // than too low), and the server's number comes back when they cannot be told apart.
+    //   serverCounted  how many of the messages in (lastRead, upTo] the server counts
+    //   unseen         of those, the ones from others not seen here, outside muted topics
+    //   muted          the ones from others in a topic silenced, or hidden here
+    //   mentionFree    none of the unseen ones can carry a mention of the user
+    void setLocalUnread(const QString &token, int lastRead, int upTo, int serverCounted,
+                        int unseen, int muted, bool mentionFree);
     Q_INVOKABLE void setHasTopics(const QString &token, bool has);
     Q_INVOKABLE void setNotificationLevel(int index, int level);
     // --- 0.65.3 ---------------------------------------------------------
@@ -199,6 +218,7 @@ public:
         m_silencedUnread.clear();
         m_silencedTopicsCache.clear();
         m_silencedInFlight.clear();
+        m_localUnread.clear();
     }
     // The user's levels for the topics of this chat changed (silenced, un-silenced, or learned from the
     // server): the figure of how much of its unread is in silenced topics is worked out again.
@@ -255,6 +275,11 @@ private:
     // push arrives mid-load). Instead of silently dropping it, we run one more
     // refresh after the in-flight one completes, so new rooms are never missed.
     bool m_pendingRefresh = false;
+    // Every refresh() that sends a request takes the next number. applyReadAnswer notes, per room,
+    // the number of the newest refresh sent by then: a refresh with a number not above it may
+    // have been built before that read, so it keeps the read's marker and unread numbers.
+    quint64 m_refreshSeq = 0;
+    QHash<QString, quint64> m_readAnsweredAt;
     int m_totalUnread = 0;
     bool m_countMutedChats = false;
     // For a chat with silenced topics: how many of its `forUnread` unread messages are in them, worked
@@ -279,6 +304,16 @@ private:
     int m_silencedGen = 0;          // bumped on an account change: older answers are dropped
     int silencedUnreadOf(const Conversation &c) const;
     void reclassifySilenced();
+    // See setLocalUnread.
+    struct LocalUnread { int lastRead = 0; int upTo = 0; int serverCounted = 0; int unseen = 0;
+                         int muted = 0; bool mentionFree = false; };
+    QHash<QString, LocalUnread> m_localUnread;
+    // The local figures of `c` when they still hold, and in `newer` what the server counts after
+    // them; false when the server's number is to be shown.
+    bool localUnreadOf(const Conversation &c, LocalUnread *out, int *newer) const;
+    // The room's unread-mention flag as shown: off when every message that could carry it was seen
+    // here (setLocalUnread).
+    bool shownMentionOf(const Conversation &c, bool direct) const;
     // The unread number SHOWN for a room: 0 for a muted chat unless muted chats count.
     int countedUnreadOf(const Conversation &c) const;
     // What the server counts and countedUnreadOf leaves out (MutedUnreadRole).

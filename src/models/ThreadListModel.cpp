@@ -9,7 +9,50 @@
 #include <QSet>
 #include <QStringList>
 #include <algorithm>
+#include <climits>
 #include <memory>
+
+namespace {
+
+// What is saved for room `token` (see loadTopicSeen and loadHiddenTopics): per topic the newest
+// message seen in it here ("threadId:seenId" pairs, 0 being General), and the topics hidden here.
+QHash<int, int> savedTopicSeen(const QString &token)
+{
+    QHash<int, int> out;
+    if (token.isEmpty()) return out;
+    QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
+    const QStringList pairs =
+        s.value(QStringLiteral("Topics/seen/") + token).toStringList();
+    for (const QString &pair : pairs) {
+        const int colon = pair.indexOf(QLatin1Char(':'));
+        if (colon <= 0) continue;
+        bool okT = false, okS = false;
+        const int tid  = pair.left(colon).toInt(&okT);
+        const int seen = pair.mid(colon + 1).toInt(&okS);
+        // tid 0 is General's seen point (see m_topicSeen).
+        if (okT && okS && tid >= 0 && seen > 0)
+            out.insert(tid, seen);
+    }
+    return out;
+}
+
+QSet<int> savedHiddenTopics(const QString &token)
+{
+    QSet<int> out;
+    if (token.isEmpty()) return out;
+    QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
+    const QStringList ids =
+        s.value(QStringLiteral("Topics/hidden/") + token).toStringList();
+    for (const QString &id : ids) {
+        bool ok = false;
+        const int v = id.toInt(&ok);
+        if (ok && v > 0)
+            out.insert(v);
+    }
+    return out;
+}
+
+} // namespace
 
 ThreadListModel::ThreadListModel(ApiClient *api, QObject *parent)
     : QAbstractListModel(parent)
@@ -153,6 +196,8 @@ void ThreadListModel::setConversationToken(const QString &token)
     // The open topic belongs to the previous room; MainWindow re-selects one.
     m_selectedThreadId = -1;
     m_lastScanNewestId = 0;
+    m_seenLowered = false;
+    m_extraTopics.clear();
 
     // Blank the list immediately — without this, the previous room's topics
     // stay visible (and also gate out the cache path, which bails when
@@ -182,11 +227,17 @@ void ThreadListModel::refresh()
 void ThreadListModel::markTopicRead(int threadId)
 {
     if (threadId <= 0) return;
+    m_seenLowered = false;
     for (int i = 0; i < m_threads.size(); ++i) {
         if (m_threads[i].threadId != threadId) continue;
-        const int newest = m_threads[i].lastMessageId;
-        if (newest > m_topicSeen.value(threadId, 0)) {
-            m_topicSeen.insert(threadId, newest);
+        // Seen only as far as the room's read marker: what lies below it is read on the server
+        // anyway. Above it the topic is seen only where its view has loaded it, which the read
+        // sync works out (MessageListModel::syncReadMarker, H9): a topic with more new messages
+        // than its first page must not pass the ones that never came on screen.
+        const int roomRead = roomReadFloor();
+        const int upTo = qMin(m_threads[i].lastMessageId, roomRead);
+        if (upTo > m_topicSeen.value(threadId, 0)) {
+            m_topicSeen.insert(threadId, upTo);
             saveTopicSeen();
         }
         if (m_threads[i].unreadCount > 0) {
@@ -201,6 +252,116 @@ void ThreadListModel::selectTopic(int threadId)
 {
     m_selectedThreadId = threadId;
     markTopicRead(threadId);
+}
+
+void ThreadListModel::noteSeen(const QString &token, int bucket, int id)
+{
+    if (token.isEmpty() || token != m_token || bucket < 0 || id <= 0) return;
+    m_seenLowered = false;
+    if (id > m_topicSeen.value(bucket, 0)) {
+        m_topicSeen.insert(bucket, id);
+        saveTopicSeen();
+    }
+    if (bucket == 0) return;   // General has no count of its own
+    for (int i = 0; i < m_threads.size(); ++i) {
+        if (m_threads[i].threadId != bucket) continue;
+        if (m_threads[i].unreadCount > 0) {
+            m_threads[i].unreadCount = 0;
+            emit dataChanged(index(i), index(i), {UnreadCountRole});
+        }
+        break;
+    }
+}
+
+talq::SeenFloors ThreadListModel::seenFloors(const QString &token, talq::MutedBuckets *muted) const
+{
+    talq::SeenFloors seen;
+    if (muted) muted->clear();
+    if (token.isEmpty()) return seen;
+    // The room this model holds from memory; any other from what was saved for it.
+    const bool held = token == m_token;
+    const QHash<int, int> topicSeen = held ? m_topicSeen : savedTopicSeen(token);
+    const QSet<int> hidden = held ? m_hiddenTopics : savedHiddenTopics(token);
+    const QSet<int> silenced = talq::topiclevels::silencedIds(
+        held ? m_topicLevels : talq::topiclevels::loadLevels(levelsKeyFor(token)));
+    for (auto it = topicSeen.cbegin(); it != topicSeen.cend(); ++it)
+        seen[it.key()] = it.value();
+    // A topic silenced (Never) is one the user chose, on the server, not to follow: it never holds
+    // the marker, or every later message (our own too) would count as unread on the server until
+    // it is opened. Reading past it drops its unread on the server and the other devices too.
+    // A topic hidden here keeps its seen point and holds the marker like any other: it is hidden on
+    // this device only, and still unread on the others.
+    for (int tid : silenced)
+        seen[tid] = INT_MAX;
+    if (muted) {
+        for (int tid : silenced) muted->insert(tid);
+        for (int tid : hidden) muted->insert(tid);
+    }
+    return seen;
+}
+
+void ThreadListModel::ensureTopicListed(const QString &token, int threadId, int messageId,
+                                        const QString &title)
+{
+    if (token.isEmpty() || token != m_token || threadId <= 0 || m_hiddenTopics.contains(threadId))
+        return;
+    for (const ThreadInfo &t : m_threads) {
+        if (t.threadId == threadId)
+            return;   // in the bar already
+    }
+    auto known = m_extraTopics.find(threadId);
+    if (known != m_extraTopics.end()) {
+        if (messageId > known->lastMessageId)
+            known->lastMessageId = messageId;
+        return;       // on its way into the bar
+    }
+    ThreadInfo info;
+    info.threadId = threadId;
+    info.title = title.isEmpty() ? tr("Topic") : title;
+    info.lastMessageId = messageId;
+    info.notificationLevel = m_topicLevels.value(threadId, 0);
+    m_extraTopics.insert(threadId, info);
+    // A scan that is out already merges it when it lands.
+    if (!m_loading)
+        refresh();
+    if (!title.isEmpty() || !m_api)
+        return;
+    // The message carried no title: ask the server for the topic's.
+    QPointer<ThreadListModel> guard(this);
+    m_api->fetchThread(token, threadId,
+        [this, guard, token, threadId](bool ok, const QJsonObject &data, int) {
+            if (!guard || !ok || token != m_token) return;
+            auto it = m_extraTopics.find(threadId);
+            if (it == m_extraTopics.end()) return;
+            const QJsonObject th = data.value(QStringLiteral("thread")).toObject();
+            const QString name = th.value(QStringLiteral("title")).toString();
+            if (name.isEmpty()) return;
+            it->title = name;
+            it->lastActivity = th.value(QStringLiteral("lastActivity")).toVariant().toLongLong();
+            it->replyCount = th.value(QStringLiteral("numReplies")).toInt();
+            const QJsonObject last = data.value(QStringLiteral("last")).toObject();
+            it->lastMessage = last.value(QStringLiteral("message")).toString();
+            it->lastAuthor = last.value(QStringLiteral("actorDisplayName")).toString();
+            if (!m_loading)
+                refresh();
+        });
+}
+
+void ThreadListModel::lowerSeen(const QString &token, int boundary)
+{
+    if (token.isEmpty() || token != m_token) return;
+    const int to = qMax(0, boundary);
+    bool lowered = false;
+    for (auto it = m_topicSeen.begin(); it != m_topicSeen.end(); ++it) {
+        if (it.value() > to) {
+            it.value() = to;
+            lowered = true;
+        }
+    }
+    if (!lowered) return;
+    m_seenLowered = true;
+    saveTopicSeen();
+    refresh();   // the chips count again from the lowered points
 }
 
 int ThreadListModel::notificationLevelForThread(int threadId) const
@@ -381,37 +542,13 @@ void ThreadListModel::unhideAllTopics()
 
 void ThreadListModel::loadHiddenTopics()
 {
-    m_hiddenTopics.clear();
-    if (m_token.isEmpty()) return;
-    QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
-    const QStringList ids =
-        s.value(QStringLiteral("Topics/hidden/") + m_token).toStringList();
-    for (const QString &id : ids) {
-        bool ok = false;
-        const int v = id.toInt(&ok);
-        if (ok && v > 0)
-            m_hiddenTopics.insert(v);
-    }
+    m_hiddenTopics = savedHiddenTopics(m_token);
 }
 
 void ThreadListModel::loadTopicSeen()
 {
-    m_topicSeen.clear();
     m_topicSeenDirty = false;
-    if (m_token.isEmpty()) return;
-    QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
-    // "threadId:seenId" pairs.
-    const QStringList pairs =
-        s.value(QStringLiteral("Topics/seen/") + m_token).toStringList();
-    for (const QString &pair : pairs) {
-        const int colon = pair.indexOf(QLatin1Char(':'));
-        if (colon <= 0) continue;
-        bool okT = false, okS = false;
-        const int tid  = pair.left(colon).toInt(&okT);
-        const int seen = pair.mid(colon + 1).toInt(&okS);
-        if (okT && okS && tid > 0 && seen > 0)
-            m_topicSeen.insert(tid, seen);
-    }
+    m_topicSeen = savedTopicSeen(m_token);
 }
 
 void ThreadListModel::saveTopicSeen()
@@ -423,6 +560,19 @@ void ThreadListModel::saveTopicSeen()
         pairs << QStringLiteral("%1:%2").arg(it.key()).arg(it.value());
     QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
     s.setValue(QStringLiteral("Topics/seen/") + m_token, pairs);
+}
+
+int ThreadListModel::roomReadFloor() const
+{
+    int read = m_conversations ? m_conversations->lastReadMessageForToken(m_token) : m_roomLastReadId;
+    // The list may show the server's move to our own post, about to be put back below messages
+    // not seen here: a seen point seeded or raised to it would pass them.
+    if (read > 0 && m_readFloor) {
+        const int floor = m_readFloor(m_token);
+        if (floor > 0 && floor < read)
+            read = floor;
+    }
+    return read;
 }
 
 int ThreadListModel::topicReadFloor(int threadId)
@@ -489,7 +639,7 @@ void ThreadListModel::fetchThreads()
             // fetch after opening a room it would still be 0 here and every
             // server-only topic would come back marked read.
             if (m_conversations)
-                m_roomLastReadId = m_conversations->lastReadMessageForToken(m_token);
+                m_roomLastReadId = roomReadFloor();
             if (ok) {
                 // Already unwrapped from the OCS envelope by getArray().
                 for (const QJsonValue &v : list) {
@@ -569,7 +719,7 @@ void ThreadListModel::scanThreadsFromMessages()
         // the latest read position at scan time (ConversationListModel keeps it
         // fresh via its poll). Falls back to any value set via setRoomLastReadId.
         if (m_conversations)
-            m_roomLastReadId = m_conversations->lastReadMessageForToken(m_token);
+            m_roomLastReadId = roomReadFloor();
 
         // Use the API-provided thread fields:
         //   isThread: true    — message belongs to a thread
@@ -683,6 +833,24 @@ void ThreadListModel::scanThreadsFromMessages()
             acc.serverLastIsOwn = it.value().lastIsOwn;
             threadMap.insert(it.key(), acc);
         }
+        // And every topic the read-marker sync found holding the room's marker that neither of
+        // those shows (ensureTopicListed): without a chip it could never be opened, so never read
+        // here. Its message is from someone else and not seen yet, so it counts as unread.
+        for (auto it = m_extraTopics.cbegin(); it != m_extraTopics.cend(); ++it) {
+            if (threadMap.contains(it.key()))
+                continue;
+            ThreadAccumulator acc;
+            acc.threadRootId   = it.value().threadId;
+            acc.threadTitle    = it.value().title;
+            acc.latestTimestamp = it.value().lastActivity;
+            acc.latestMessage  = it.value().lastMessage;
+            acc.latestAuthor   = it.value().lastAuthor;
+            acc.count          = it.value().replyCount;
+            acc.newestId       = it.value().lastMessageId;
+            acc.fromServerOnly = true;
+            acc.serverLastIsOwn = false;
+            threadMap.insert(it.key(), acc);
+        }
 
         // Build ThreadInfo list
         QVector<ThreadInfo> threads;
@@ -708,9 +876,13 @@ void ThreadListModel::scanThreadsFromMessages()
                                 && m_selectedThreadId > 0;
             const bool inFront = !qGuiApp
                 || QGuiApplication::applicationState() == Qt::ApplicationActive;
-            if (isOpen && inFront && acc.newestId > m_topicSeen.value(acc.threadRootId, 0)) {
-                // The open topic is being read: everything in it so far is seen.
-                m_topicSeen.insert(acc.threadRootId, acc.newestId);
+            // The open topic is being read. Seen here only as far as the room's read marker,
+            // as in markTopicRead: above it, only what the topic's view has loaded is seen, and
+            // the read sync raises the seen point over that (H9).
+            const int seenUpTo = qMin(acc.newestId, m_roomLastReadId);
+            if (isOpen && inFront && !m_seenLowered
+                && seenUpTo > m_topicSeen.value(acc.threadRootId, 0)) {
+                m_topicSeen.insert(acc.threadRootId, seenUpTo);
                 m_topicSeenDirty = true;
             }
             const int floor = topicReadFloor(acc.threadRootId);

@@ -71,6 +71,49 @@ inline PeerFlagsDecision decideRegisteredPeerFlags(bool flagsSynthesized, bool p
     return { false, 0 };
 }
 
+// A peer's mute state from call flags (2026-12-03, as TalQ for Android 0.13.7):
+// only a bit that CHANGED since the flags last applied to the tile says
+// something. A muted browser keeps CALL_FLAG_WITH_AUDIO (its track is only
+// disabled; it says "mute" in a message), so the same flags sent again by an
+// unrelated participants update, the group call's REST poll or a JOIN replay
+// must not undo that mute. lastApplied < 0: nothing applied yet, both bits
+// count. Bits as CallManager's CALL_FLAG_WITH_AUDIO (2) / _WITH_VIDEO (4).
+struct PeerMuteFromFlags {
+    bool setAudio = false;
+    bool audioMuted = false;
+    bool setVideo = false;
+    bool videoMuted = false;
+};
+
+inline PeerMuteFromFlags muteFromFlags(int lastApplied, int flags)
+{
+    const int changed = lastApplied < 0 ? ~0 : (lastApplied ^ flags);
+    PeerMuteFromFlags r;
+    r.setAudio = (changed & 2) != 0;
+    r.audioMuted = (flags & 2) == 0;
+    r.setVideo = (changed & 4) != 0;
+    r.videoMuted = (flags & 4) == 0;
+    return r;
+}
+
+// Whether the subscribe-reconcile sweep asks for a peer's stream. Either the
+// signaling server's flags say the peer publishes (a muted browser keeps
+// WITH_AUDIO), or the tile already shows the peer unmuted or with its camera
+// on. The second half covers an "unmute" message that arrives before the new
+// flags do: TalQ clears WITH_AUDIO on mute, so a TalQ peer that joined muted
+// with its camera off would be subscribed only after the server relays its
+// flags, and its first words would be lost. A tile shows unmuted with no media
+// in the flags only after such a message; a client without a microphone sends
+// "mute", never "unmute". The re-subscribe replay on the next Active
+// (CallRecoveryPolicy.h, resubscribeOnActive) trusts the flags alone on
+// purpose: a tile that missed a flag change while the call was reconnecting
+// must not start a requestoffer retry for a peer that publishes nothing.
+// Bits as CallManager's CALL_FLAG_WITH_AUDIO (2) / _WITH_VIDEO (4).
+inline bool peerPublishes(int hpbFlags, bool tileAudioMuted, bool tileVideoMuted)
+{
+    return (hpbFlags & (2 | 4)) != 0 || !tileAudioMuted || !tileVideoMuted;
+}
+
 // The flags a report may SUBSCRIBE on (the group fallthrough in
 // handleParticipantJoined): what the tile was just given. An invented report
 // that left an existing tile alone starts nothing new; the periodic

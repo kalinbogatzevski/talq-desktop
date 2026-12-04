@@ -61,6 +61,9 @@ public:
     // 2 s tick from SubscribeWebrtcSrc's inbound-RTP stats. Meaningless for
     // the self participant (no inbound receive stream), which never sets it.
     int signalQuality() const { return m_signalQuality; }
+    // The call flags last applied to the mute state (talq::muteFromFlags); -1 = none yet.
+    int appliedFlags() const { return m_appliedFlags; }
+    void setAppliedFlags(int f) { m_appliedFlags = f; }
 
     void setDisplayName(const QString &v) { if (v.isEmpty() || m_displayName == v) return; m_displayName = v; emit changed(); }
     void setPeerId(const QString &v)      { if (m_peerId == v) return; m_peerId = v; emit changed(); }
@@ -140,6 +143,7 @@ private:
     bool m_speaking = false;
     double m_audioLevel = 0.0;
     int m_signalQuality = -1;   // -1 = unknown/no data yet (see getter comment)
+    int m_appliedFlags = -1;    // see appliedFlags()
     qint64 m_lastLoudMs = 0;                  // VAD: last time level crossed kSpeakOnLevel
     qint64 m_loudSinceMs = -1;                // VAD: when level first crossed on (onset debounce)
     static constexpr double kSpeakOnLevel = 0.20;  // 0..1 — clearly above the mic noise floor (was 0.08: noise strobed the frame)

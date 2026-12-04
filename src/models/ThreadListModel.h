@@ -4,7 +4,9 @@
 #include <QJsonArray>
 #include <QSet>
 #include "core/ApiClient.h"
+#include "core/ChatSyncLogic.h"
 #include "core/MessageCache.h"
+#include <functional>
 
 class ConversationListModel;
 
@@ -68,6 +70,24 @@ public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void markTopicRead(int threadId);
     Q_INVOKABLE void selectTopic(int threadId);
+    // The user looked at `bucket` (a topic id, 0 for General) of room `token` up to message
+    // `id`. Only raises the seen point; for a topic it also clears that chip's count. Nothing
+    // happens for another room than the one this model holds.
+    void noteSeen(const QString &token, int bucket, int id);
+    // Per bucket, the newest id seen on this device in room `token`, for the read marker cap
+    // (core/ChatSyncLogic.h readCap). Any room: one this model does not hold is read from what
+    // was saved for it. A topic silenced (Never) is INT_MAX, so it never holds the marker; a
+    // topic hidden here keeps its seen point (it is visible on the other devices). `muted`, when
+    // given, gets the silenced and the hidden topics: the room's number leaves them out.
+    talq::SeenFloors seenFloors(const QString &token, talq::MutedBuckets *muted = nullptr) const;
+    // The read-marker sync stopped below message `messageId` of topic `threadId` in room `token`,
+    // a topic the user has not seen there. If the bar does not show it (the server lists only the
+    // 50 most recently active topics, and the scan reads only the newest 200 messages), it is
+    // added, so the user can open it and read it here: otherwise it would hold the marker for
+    // good. Not for a topic hidden here. `title`: the message's topic title, if it carries one.
+    void ensureTopicListed(const QString &token, int threadId, int messageId, const QString &title);
+    // "Mark as unread" from `boundary` on: no seen point of room `token` stays above it.
+    void lowerSeen(const QString &token, int boundary);
     Q_INVOKABLE int colorForThread(int threadId) const;
     // Topic title by id; empty for an unknown id.
     Q_INVOKABLE QString titleForThread(int threadId) const;
@@ -107,6 +127,11 @@ public:
     // sync by ConversationListModel's poll), so per-topic counts stay current
     // without per-refresh wiring.
     void setConversations(ConversationListModel *c) { m_conversations = c; }
+    // Where a room's read marker may be taken to stand for seeding and capping seen points, when
+    // lower than the room list's: a put-back after our own post still due, or an own post still
+    // out (MessageListModel::readFloorFor). The list may already show the server's move to that
+    // post. 0 = nothing lower known.
+    void setReadFloorSource(std::function<int(const QString &)> source) { m_readFloor = std::move(source); }
 
 private slots:
     void onCachedThreadsLoaded(const QString &token, const QVector<QJsonObject> &threads);
@@ -136,6 +161,8 @@ private:
 
 public:
     void setThreadsCapable(bool capable) { m_threadsCapable = capable; }
+    // The server has topics: every room then opens in its General view.
+    bool threadsCapable() const { return m_threadsCapable; }
 
 private:
     void loadHiddenTopics();   // from QSettings for m_token
@@ -151,6 +178,10 @@ private:
     // The id at or below which topic `threadId` counts as read, or -1 when it
     // cannot be known yet (no read marker for the room so far).
     int topicReadFloor(int threadId);
+    // The room's read marker for seeding and capping seen points: the room list's, or lower where
+    // the read floor source says so (setReadFloorSource).
+    int roomReadFloor() const;
+    std::function<int(const QString &)> m_readFloor;
 
     ApiClient *m_api;
     QVector<ThreadInfo> m_threads;
@@ -169,9 +200,17 @@ private:
     // anywhere in the room -- measured against it, every topic's count was wiped
     // the moment a message was read in "All messages" or another topic. A topic
     // is seeded from the room marker the first time it is seen, then advances
-    // only when that topic itself is open.
+    // only when that topic itself is open. Key 0 is General: the newest General
+    // message seen here (it has no count; it only caps the room's read marker).
     QHash<int, int> m_topicSeen;
     bool m_topicSeenDirty = false;
+    // Set by lowerSeen ("Mark as unread"): the scan must not raise the open topic's seen
+    // point back on its own. Cleared when the user reads again (noteSeen, markTopicRead)
+    // and on a room switch.
+    bool m_seenLowered = false;
+    // Topics of this room that hold its read marker but that neither the server's list nor the
+    // scan shows (ensureTopicListed). The scan adds them to the bar. Cleared on a room switch.
+    QHash<int, ThreadInfo> m_extraTopics;
     // Newest message id the previous scan of this room saw (0 = no scan yet).
     // Seeds a topic first seen by a LATER scan: its messages above this are new
     // to TalQ even if the room marker already moved past them.

@@ -11,12 +11,14 @@
 #include <memory>
 #include "models/Message.h"
 #include "core/ApiClient.h"
+#include "core/ChatSyncLogic.h"
 #include "core/MessagePoller.h"
 #include "core/ScheduleFailurePolicy.h"
 #include "core/UpdateInstallGatePolicy.h"
 
 class MessageCache;
 class ConversationListModel;
+class ThreadListModel;
 struct ChunkUploadState;   // chunked large-file upload state (defined in the .cpp)
 
 // What a file's share message carries besides the file (the share's talkMetaData), fixed when Send
@@ -119,6 +121,10 @@ public:
     // Also listens to the list's refreshes: a refresh can be the first news of a
     // reaction that a one-to-one room counts as unread (see markHiddenRowsRead).
     void setConversationListModel(ConversationListModel *c);
+    // The topic list of the open room: it keeps, per topic and for General, the newest message
+    // seen here, which caps the room's read marker in a topic or General view (syncReadMarker).
+    // Without it those views keep the plain path.
+    void setThreadListModel(ThreadListModel *t);
 
     Q_INVOKABLE void sendMessage(const QString &text, int replyToId = 0, bool silent = false);
     // Schedule a message for future delivery via POST /chat/{token}/schedule.
@@ -258,6 +264,35 @@ public:
     // forwarding a file actually is; before this, a forwarded image arrived
     // as the literal text "[File: name]".
     Q_INVOKABLE void shareExistingFile(const QString &path, const QString &targetToken);
+    // The server moved the read marker to a post we made in room `token`, in topic `bucket`
+    // (0 = General); `before` is where it was when the post was sent, and `postId` the post's
+    // id (0 when the answer does not give it). The room list's marker replaces `before` when it
+    // cannot be the post's own move. Puts the marker back below anything unseen in another view
+    // (core/ChatSyncLogic.h H10), in any room read per topic: the open one in a topic or General
+    // view, and any other while the server has topics (a forward, an upload that finished after a
+    // room switch, a message the outbox delivered later). The put-back stays pending for that
+    // room until a run has carried it out: a failed one is tried again (a retry timer, the next
+    // room list, opening the room). For the posts that do not go through the outbox (a new topic,
+    // a poll) too.
+    void holdBackAfterOwnPost(const QString &token, int bucket, int before, int postId = 0);
+    // Where room `token`'s read marker is taken to stand for a post about to leave (the `before`
+    // of holdBackAfterOwnPost), and for seeding and capping seen points (ThreadListModel): the
+    // room list's marker, lowered to a put-back still due and to where the marker stood for any
+    // own post still out. The list may already show the server's move to such a post, which is
+    // about to be put back. 0 = not known.
+    int readFloorFor(const QString &token) const;
+    // An own post to room `token` that does not go through the outbox (a share, a forward, a
+    // poll, a new topic, an automatic reply) is leaving. `*before` gets readFloorFor(token), for
+    // holdBackAfterOwnPost. Until ownPostDone(token, ticket), whatever the post's outcome, it
+    // counts as still out: readFloorFor stays at or below it, and a marker past an earlier post
+    // is not taken for a read on another device (it may be this post's own move).
+    quint64 beginOwnPost(const QString &token, int *before);
+    void ownPostDone(const QString &token, quint64 ticket);
+    // The Subscribed-topics dialog opens room `token` on its way to one of its topics: until
+    // resumeReads(token) or a topic opens, its General view is on screen only for that moment and
+    // reads nothing (no seen point, no read marker).
+    void suspendReadsForTopicOpen(const QString &token);
+    void resumeReads(const QString &token);
     // The exact body to POST when forwarding `messageId`, or empty when this
     // message is not forwardable as text (not in the model yet, or it carries a
     // rich object that must be re-shared rather than described). Reads the
@@ -369,12 +404,62 @@ private:
     // markAsRead() with `onlyHiddenRows`: the marker may then only cross rows the
     // view does not show, never a visible message still unread on the server
     // (core/ChatSyncLogic.h hiddenRowsReadAllowed), so a "Mark as unread" stands.
-    void markAsReadImpl(bool onlyHiddenRows);
+    // `keepDivider`: the "New messages" divider stays where it is (a view that has just
+    // opened shows it above what it has not shown before).
+    void markAsReadImpl(bool onlyHiddenRows, bool keepDivider = false);
     // For the triggers that bring nothing new to the screen: a poll batch of only
     // reactions/edits/system rows, and a refresh of the room list. Either can be
     // the moment a one-to-one room's reaction (counted as unread by the server)
     // becomes readable past.
     void markHiddenRowsRead() { markAsReadImpl(true); }
+    // The read marker of room `token` (core/ChatSyncLogic.h H9/H10). Asks the server for the
+    // messages after the marker and moves it only up to just below the oldest message not seen
+    // in ANY view, or puts it back after our own post (holdBackAfterOwnPost). Only the open room
+    // in a topic or General view reads forward; any room carries out a pending put-back. One run
+    // per room at a time: the server stores whatever is posted, so two answers out of order
+    // could move it back. A call while one runs is remembered and run after it.
+    void syncReadMarker(const QString &token);
+    // What one run of syncReadMarker was asked for.
+    struct ReadRun {
+        QString token;
+        quint64 seq = 0;
+        int floorId = 0;
+        bool hold = false;
+        quint64 holdSeq = 0;
+        int viewBucket = -1;     // the open view's bucket (topic id, 0 General); -1 = not the open view
+        int viewThreadId = 0;    // the open view when the run started (it must still be open)
+        bool viewHide = false;
+        int viewRows = 0;
+        int viewNewest = 0;
+        bool seenView = false;   // raise the view's seen point over what it has loaded
+        bool moveDivider = false;
+    };
+    void onReadWindow(QNetworkReply *reply, const ReadRun &run);
+    // Before a POST: the server's marker now (the room list's can be 30 s old), then the POST.
+    void confirmAndPostRead(const ReadRun &run, int target, bool more,
+                            const std::vector<talq::ReadEntry> &after, int windowEnd);
+    // A run of syncReadMarker for `token` ended; `more` = the window was full and was read to its end.
+    void finishReadSync(const QString &token, bool more);
+    // A run failed: a pending put-back is tried again later.
+    void readRunFailed(const ReadRun &run);
+    // The put-back of room `token` is done, unless another post was added to it since
+    // (`holdSeq`): then it runs again. Returns whether it was cleared.
+    bool clearReadHold(const QString &token, quint64 holdSeq);
+    void scheduleHoldRetry(const QString &token);
+    // Every room with a put-back still due (after a list refresh).
+    void retryPendingReadHolds();
+    // The room's own unread figures from a window (ConversationListModel::setLocalUnread).
+    void noteUnreadHere(const QString &token, const std::vector<talq::ReadEntry> &after,
+                        int floorId, int marker, int windowEnd);
+    // The open view still is the one `run` was started for.
+    bool runViewStillOpen(const ReadRun &run) const;
+    // GET with markNotificationsAsRead=1 that moves no marker: clears the room's chat
+    // notifications (Talk's markMentionNotificationsRead) when no read request would carry it.
+    void dismissChatNotifications(const QString &token, int lastKnownId);
+    bool isTopicView() const { return m_threadId > 0 || m_hideThreadMessages; }
+    // A topic or General view is about to load: the divider goes above what that view has not
+    // shown yet (the room marker, or the view's own seen point when it is newer).
+    void placeDividerForView();
     void trimOldMessages();
     void refreshLatest();
     // Download helpers. resolveDavPathById recovers a live DAV path for a
@@ -492,6 +577,12 @@ private:
         // what lets a history window PROVE it covers the send (X-Chat-Last-Given).
         // 0 when the room had none loaded: coverage then cannot be proven.
         int         knownNewestId = 0;
+        // The room's read marker as this device knew it when the FIRST attempt left
+        // (holdBackAfterOwnPost). Not taken again on a retry: an earlier attempt may already
+        // have moved it. At delivery the room list's marker is preferred while it is still
+        // below the post: it is newer (another device read further, or a put-back from here
+        // moved it).
+        int         readMarkerAtSend = 0;
 
         int         postAttempts = 0;
         bool        everPosted = false;  // a POST has actually been started (not just queued)
@@ -603,6 +694,54 @@ private:
     int m_lastCommonRead = 0;
     int m_unreadBoundary = 0;
     ConversationListModel *m_conversations = nullptr;
+    QPointer<ThreadListModel> m_threadsModel;   // see setThreadListModel()
+    // syncReadMarker state, per room. A room switch keeps it: a run still out, and a put-back
+    // still due, belong to their own room.
+    struct ReadSync {
+        bool busy = false;
+        bool again = false;
+        quint64 seq = 0;          // names the current run; a stale answer does nothing
+        int holdFloor = 0;        // > 0: a put-back after our own post is due, from here
+        int holdBucket = -1;      // the post's topic to leave out of the check; -1 = none (see holdBackAfterOwnPost)
+        int holdPostId = 0;       // the newest of those posts whose id is known (0 = none)
+        quint64 holdSeq = 0;      // bumped by every holdBackAfterOwnPost
+        int failures = 0;         // failed put-back runs in a row (retry back-off)
+        bool retryQueued = false;
+        qint64 lastAttemptMs = 0; // when the last put-back run started
+        // Own posts to the room that do not go through the outbox and are still waiting for their
+        // answer (beginOwnPost): ticket -> where the marker stood for the post, and when it left.
+        struct PostOut {
+            int before = 0;
+            qint64 sinceMs = 0;
+        };
+        QHash<quint64, PostOut> postsOut;
+        // The last forward window that posted nothing: a run that could only find the same
+        // is not sent again (syncReadMarker).
+        bool lastValid = false;
+        int lastFloor = 0;
+        int lastCap = 0;
+        int lastEnd = 0;          // the newest id it covered
+        bool lastFull = false;
+        int lastBlockedBucket = -1;   // where the cap stopped; -1 = it did not stop
+        int lastViewBucket = -1;
+        int lastViewRows = 0;
+        int lastViewNewest = 0;
+        talq::SeenFloors lastSeen;
+    };
+    QHash<QString, ReadSync> m_readSyncs;
+    quint64 m_ownPostTickets = 0;   // see beginOwnPost()
+    // An own post to room `token` may still move its read marker: an outbox message that has been
+    // POSTed and is neither delivered nor given up, or a post of beginOwnPost not yet done.
+    bool ownPostOut(const QString &token) const;
+    // The open room only. A visible read happened since the last run: the next run raises the
+    // view's seen point over what the view has loaded (m_readSyncSeenView), moves the divider
+    // below it (m_readSyncMoveDivider), and its request also dismisses the room's chat
+    // notifications (m_readSyncDismiss).
+    bool m_readSyncSeenView = false;
+    bool m_readSyncMoveDivider = false;
+    bool m_readSyncDismiss = false;
+    QSet<QString> m_dismissInFlight;
+    QString m_readsSuspendedFor;   // see suspendReadsForTopicOpen()
     int m_threadId = 0;
     bool m_hideThreadMessages = false;
     bool m_connected = true;  // assume connected until proven otherwise

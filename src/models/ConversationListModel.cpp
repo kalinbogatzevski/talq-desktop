@@ -61,8 +61,8 @@ QVariant ConversationListModel::data(const QModelIndex &index, int role) const
         case TypeRole:          return c.type;
         case UnreadCountRole:   return countedUnreadOf(c);
         // A mention in a chat that is not counted must not light the badge either.
-        case UnreadMentionRole: return c.unreadMention && countedUnreadOf(c) > 0;
-        case UnreadMentionDirectRole: return c.unreadMentionDirect && countedUnreadOf(c) > 0;
+        case UnreadMentionRole: return shownMentionOf(c, false) && countedUnreadOf(c) > 0;
+        case UnreadMentionDirectRole: return shownMentionOf(c, true) && countedUnreadOf(c) > 0;
         case MutedUnreadRole:   return mutedUnreadOf(c);
         case FavoriteRole:      return c.favorite;
         case LastMessageRole:   return c.lastMessageText;
@@ -147,8 +147,9 @@ void ConversationListModel::refresh()
     m_loading = true;
     m_loadWatchdog.start();   // self-heal if the reply never arrives
     if (isInitialLoad) emit loadingChanged();
+    const quint64 seq = ++m_refreshSeq;   // see m_readAnsweredAt
 
-    m_api->getArray("apps/spreed/api/v4/room", [this, isInitialLoad](bool ok, const QJsonArray &data, int) {
+    m_api->getArray("apps/spreed/api/v4/room", [this, isInitialLoad, seq](bool ok, const QJsonArray &data, int) {
         m_loading = false;
         m_loadWatchdog.stop();
         // If a refresh was requested while this one was in flight, honour it
@@ -186,9 +187,29 @@ void ConversationListModel::refresh()
         }
         std::sort(newConversations.begin(), newConversations.end());
 
+        // A read answered while this list was out: the server may have built the list before
+        // that read, so its marker and unread numbers are older than the ones the read brought.
+        // Keep those; the next list brings the server's numbers again.
+        for (auto it = m_readAnsweredAt.begin(); it != m_readAnsweredAt.end(); ) {
+            if (it.value() < seq)
+                it = m_readAnsweredAt.erase(it);
+            else
+                ++it;
+        }
+
         // Preserve hasTopics flag across refresh
         for (auto &c : newConversations) {
             c.hasTopics = oldHasTopics.value(c.token, false);
+            if (m_readAnsweredAt.value(c.token, 0) >= seq) {
+                const int oi = indexOfToken(c.token);   // m_conversations is still the old list
+                if (oi >= 0) {
+                    const Conversation &was = m_conversations.at(oi);
+                    c.lastReadMessage = was.lastReadMessage;
+                    c.unreadMessages = was.unreadMessages;
+                    c.unreadMention = was.unreadMention;
+                    c.unreadMentionDirect = was.unreadMentionDirect;
+                }
+            }
             // A sensitive (and so every classified) room carries NO message text
             // anywhere TalQ keeps it. Talk already leaves lastMessage out of the
             // room list for such a room; this keeps that true if a server ever
@@ -389,6 +410,7 @@ void ConversationListModel::clearUnreadForToken(const QString &token)
     m_conversations[i].unreadMessages = 0;
     m_conversations[i].unreadMention = false;
     m_silencedUnread.remove(token);
+    m_localUnread.remove(token);
     emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole});
     emit totalUnreadChanged();
 }
@@ -411,12 +433,36 @@ void ConversationListModel::markReadAt(const QString &token, int lastReadMessage
         m_conversations[i].unreadMessages = 0;
         m_conversations[i].unreadMention = false;
         m_silencedUnread.remove(token);
+        m_localUnread.remove(token);
         changed = true;
         emit totalUnreadChanged();
     }
     if (changed) {
         emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole});
     }
+}
+
+void ConversationListModel::applyReadAnswer(const QString &token, const QJsonObject &room,
+                                            int postedId)
+{
+    // A list already out may have been built before this read: it must not undo it.
+    m_readAnsweredAt.insert(token, m_refreshSeq);
+    if (!room.contains(QStringLiteral("unreadMessages"))) {
+        markReadAt(token, room.value(QStringLiteral("lastReadMessage")).toInt(postedId));
+        return;
+    }
+    const int i = indexOfToken(token);
+    if (i < 0) return;
+    Conversation &c = m_conversations[i];
+    // The server stores exactly the id posted, so that is its marker if the answer leaves it out.
+    c.lastReadMessage = room.value(QStringLiteral("lastReadMessage")).toInt(postedId);
+    c.unreadMessages = room.value(QStringLiteral("unreadMessages")).toInt();
+    c.unreadMention = room.value(QStringLiteral("unreadMention")).toBool();
+    c.unreadMentionDirect = room.value(QStringLiteral("unreadMentionDirect")).toBool(false);
+    emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole,
+                                          UnreadMentionDirectRole});
+    recountUnread();
+    reclassifySilenced();   // the share in silenced topics was worked out for the old marker
 }
 
 int ConversationListModel::lastReadMessageForToken(const QString &token) const
@@ -505,14 +551,76 @@ void ConversationListModel::setNotificationLevel(int idx, int level)
         });
 }
 
+void ConversationListModel::setLocalUnread(const QString &token, int lastRead, int upTo,
+                                           int serverCounted, int unseen, int muted, bool mentionFree)
+{
+    LocalUnread lu;
+    lu.lastRead = lastRead;
+    lu.upTo = upTo;
+    lu.serverCounted = qMax(0, serverCounted);
+    lu.unseen = qMax(0, unseen);
+    lu.muted = qMax(0, muted);
+    lu.mentionFree = mentionFree;
+    m_localUnread.insert(token, lu);
+    const int i = indexOfToken(token);
+    if (i >= 0)
+        emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole,
+                                              UnreadMentionDirectRole});
+    recountUnread();
+}
+
+bool ConversationListModel::localUnreadOf(const Conversation &c, LocalUnread *out, int *newer) const
+{
+    const auto it = m_localUnread.constFind(c.token);
+    // Worked out for another marker (read here or elsewhere since, or moved back): not this room's.
+    if (it == m_localUnread.constEnd() || it->lastRead != c.lastReadMessage)
+        return false;
+    int after = 0;
+    if (c.lastMessageId > it->upTo) {
+        // Messages after the ones judged: what the server counts of them is its number less what
+        // it counted of those. A number below that (a message was deleted) cannot be split up.
+        if (c.unreadMessages < it->serverCounted)
+            return false;
+        after = c.unreadMessages - it->serverCounted;
+    }
+    *out = it.value();
+    *newer = after;
+    return true;
+}
+
+bool ConversationListModel::shownMentionOf(const Conversation &c, bool direct) const
+{
+    if (!(direct ? c.unreadMentionDirect : c.unreadMention))
+        return false;
+    LocalUnread lu;
+    int newer = 0;
+    // Every message that could have set it was judged, and none of them is unseen here.
+    if (localUnreadOf(c, &lu, &newer) && lu.mentionFree && c.lastMessageId <= lu.upTo)
+        return false;
+    return true;
+}
+
 int ConversationListModel::countedUnreadOf(const Conversation &c) const
 {
+    LocalUnread lu;
+    int newer = 0;
+    if (localUnreadOf(c, &lu, &newer)) {
+        // Only what is from others and not seen here (and what came after it, as counted). The
+        // muted part is the silenced topics' share, as silencedUnreadOf is otherwise.
+        return talq::toastgate::countedUnread(c.notificationLevel, lu.unseen + lu.muted + newer,
+                                              m_countMutedChats, lu.muted);
+    }
     return talq::toastgate::countedUnread(c.notificationLevel, c.unreadMessages, m_countMutedChats,
                                           silencedUnreadOf(c));
 }
 
 int ConversationListModel::mutedUnreadOf(const Conversation &c) const
 {
+    LocalUnread lu;
+    int newer = 0;
+    // Our own posts and what was read here are not unread at all, so not muted either.
+    if (localUnreadOf(c, &lu, &newer))
+        return qMax(0, lu.unseen + lu.muted + newer - countedUnreadOf(c));
     return qMax(0, c.unreadMessages - countedUnreadOf(c));
 }
 

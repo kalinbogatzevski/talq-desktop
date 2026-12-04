@@ -310,8 +310,20 @@ ComposerWidget::ComposerWidget(QWidget *parent)
             connect(dlg, &QDialog::accepted, this, [this, dlg, convToken]() {
                 const QString path = dlg->pickedPath();
                 if (path.isEmpty() || !m_model) return;
+                // The share posts a file message and the server moves the read marker to it:
+                // where it stood before, to put it back below what is not seen yet elsewhere
+                // (MessageListModel::holdBackAfterOwnPost), as for any other share.
+                int markerBefore = 0;
+                const quint64 ticket = m_model->beginOwnPost(convToken, &markerBefore);
+                const QPointer<MessageListModel> model(m_model);
                 m_model->api()->shareNextcloudFileToChat(convToken, path, this,
-                    [this](bool ok, int status, const QString &message) {
+                    [this, model, convToken, ticket, markerBefore](bool ok, int status, const QString &message) {
+                        if (model) {
+                            model->ownPostDone(convToken, ticket);
+                            // To General: the share carries no topic.
+                            if (ok)
+                                model->holdBackAfterOwnPost(convToken, 0, markerBefore);
+                        }
                         if (ok) return;
                         QString reason;
                         if (status == 0)        reason = tr("Couldn\u2019t reach Nextcloud \u2014 check your connection.");

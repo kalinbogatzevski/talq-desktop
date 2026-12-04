@@ -860,6 +860,7 @@ int main(int argc, char *argv[])
     ThreadListModel threads(&api);
     threads.setCache(&cache);
     threads.setConversations(&conversations);  // pull the room read marker for per-topic unread counts
+    messages.setThreadListModel(&threads);     // seen points per topic cap the room's read marker
     NotificationManager notifications;
     PushClient push(&api);
     SignalingClient signaling(&api);
@@ -1296,11 +1297,20 @@ int main(int argc, char *argv[])
                                      message, false);
     });
     QObject::connect(&callManager, &CallManager::busyAutoReply, &api,
-                     [&api, &callManager](const QString &token, const QString &text) {
+                     [&api, &callManager, &messages](const QString &token, const QString &text) {
+        // The reply moves the read marker of the caller's room to it, past whatever is not
+        // seen yet in its topics: it goes back below that, as after any own post.
+        int markerBefore = 0;
+        const quint64 ticket = messages.beginOwnPost(token, &markerBefore);
         // #80 -- tag the busy reply with the "talq/busy" marker so a TalQ caller
         // still ringing us recognises it (locale-independent) and plays the busy
         // tone; non-TalQ callers just see the text.
-        api.sendChatMessage(token, text, &callManager, [](bool, int, const QString &) {},
+        api.sendChatMessage(token, text, &callManager,
+                            [&messages, token, ticket, markerBefore](bool ok, int messageId, const QString &) {
+                                messages.ownPostDone(token, ticket);
+                                if (ok)
+                                    messages.holdBackAfterOwnPost(token, 0, markerBefore, messageId);
+                            },
                             QString() /*threadTitle*/, QStringLiteral("talq/busy"));
     });
     // #80 -- caller-side popup when the peer we're ringing is on another call.

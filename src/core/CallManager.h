@@ -579,6 +579,10 @@ private:
     // also the first-join path (factored out of joinCallOnServer). Returns
     // false if the pipeline failed to start (caller decides retry vs teardown).
     void recoverPublisher(const QString &reason);
+    // A peer's mute state from call flags: only the bits that changed since the
+    // flags last applied to the tile (talq::muteFromFlags); a report always ends
+    // "video unknown".
+    void applyPeerFlags(CallParticipant *p, int flags);
     void rebuildPublisherAndReoffer();
     bool buildAndStartPublisher();
     // 2026-09-16 RCA D8 (MT-13) -- a rebuild's end: ICE connected/completed/

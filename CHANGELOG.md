@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.8 "ONE" — STABLE (2026-12-04)
+
+### Fixed
+* **Reading or replying in one topic no longer marks the other topics as read.** The server keeps one
+  read position per conversation, so opening a conversation, reading one topic or replying in it made
+  the unread messages of every other topic count as read, here and on your phone. Now TalQ moves the
+  read position only up to the oldest message you have not seen yet in another topic, and puts it back
+  after your own messages, files, polls, new topics and forwards. Unread messages in other topics stay
+  unread everywhere until you open them.
+* **Someone muted in a web browser stays shown as muted.** A browser keeps saying it sends sound while
+  its microphone is muted, so their picture switched back to "unmuted" every few seconds. TalQ now goes
+  by their mute and unmute messages, and hears them at once when they unmute.
+
 ## v1.0.7 "ONE" — STABLE (2026-12-02)
 
 ### New
