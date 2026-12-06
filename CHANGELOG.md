@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.12 "ONE" — STABLE (2026-12-06)
+
+### New
+* **New chat backgrounds.** Festive, Doodles, Nature and Shapes are new drawings, scattered at different sizes and
+  angles instead of set out in rows, so the pattern looks less like a factory line. They repeat without a visible
+  join. Pick one in Settings > Chat background; Festive stays the default for the holidays.
+
 ## v1.0.11 "ONE" — STABLE (2026-12-06)
 
 ### Fixed

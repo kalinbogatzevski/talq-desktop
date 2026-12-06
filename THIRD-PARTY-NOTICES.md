@@ -138,17 +138,6 @@ those attribution requirements.
   >
   > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
 
-## Material Icons (`src/painter/ChatPatternGlyphs.h`)
-
-- **License:** Apache License 2.0
-- **Copyright:** © Google LLC
-- The outline data of the "Outlined" Material Icons used by the Doodles and
-  Nature chat backgrounds (a chat bubble, a heart, a cup, a leaf, a sun and
-  similar) is embedded unchanged as SVG path strings. The pictures are drawn
-  at low contrast behind the conversation.
-- Source: <https://github.com/google/material-design-icons> ·
-  <https://www.apache.org/licenses/LICENSE-2.0>
-
 ## MediaPipe Selfie Segmenter model (`resources/models/`)
 
 - **License:** Apache License 2.0

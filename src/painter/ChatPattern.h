@@ -7,11 +7,10 @@
 #include <QSizeF>
 #include <QString>
 
-// The pattern behind a conversation's messages: small line drawings packed close
-// over the chat's ground, so it reads as a texture rather than as things lying
-// between the messages. Picked in Settings > General > Chat background; Plain
-// draws nothing. Faint on purpose: the bubbles, day rows and system lines stay
-// what the eye finds first.
+// The pattern behind a conversation's messages: seamless picture tiles of
+// line drawings, shown at 360 logical pixels per side. Picked in
+// Settings > General > Chat background; Plain draws nothing. Faint on purpose:
+// the bubbles, day rows and system lines stay what the eye finds first.
 //
 // One tile per (pattern, ink, devicePixelRatio) is baked once and cached; callers
 // blit it into a cached background pixmap, never per paint.

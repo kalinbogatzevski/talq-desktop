@@ -1,0 +1,8 @@
+<RCC>
+  <qresource prefix="/patterns">
+    <file alias="festive.png">patterns/festive.png</file>
+    <file alias="doodles.png">patterns/doodles.png</file>
+    <file alias="nature.png">patterns/nature.png</file>
+    <file alias="shapes.png">patterns/shapes.png</file>
+  </qresource>
+</RCC>

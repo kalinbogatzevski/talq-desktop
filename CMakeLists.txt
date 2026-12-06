@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.0.11 LANGUAGES CXX)
+project(talq VERSION 1.0.12 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -135,7 +135,6 @@ qt_add_executable(talq
     src/painter/ChatPainter.cpp
     src/painter/ChatPattern.cpp
     src/painter/ChatPattern.h
-    src/painter/ChatPatternGlyphs.h
     src/painter/SidebarPainter.cpp
     src/painter/HeaderPainter.cpp
     src/painter/ThreadsPainter.cpp
@@ -228,6 +227,7 @@ qt_add_executable(talq
     resources/changelog.qrc
     resources/sounds.qrc
     resources/backgrounds.qrc
+    resources/patterns.qrc
     ${CMAKE_CURRENT_BINARY_DIR}/talq.rc
 )
 
