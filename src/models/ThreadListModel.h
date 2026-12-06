@@ -19,6 +19,7 @@ struct ThreadInfo {
     int replyCount = 0;
     int iconColor = 0;
     int unreadCount = 0;
+    bool unreadCountKnown = false;  // false for a server-only "some unread" chip
     int lastReadMessageId = 0;
     int lastMessageId = 0;      // newest real message in the topic (what "read" means for it)
     bool lastIsOwn = false;     // server-only topics: that newest message is our own
@@ -146,6 +147,7 @@ signals:
     void topicDeleteFinished(int threadId, int deleted, int failed);
 
 private:
+    void publishMutedUnread();
     void fetchThreads();
     // 0.65.3 — the message-window scan that fetchThreads() used to be. Kept as
     // the source of per-topic unread counts and previews, and as the whole

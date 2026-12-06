@@ -340,6 +340,7 @@ MainWindow::MainWindow(
     , m_appSettings(appSettings)
     , m_settings("TalQ", "TalQ")
 {
+    m_conversations->setThreadListModel(m_threads);
     // Window setup. Pre-release builds get a visible " — PRE-RELEASE"
     // suffix in the title bar so beta testers always know which channel
     // they're on (gated by the TALQ_PRERELEASE compile define that

@@ -2,6 +2,7 @@
 #include "core/Talk25Rooms.h"
 #include "core/ToastGatePolicy.h"
 #include "core/TopicLevelStore.h"
+#include "models/ThreadListModel.h"
 #include <QDateTime>
 #include <QPointer>
 #include <algorithm>
@@ -317,6 +318,8 @@ void ConversationListModel::refresh()
             emit totalUnreadChanged();
         }
         reclassifySilenced();
+        m_backgroundFailed.clear();
+        refreshBackgroundTopicMuted();
     });
 }
 
@@ -618,10 +621,138 @@ int ConversationListModel::mutedUnreadOf(const Conversation &c) const
 {
     LocalUnread lu;
     int newer = 0;
-    // Our own posts and what was read here are not unread at all, so not muted either.
+    // The unread of its muted topics as the topic strip counts them (per-topic seen points), when
+    // the room's own number lost them: the room marker passed them (before 1.0.10 a Never topic did
+    // not hold it). The larger figure wins, so a message both still count is not shown twice. Not
+    // while muted chats and topics are counted in the coloured number.
+    const int topicMuted = m_countMutedChats ? 0
+        : m_topicMutedUnread.value(c.token, m_backgroundTopicMutedUnread.value(c.token, 0));
     if (localUnreadOf(c, &lu, &newer))
-        return qMax(0, lu.unseen + lu.muted + newer - countedUnreadOf(c));
-    return qMax(0, c.unreadMessages - countedUnreadOf(c));
+        return qMax(qMax(0, lu.unseen + lu.muted + newer - countedUnreadOf(c)), topicMuted);
+    return qMax(qMax(0, c.unreadMessages - countedUnreadOf(c)), topicMuted);
+}
+
+void ConversationListModel::setTopicMutedUnread(const QString &token, int count)
+{
+    if (token.isEmpty()) return;
+    if (count < 0) {
+        m_topicMutedUnread.remove(token);
+        m_backgroundTopicMutedUnread.remove(token);
+        m_backgroundChecked.remove(token);
+        m_backgroundFailed.remove(token);
+        const int i = indexOfToken(token);
+        if (i >= 0) emit dataChanged(index(i), index(i), {MutedUnreadRole});
+        refreshBackgroundTopicMuted();
+        return;
+    }
+    count = qMax(0, count);
+    if (m_topicMutedUnread.contains(token) && m_topicMutedUnread.value(token) == count) return;
+    m_topicMutedUnread.insert(token, count);
+    const int i = indexOfToken(token);
+    if (i >= 0)
+        emit dataChanged(index(i), index(i), {MutedUnreadRole});
+}
+
+// The room list has no reliable topics flag until a room has been opened. Probe every room once,
+// then repeat when its newest message changes. Only rooms with a Never topic need a message page.
+void ConversationListModel::refreshBackgroundTopicMuted()
+{
+    if (!m_api || !m_threads || !m_threads->threadsCapable()) return;
+    constexpr int kMaxInFlight = 3;
+    for (const Conversation &c : m_conversations) {
+        if (m_backgroundInFlight.size() >= kMaxInFlight) break;
+        if (m_backgroundInFlight.contains(c.token) || m_backgroundFailed.contains(c.token)
+            || (m_backgroundChecked.contains(c.token)
+                && m_backgroundChecked.value(c.token) == c.lastMessageId))
+            continue;
+        // A room that changed keeps its last figure until the new one lands (no blink).
+        const QString token = c.token;
+        const int lastMsg = c.lastMessageId;
+        const int gen = m_silencedGen;
+        m_backgroundChecked.insert(token, lastMsg);
+        m_backgroundInFlight.insert(token);
+        QPointer<ConversationListModel> guard(this);
+        m_api->fetchRecentThreads(token, 50,
+            [guard, token, lastMsg, gen](bool ok, const QJsonArray &list, int) {
+                if (!guard || guard->m_silencedGen != gen) return;
+                auto finish = [guard, token]() {
+                    guard->m_backgroundInFlight.remove(token);
+                    QTimer::singleShot(0, guard.data(), [guard]() {
+                        if (guard) guard->refreshBackgroundTopicMuted();
+                    });
+                };
+                if (!ok) {
+                    guard->m_backgroundChecked.remove(token);
+                    guard->m_backgroundFailed.insert(token);
+                    finish();
+                    return;
+                }
+                if (!list.isEmpty()) guard->setHasTopics(token, true);
+                const QString key = talq::topiclevels::levelsKey(guard->m_api->user(), token);
+                const auto known = talq::topiclevels::loadLevels(key);
+                const auto listed = talq::topiclevels::listedFromThreadsRecent(list);
+                bool changed = false;
+                const auto levels = talq::topiclevels::applyServer(known, listed, &changed);
+                if (changed) {
+                    talq::topiclevels::saveLevels(key, levels);
+                    guard->noteTopicLevelsChanged(token);
+                }
+                const QSet<int> silenced = talq::topiclevels::silencedIds(levels);
+                const int i = guard->indexOfToken(token);
+                if (i < 0 || guard->m_conversations[i].lastMessageId != lastMsg) {
+                    finish();
+                    return;
+                }
+                if (silenced.isEmpty()) {
+                    guard->m_backgroundTopicMutedUnread.remove(token);
+                    emit guard->dataChanged(guard->index(i), guard->index(i), {MutedUnreadRole});
+                    finish();
+                    return;
+                }
+                guard->m_api->fetchLatestMessages(token, 100,
+                    [guard, token, lastMsg, gen, silenced, finish](bool pageOk, const QJsonArray &page, int) {
+                        if (!guard || guard->m_silencedGen != gen) return;
+                        const int row = guard->indexOfToken(token);
+                        if (!pageOk) {
+                            guard->m_backgroundChecked.remove(token);
+                            guard->m_backgroundFailed.insert(token);
+                        }
+                        if (pageOk && row >= 0 && guard->m_conversations[row].lastMessageId == lastMsg
+                            && guard->silencedTopicsFor(token) == silenced) {
+                            const auto seen = guard->m_threads->seenFloors(token);
+                            // A topic never seen on this device counts from the room's read marker,
+                            // as the topic strip seeds it when the room is first opened here.
+                            const int roomRead = guard->m_conversations[row].lastReadMessage;
+                            const QString me = guard->m_selfUserId.isEmpty() ? guard->m_api->user()
+                                                                              : guard->m_selfUserId;
+                            int unread = 0;
+                            for (const QJsonValue &v : page) {
+                                const QJsonObject m = v.toObject();
+                                const int id = m.value(QLatin1String("id")).toInt();
+                                const int threadId = m.value(QLatin1String("threadId")).toInt();
+                                if (id <= 0 || (lastMsg > 0 && id > lastMsg)
+                                    || !m.value(QLatin1String("isThread")).toBool()
+                                    || !silenced.contains(threadId))
+                                    continue;
+                                const auto sp = seen.find(threadId);
+                                if (id <= (sp != seen.end() ? sp->second : roomRead))
+                                    continue;
+                                const QString type = m.value(QLatin1String("messageType")).toString();
+                                if ((type != QLatin1String("comment") && type != QLatin1String("voice-message"))
+                                    || !m.value(QLatin1String("systemMessage")).toString().isEmpty())
+                                    continue;
+                                if (m.value(QLatin1String("actorType")).toString() == QLatin1String("users")
+                                    && !me.isEmpty() && m.value(QLatin1String("actorId")).toString() == me)
+                                    continue;
+                                ++unread;
+                            }
+                            guard->m_backgroundTopicMutedUnread.insert(token, unread);
+                            emit guard->dataChanged(guard->index(row), guard->index(row), {MutedUnreadRole});
+                        }
+                        finish();
+                    });
+            });
+    }
 }
 
 int ConversationListModel::silencedUnreadOf(const Conversation &c) const
@@ -660,11 +791,15 @@ void ConversationListModel::noteTopicLevelsChanged(const QString &token)
 {
     m_silencedTopicsCache.remove(token);
     m_silencedUnread.remove(token);          // worked out for the old set
+    m_backgroundTopicMutedUnread.remove(token);
+    if (!m_backgroundInFlight.contains(token))
+        m_backgroundChecked.remove(token);
     const int i = indexOfToken(token);
     if (i >= 0)
         emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole, UnreadMentionDirectRole});
     recountUnread();
     reclassifySilenced();
+    refreshBackgroundTopicMuted();
 }
 
 // After the list was replaced: for every chat that has a silenced topic and unread messages, make sure

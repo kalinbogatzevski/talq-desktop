@@ -188,6 +188,8 @@ void ThreadListModel::setConversationToken(const QString &token)
 {
     if (m_token == token)
         return;
+    if (m_conversations && !m_token.isEmpty())
+        m_conversations->setTopicMutedUnread(m_token, -1);
     m_token = token;
     emit tokenChanged();
     loadHiddenTopics();   // per-room hidden set
@@ -224,6 +226,17 @@ void ThreadListModel::refresh()
         fetchThreads();
 }
 
+void ThreadListModel::publishMutedUnread()
+{
+    if (!m_conversations || m_token.isEmpty()) return;
+    int total = 0;
+    for (const ThreadInfo &t : m_threads) {
+        if (t.threadId > 0 && t.unreadCountKnown && m_topicLevels.value(t.threadId, 0) == 3)
+            total += t.unreadCount;
+    }
+    m_conversations->setTopicMutedUnread(m_token, total);
+}
+
 void ThreadListModel::markTopicRead(int threadId)
 {
     if (threadId <= 0) return;
@@ -243,6 +256,7 @@ void ThreadListModel::markTopicRead(int threadId)
         if (m_threads[i].unreadCount > 0) {
             m_threads[i].unreadCount = 0;
             emit dataChanged(index(i), index(i), {UnreadCountRole});
+            publishMutedUnread();
         }
         break;
     }
@@ -268,6 +282,7 @@ void ThreadListModel::noteSeen(const QString &token, int bucket, int id)
         if (m_threads[i].unreadCount > 0) {
             m_threads[i].unreadCount = 0;
             emit dataChanged(index(i), index(i), {UnreadCountRole});
+            publishMutedUnread();
         }
         break;
     }
@@ -398,6 +413,8 @@ void ThreadListModel::rememberTopicLevel(const QString &token, int threadId, int
     // the user's choice at once instead of at the next refresh.
     if (m_conversations)
         m_conversations->noteTopicLevelsChanged(token);
+    if (token == m_token)
+        publishMutedUnread();
 }
 
 void ThreadListModel::setThreadNotificationLevel(int threadId, int level)
@@ -415,6 +432,7 @@ void ThreadListModel::setThreadNotificationLevel(int threadId, int level)
                 if (m_threads[i].threadId != threadId) continue;
                 m_threads[i].notificationLevel = level;
                 emit dataChanged(index(i), index(i), {NotificationLevelRole});
+                publishMutedUnread();
                 break;
             }
         });
@@ -527,6 +545,7 @@ void ThreadListModel::hideTopic(int threadId)
             emit countChanged();
             if (hadTopics != (m_threads.size() > 1))
                 emit hasTopicsChanged();
+            publishMutedUnread();
             break;
         }
     }
@@ -904,6 +923,7 @@ void ThreadListModel::scanThreadsFromMessages()
             // fetchThreads fire on every inbound batch, which would have made that
             // flicker constant.)
             info.unreadCount = isOpen ? 0 : unread;
+            info.unreadCountKnown = floor >= 0 && !acc.fromServerOnly;
 
             // Deterministic color from title hash
             uint hash = qHash(info.title);
@@ -944,6 +964,7 @@ void ThreadListModel::scanThreadsFromMessages()
         beginResetModel();
         m_threads = std::move(threads);
         endResetModel();
+        publishMutedUnread();
 
         m_loading = false;
         emit loadingChanged();

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.11 "ONE" — STABLE (2026-12-06)
+
+### Fixed
+* **Muted topics show their unread on every conversation, at start.** The grey number for unread messages in
+  muted topics appeared only once you had opened the conversation. Every conversation with topics is now
+  checked when TalQ starts and whenever something new arrives, so the grey number is there without opening
+  anything. It counts from what you have seen of each topic on this computer, so messages that 1.0.9 and
+  earlier let the server count as read show up again here.
+
 ## v1.0.10 "ONE" — STABLE (2026-12-06)
 
 ### Fixed

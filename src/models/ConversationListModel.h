@@ -8,6 +8,8 @@
 #include "models/Conversation.h"
 #include "core/ApiClient.h"
 
+class ThreadListModel;
+
 // What the popup gate (core/ToastGatePolicy.h) is told when a chat that is not open
 // gets new unread messages. Everything describes the room as the server just sent
 // it, because the model's own list is replaced only after the announcement.
@@ -70,9 +72,8 @@ public:
         DescriptionRole,   // room description, so the info dialog can round-trip it
         ArchivedRole,      // out of the default list, but still joined
         ImportantRole,     // keeps notifying even while archived
-        // The muted part of the server's unread number: all of it for a chat on Never, else what
-        // is in its topics on Never. Drawn as a grey count beside UnreadCountRole's; the two add
-        // up to the server's number. 0 while muted chats and topics are counted.
+        // The muted part of the room's unread number, or the larger sum of exact unread counts
+        // in topics on Never. Drawn as a grey count beside UnreadCountRole's.
         MutedUnreadRole,
         HasCallRole,        // a call is running in this room (anyone's, ours included)
         CallStartTimeRole,  // when it started, unix seconds; 0 if unknown
@@ -204,6 +205,7 @@ public:
     // total, the tray and taskbar count). Off by default: they muted it so as not to
     // be told about it. Changing it recounts at once. See countedUnread().
     void setCountMutedChats(bool on);
+    void setThreadListModel(ThreadListModel *threads) { m_threads = threads; }
     // The user's own Nextcloud user id (not always the login name ApiClient holds): to tell a message
     // of ours from someone else's when working out how many of a chat's unread messages sit in topics
     // the user silenced. Without it the login name is used.
@@ -216,6 +218,11 @@ public:
         // answer still on its way for the last one must be dropped when it arrives (m_silencedGen).
         ++m_silencedGen;
         m_silencedUnread.clear();
+        m_topicMutedUnread.clear();
+        m_backgroundTopicMutedUnread.clear();
+        m_backgroundChecked.clear();
+        m_backgroundFailed.clear();
+        m_backgroundInFlight.clear();
         m_silencedTopicsCache.clear();
         m_silencedInFlight.clear();
         m_localUnread.clear();
@@ -223,6 +230,8 @@ public:
     // The user's levels for the topics of this chat changed (silenced, un-silenced, or learned from the
     // server): the figure of how much of its unread is in silenced topics is worked out again.
     void noteTopicLevelsChanged(const QString &token);
+    // Exact unread counts from the open room's topic strip. A negative count releases its override.
+    void setTopicMutedUnread(const QString &token, int count);
     // What the server says is unread in this room, whatever is SHOWN (UnreadCountRole
     // is 0 for a muted chat that is not counted). For "is there something to read".
     int rawUnreadAt(int index) const;
@@ -295,6 +304,14 @@ private:
     struct SilencedUnread { int forUnread = 0; int lastRead = 0; int lastMsg = 0; QString topicsKey;
                             int silenced = 0; qint64 verifiedAtMs = 0; };
     QHash<QString, SilencedUnread> m_silencedUnread;
+    // Per-topic seen points can leave unread topics after the room's unread reaches zero.
+    QHash<QString, int> m_topicMutedUnread;
+    QHash<QString, int> m_backgroundTopicMutedUnread;
+    QHash<QString, int> m_backgroundChecked; // room -> last message id checked
+    QSet<QString> m_backgroundInFlight;
+    QSet<QString> m_backgroundFailed; // retried on the next room-list refresh
+    ThreadListModel *m_threads = nullptr;
+    void refreshBackgroundTopicMuted();
     // The silenced topics of each chat, read from the settings once and kept (the list refreshes on
     // every push); noteTopicLevelsChanged drops an entry.
     mutable QHash<QString, QSet<int>> m_silencedTopicsCache;
@@ -316,7 +333,7 @@ private:
     bool shownMentionOf(const Conversation &c, bool direct) const;
     // The unread number SHOWN for a room: 0 for a muted chat unless muted chats count.
     int countedUnreadOf(const Conversation &c) const;
-    // What the server counts and countedUnreadOf leaves out (MutedUnreadRole).
+    // What countedUnreadOf leaves out, including unread in silenced topics past the room marker.
     int mutedUnreadOf(const Conversation &c) const;
     // Recompute m_totalUnread (and tell the views) after a change that alters what counts.
     void recountUnread();
