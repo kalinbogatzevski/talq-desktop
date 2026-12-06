@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.10 "ONE" — STABLE (2026-12-06)
+
+### Fixed
+* **Muted topics keep their unread count.** Reading or writing anywhere in a conversation passed the unread
+  messages of its muted topics, so the server stopped counting them: the conversation showed no number at all
+  while the muted topic itself still showed 99+, and the grey count disappeared on your phone too. Unread
+  messages in a muted topic now stay unread until you open that topic, and show as the grey number beside
+  the conversation, as in TalQ for Android. Messages that were already passed this way cannot come back.
+
 ## v1.0.9 "ONE" — STABLE (2026-12-06)
 
 ### New

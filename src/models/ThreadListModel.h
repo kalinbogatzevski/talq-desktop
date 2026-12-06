@@ -76,8 +76,8 @@ public:
     void noteSeen(const QString &token, int bucket, int id);
     // Per bucket, the newest id seen on this device in room `token`, for the read marker cap
     // (core/ChatSyncLogic.h readCap). Any room: one this model does not hold is read from what
-    // was saved for it. A topic silenced (Never) is INT_MAX, so it never holds the marker; a
-    // topic hidden here keeps its seen point (it is visible on the other devices). `muted`, when
+    // was saved for it. A topic silenced (Never) or hidden here keeps its seen point and holds the
+    // marker like any other (a silenced one did not until 2026-12-06). `muted`, when
     // given, gets the silenced and the hidden topics: the room's number leaves them out.
     talq::SeenFloors seenFloors(const QString &token, talq::MutedBuckets *muted = nullptr) const;
     // The read-marker sync stopped below message `messageId` of topic `threadId` in room `token`,

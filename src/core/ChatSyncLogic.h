@@ -163,9 +163,9 @@ struct ReadEntry {
     bool mention = false;
 };
 
-// Per bucket, the newest id the user has seen in it on this device. A topic silenced (Never) is
-// INT_MAX, so it never holds the marker: the user chose, on the server, not to follow it. No entry
-// means nothing seen there yet.
+// Per bucket, the newest id the user has seen in it on this device. A topic silenced (Never) holds
+// the marker like any other since 2026-12-06 (it used to be INT_MAX, which let the marker pass its
+// unread and wiped the room's grey number on every device). No entry means nothing seen there yet.
 using SeenFloors = std::map<int, int>;
 
 // Topics whose messages are not shown in the room's number on this device: silenced (Never), or

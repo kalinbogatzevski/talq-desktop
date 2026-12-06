@@ -286,13 +286,13 @@ talq::SeenFloors ThreadListModel::seenFloors(const QString &token, talq::MutedBu
         held ? m_topicLevels : talq::topiclevels::loadLevels(levelsKeyFor(token)));
     for (auto it = topicSeen.cbegin(); it != topicSeen.cend(); ++it)
         seen[it.key()] = it.value();
-    // A topic silenced (Never) is one the user chose, on the server, not to follow: it never holds
-    // the marker, or every later message (our own too) would count as unread on the server until
-    // it is opened. Reading past it drops its unread on the server and the other devices too.
-    // A topic hidden here keeps its seen point and holds the marker like any other: it is hidden on
-    // this device only, and still unread on the others.
-    for (int tid : silenced)
-        seen[tid] = INT_MAX;
+    // A topic silenced (Never) keeps its seen point and holds the marker like any other (the owner's
+    // decision, 2026-12-06, as TalQ for Android does): its unread stays counted on the server, so the
+    // room shows it as the grey (muted) number, here and on the other devices. It used to be INT_MAX,
+    // passable: reading or posting anywhere in the room then dropped its unread on the server, and
+    // the room showed no number at all while the topic strip still showed 99+. Its messages stay out
+    // of the coloured number (`muted` below). A topic hidden here does the same: it is hidden on this
+    // device only, and still unread on the others.
     if (muted) {
         for (int tid : silenced) muted->insert(tid);
         for (int tid : hidden) muted->insert(tid);

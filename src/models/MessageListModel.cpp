@@ -4124,7 +4124,7 @@ void MessageListModel::placeDividerForView()
         return;
     int seenHere = talq::seenIn(m_threadsModel->seenFloors(m_token), m_threadId > 0 ? m_threadId : 0);
     if (seenHere == INT_MAX)
-        seenHere = 0;   // a silenced topic has no seen point of its own: the marker decides
+        seenHere = 0;   // no seen point of its own (silenced topics have had one since 2026-12-06)
     const int boundary = qMax(m_conversations->lastReadMessageForToken(m_token), seenHere);
     if (boundary != m_unreadBoundary) {
         m_unreadBoundary = boundary;
