@@ -269,6 +269,12 @@ public:
 private:
     EmojiPickerWidget *m_picker = nullptr;
     SignalingClient *m_signaling = nullptr;
+    // When the room was last told "typing" (0: not, or told that it stopped), and the idle stop.
+    qint64 m_typingToldAt = 0;
+    QTimer *m_typingIdle = nullptr;
+    static constexpr qint64 kTypingRepeatMs = 10000;
+    static constexpr int kTypingIdleMs = 8000;
+    void stopTyping();
     MessageListModel *m_model = nullptr;
     QString m_topicName;
     // Every placeholder goes through here: while blocked the reason wins, and

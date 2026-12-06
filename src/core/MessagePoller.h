@@ -36,11 +36,8 @@ public:
     void setThreadId(int id) { m_threadId = id; }
     int threadId() const { return m_threadId; }
 
-    // Tells the server which X-Chat-Last-Common-Read value we already know.
-    // The server will then break the long-poll early when the room's common
-    // read marker advances past this value (otherwise we'd only learn on the
-    // next new message). Per NC Talk docs, a 304 cannot carry custom headers
-    // so the server has to round-trip a 200 to deliver the new value.
+    // The common-read marker we already know: sent as lastCommonReadId on the long-poll, so the server
+    // answers with X-Chat-Last-Common-Read and ends the poll early when it moves.
     void setLastKnownCommonRead(int messageId) { m_lastKnownCommonRead = messageId; }
 
 signals:

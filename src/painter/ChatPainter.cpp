@@ -381,6 +381,14 @@ void ChatPainter::setTheme(PainterTheme::Theme t)
     rebuildAllLayouts();
 }
 
+void ChatPainter::setChatPattern(ChatPattern::Kind k)
+{
+    if (m_chatPattern == k) return;
+    m_chatPattern = k;
+    m_ambientCache = QPixmap();      // pattern changed → re-rasterise background
+    update();
+}
+
 void ChatPainter::setFontScale(qreal scale)
 {
     if (qFuzzyCompare(m_fontScale, scale)) return;
@@ -2439,17 +2447,31 @@ void ChatPainter::paintEvent(QPaintEvent *)
     // major CPU regression; a cached opaque pixmap blit is ~free.
     const QSize sz = size();
     if (!sz.isEmpty()) {
-        if (m_ambientCache.size() != sz) {
-            m_ambientCache = QPixmap(sz);
+        // The cache is at device resolution (logical size x ratio) so the chat
+        // pattern's fine lines are not blurred up on a scaled display; a change of
+        // ratio changes the size and so rebuilds it.
+        const qreal dpr = devicePixelRatioF();
+        const QSize devSz = (QSizeF(sz) * dpr).toSize();
+        if (m_ambientCache.size() != devSz) {
+            m_ambientCache = QPixmap(devSz);
+            m_ambientCache.setDevicePixelRatio(dpr);
             m_ambientCache.fill(m_theme.bgPrimary);
+            QPainter cp(&m_ambientCache);
+            cp.setRenderHint(QPainter::Antialiasing, true);
             if (m_theme.ambient.alpha() > 0) {
-                QPainter cp(&m_ambientCache);
                 QRadialGradient g(QPointF(sz.width() * 0.62, -sz.height() * 0.08),
                                   qMax(sz.width(), sz.height()) * 0.95);
                 QColor edge = m_theme.ambient; edge.setAlpha(0);
                 g.setColorAt(0.0, m_theme.ambient);
                 g.setColorAt(1.0, edge);
                 cp.fillRect(QRect(QPoint(0, 0), sz), g);
+            }
+            // The pattern: the theme's text colour, very faint, over the glow. The
+            // tile is baked once per (pattern, ink, ratio); this is a handful of blits.
+            if (m_chatPattern != ChatPattern::Kind::Plain) {
+                ChatPattern::paint(cp, QSizeF(sz), m_chatPattern, m_theme.textPrimary,
+                                   ChatPattern::inkAlpha(m_theme.theme == PainterTheme::Theme::Paper),
+                                   dpr);
             }
         }
         p.drawPixmap(0, 0, m_ambientCache);

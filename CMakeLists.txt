@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.0.8 LANGUAGES CXX)
+project(talq VERSION 1.0.9 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -133,6 +133,9 @@ qt_add_executable(talq
     src/painter/PainterTheme.cpp
     src/painter/LayoutEngine.cpp
     src/painter/ChatPainter.cpp
+    src/painter/ChatPattern.cpp
+    src/painter/ChatPattern.h
+    src/painter/ChatPatternGlyphs.h
     src/painter/SidebarPainter.cpp
     src/painter/HeaderPainter.cpp
     src/painter/ThreadsPainter.cpp

@@ -267,7 +267,30 @@ ComposerWidget::ComposerWidget(QWidget *parent)
             this, &ComposerWidget::autoResizeInput);
     connect(m_input, &QTextEdit::textChanged, this, [this]() {
         emit userInteracted();
+        // "typing…" for the others, timed as TalQ for Android does: told at the first key, again every
+        // kTypingRepeatMs while keys come (receivers drop it after 15 s), stopped after kTypingIdleMs
+        // without a key, on an emptied box, and with a send.
+        if (m_editing || !m_signaling) return;
+        if (m_input->toPlainText().trimmed().isEmpty()) {
+            stopTyping();
+            return;
+        }
+        if (!m_signaling->sharesTypingStatus()
+            || !m_signaling->isConnected() || !m_signaling->roomJoinAcked()
+            || !m_model || m_model->conversationToken() != m_signaling->currentRoom())
+            return;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (m_typingToldAt == 0 || now - m_typingToldAt >= kTypingRepeatMs) {
+            m_signaling->sendStartedTyping();
+            m_typingToldAt = now;
+        }
+        if (m_typingIdle) m_typingIdle->start();
     });
+
+    m_typingIdle = new QTimer(this);
+    m_typingIdle->setSingleShot(true);
+    m_typingIdle->setInterval(kTypingIdleMs);
+    connect(m_typingIdle, &QTimer::timeout, this, [this]() { stopTyping(); });
 
     m_mentionDebounce = new QTimer(this);
     m_mentionDebounce->setSingleShot(true);
@@ -574,9 +597,26 @@ void ComposerWidget::setTopicName(const QString &name)
         applyPlaceholder(tr("Reply in %1…").arg(name));
 }
 
+void ComposerWidget::stopTyping()
+{
+    if (m_typingIdle) m_typingIdle->stop();
+    if (m_typingToldAt != 0 && m_signaling) m_signaling->sendStoppedTyping();
+    m_typingToldAt = 0;
+}
+
 void ComposerWidget::setSignaling(SignalingClient *sig)
 {
     m_signaling = sig;
+    m_typingToldAt = 0;
+    if (m_typingIdle) m_typingIdle->stop();
+    if (sig) {
+        connect(sig, &SignalingClient::connectedChanged, this, [this, sig]() {
+            if (m_signaling == sig && !sig->isConnected()) {
+                m_typingToldAt = 0;
+                if (m_typingIdle) m_typingIdle->stop();
+            }
+        });
+    }
 }
 
 void ComposerWidget::setMessageModel(MessageListModel *model)
@@ -588,6 +628,8 @@ void ComposerWidget::setMessageModel(MessageListModel *model)
         // room surfacing candidates in another.
         connect(m_model, &MessageListModel::conversationTokenChanged,
                 this, [this]() {
+            m_typingToldAt = 0;
+            if (m_typingIdle) m_typingIdle->stop();
             if (m_mentionPopup) m_mentionPopup->hide();
             if (m_completion) m_completion->hide();
             m_mentionWordStart = -1;
@@ -873,6 +915,7 @@ void ComposerWidget::confirmSendFile(bool silent)
     // upload would otherwise run, the share be refused, and the caption already be gone from the
     // box with nothing to retry it (files are not in the outbox).
     if (tooLongToSend(caption, /*plainSend*/ false)) return;
+    stopTyping();
     QStringList all;
     all.append(m_pendingFilePath);
     all.append(m_pendingMore);
@@ -947,12 +990,13 @@ bool ComposerWidget::showEditingBar(const QString &originalText)
     m_editingPreview->setText(preview);
     m_editingBar->show();
 
+    stopTyping();
+    m_editing = true;
     m_input->setPlainText(originalText);
     QTextCursor c = m_input->textCursor();
     c.movePosition(QTextCursor::End);
     m_input->setTextCursor(c);
     m_input->setFocus();
-    m_editing = true;
     updateLengthIndicator();   // an edit is sent as it stands, no @-mention in front
     return true;
 }
@@ -1006,6 +1050,8 @@ void ComposerWidget::sendAction()
     // server answers with a 413 would leave a failed bubble whose "Discard" is the only copy.
     if (tooLongToSend(text, /*plainSend*/ !m_editing)) return;
     if (m_signaling) m_signaling->sendStoppedTyping();
+    m_typingToldAt = 0;
+    if (m_typingIdle) m_typingIdle->stop();
 
     if (m_editing) {
         emit editMessageRequested(text);
@@ -1127,6 +1173,8 @@ bool ComposerWidget::scheduleAt(qint64 sendAtSecs, const QString &expectedRoomTo
     if (tooLongToSend(text, /*plainSend*/ true)) return refuseSchedule(R::TooLong, why);
 
     if (m_signaling) m_signaling->sendStoppedTyping();
+    m_typingToldAt = 0;
+    if (m_typingIdle) m_typingIdle->stop();
     // Cleared BEFORE the emit, not after. scheduleRequested reaches MessageListModel::
     // scheduleMessage synchronously, which can refuse at once (a send time that has already
     // passed) and hand the text back through scheduleFailed -- into this box, which therefore has

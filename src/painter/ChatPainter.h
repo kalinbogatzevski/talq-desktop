@@ -9,6 +9,7 @@
 #include <QFont>
 #include "MessageLayout.h"
 #include "PainterTheme.h"
+#include "painter/ChatPattern.h"
 #include "painter/ReactionLayout.h"
 #include "core/ReactionWhoLogic.h"
 #include "painter/JumpToBottomLogic.h"
@@ -102,6 +103,11 @@ public:
     bool darkMode() const { return m_darkMode; }
     void setDarkMode(bool dark);
     void setTheme(PainterTheme::Theme t);
+
+    // The pattern behind the messages (Settings > Chat background). Drops the cached
+    // background and repaints; the same value again does nothing.
+    ChatPattern::Kind chatPattern() const { return m_chatPattern; }
+    void setChatPattern(ChatPattern::Kind k);
 
     qreal fontScale() const { return m_fontScale; }
     void setFontScale(qreal scale);
@@ -434,9 +440,11 @@ private:
 
     PainterTheme m_theme;
 
-    // Cached background (bgPrimary + ambient glow) so the per-theme radial
-    // gradient is rasterised once per size/theme change, not every paint.
+    // Cached background (bgPrimary + ambient glow + chat pattern) so the per-theme radial
+    // gradient and the pattern are rasterised once per size/theme/pattern change, not
+    // every paint. Held at device resolution so the pattern's fine lines stay crisp.
     QPixmap m_ambientCache;
+    ChatPattern::Kind m_chatPattern = ChatPattern::defaultKind();
 
     // Layouts: index 0 = oldest message (top of view)
     // Model is newest-first, so m_layouts[i] corresponds to model row (rowCount - 1 - i)

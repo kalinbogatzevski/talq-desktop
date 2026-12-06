@@ -103,6 +103,9 @@ signals:
     void closeToTrayChanged(bool enabled);
     void linkPreviewsChanged(bool enabled);
     void themeIdChanged(int themeId);   // PainterTheme::Theme as int
+    // The chat background was picked (a ChatPattern id); already saved under
+    // ChatPattern::settingsKey(). Emitted only on a user pick.
+    void chatPatternChanged(const QString &id);
     void logoutRequested();
     void checkForUpdatesRequested();
     void updateNowRequested();   // 0.52.14 — manual "Update now": check + install immediately
@@ -220,6 +223,7 @@ private:
     QPushButton *m_folderSyncNow = nullptr;
     QCheckBox *m_detailedLogging = nullptr;
     QComboBox *m_themeCombo = nullptr;
+    QComboBox *m_chatPatternCombo = nullptr;
 
     // Updates tab
     class CtiService *m_cti = nullptr;

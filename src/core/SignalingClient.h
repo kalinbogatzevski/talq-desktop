@@ -342,6 +342,7 @@ public:
     // Defaults true = share, which is Talk's default and what TalQ did before
     // it could read the setting at all.
     void setShareTypingStatus(bool share) { m_shareTypingStatus = share; }
+    bool sharesTypingStatus() const { return m_shareTypingStatus; }
 private:
     bool m_shareTypingStatus = true;
     void reconnect();

@@ -65,6 +65,12 @@ void MessagePoller::poll()
 
     if (m_lastKnownMessageId > 0)
         params.addQueryItem("lastKnownMessageId", QString::number(m_lastKnownMessageId));
+    // The common-read marker comes back as X-Chat-Last-Common-Read only when the request names the
+    // value we know, as a PARAMETER (a 304 cannot carry custom headers, so the server needs it to tell
+    // whether ours is stale and to end the long-poll early when it moves). It was sent as a request
+    // header before, which the server ignores.
+    if (m_lastKnownCommonRead > 0)
+        params.addQueryItem("lastCommonReadId", QString::number(m_lastKnownCommonRead));
 
     // 0.41.3-beta — DELIBERATELY DO NOT pass threadId on the long-poll.
     // Upstream Talk's pollNewMessages omits it; the client (MessageList-
@@ -76,16 +82,7 @@ void MessagePoller::poll()
     (void)m_threadId;
 
     QString path = "apps/spreed/api/v1/chat/" + m_token;
-    QMap<QByteArray, QByteArray> headers;
-    if (m_lastKnownCommonRead > 0) {
-        // Hint to the server so it can break the long-poll early when the
-        // room's common-read marker advances (otherwise reads-only events
-        // are invisible until a real chat message arrives). Not all NC Talk
-        // servers honor this — we keep a periodic pull in MessageListModel
-        // as a fallback.
-        headers["X-Chat-Last-Common-Read"] = QByteArray::number(m_lastKnownCommonRead);
-    }
-    m_currentReply = m_api->getLongPoll(path, params, POLL_TIMEOUT_SECS, headers);
+    m_currentReply = m_api->getLongPoll(path, params, POLL_TIMEOUT_SECS);
 
     connect(m_currentReply, &QNetworkReply::finished, this, &MessagePoller::handlePollResponse);
 }

@@ -1,4 +1,5 @@
 #include "core/SignalingClient.h"
+#include "core/ClientRef.h"
 #include "core/TalqLog.h"
 #include "core/ChatSyncLogic.h"
 #include "core/HpbPool.h"
@@ -8,6 +9,7 @@
 #include "core/ForceMutePolicy.h"
 #include "core/RoomJoinPolicy.h"
 #include <QNetworkProxy>
+#include <QNetworkRequest>
 #include <QJsonDocument>
 #include <QSettings>
 #include <QDateTime>
@@ -625,7 +627,10 @@ void SignalingClient::connectWebSocket()
                                                        m_lastConnectMsByHost.value(m_connectHost, -1));
     m_connectStartedMs = m_monoClock.elapsed();
     m_connectTimer.start(int(m_connectBoundMs));
-    m_ws.open(signalingUrl);
+    QNetworkRequest request(signalingUrl);
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("TalQ/") + talq::clientref::appVersion());
+    m_ws.open(request);
 }
 
 void SignalingClient::onConnected()

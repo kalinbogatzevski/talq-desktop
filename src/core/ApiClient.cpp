@@ -19,6 +19,14 @@
 #include <QDebug>
 #include <QTimer>
 
+static void setQueryWithEncodedPluses(QUrl &url, const QUrlQuery &query)
+{
+    // Form-style query parsers treat a literal '+' as a space.
+    QString encoded = query.query(QUrl::FullyEncoded);
+    encoded.replace(QLatin1Char('+'), QStringLiteral("%2B"));
+    url.setQuery(encoded);
+}
+
 ApiClient::ApiClient(QObject *parent)
     : QObject(parent)
 {
@@ -131,7 +139,7 @@ QNetworkRequest ApiClient::makeRequest(const QString &path, const QUrlQuery &par
 
     QUrl url(m_serverUrl + "/ocs/v2.php" + fullPath);
     if (!params.isEmpty())
-        url.setQuery(params);
+        setQueryWithEncodedPluses(url, params);
 
     QNetworkRequest req(url);
     req.setRawHeader("OCS-APIRequest", "true");
@@ -524,13 +532,10 @@ QNetworkReply *ApiClient::postRaw(const QString &path, const QByteArray &body)
     return reply;
 }
 
-QNetworkReply *ApiClient::getLongPoll(const QString &path, const QUrlQuery &params, int timeoutSecs,
-                                      const QMap<QByteArray, QByteArray> &headers)
+QNetworkReply *ApiClient::getLongPoll(const QString &path, const QUrlQuery &params, int timeoutSecs)
 {
     auto req = makeRequest(path, params);
     req.setTransferTimeout((timeoutSecs + 5) * 1000); // extra 5s grace
-    for (auto it = headers.constBegin(); it != headers.constEnd(); ++it)
-        req.setRawHeader(it.key(), it.value());
     auto *reply = m_nam.get(req);
     trackReply(reply);
     return reply;
@@ -679,7 +684,7 @@ void ApiClient::fetchMentions(const QString &token, const QString &search,
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("search"), search);
     q.addQueryItem(QStringLiteral("limit"), QStringLiteral("20"));
-    url.setQuery(q);
+    setQueryWithEncodedPluses(url, q);
 
     QNetworkRequest req(url);
     req.setRawHeader("OCS-APIRequest", "true");
@@ -848,7 +853,7 @@ void ApiClient::searchInConversation(const QString &token, const QString &query,
     q.addQueryItem(QStringLiteral("term"), query);
     q.addQueryItem(QStringLiteral("from"), QStringLiteral("/call/") + token);
     q.addQueryItem(QStringLiteral("limit"), QStringLiteral("30"));
-    url.setQuery(q);
+    setQueryWithEncodedPluses(url, q);
 
     QNetworkRequest req(url);
     req.setRawHeader("OCS-APIRequest", "true");
@@ -894,7 +899,7 @@ void ApiClient::searchAllConversations(const QString &query, QObject *context,
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("term"), query);
     q.addQueryItem(QStringLiteral("limit"), QStringLiteral("30"));
-    url.setQuery(q);
+    setQueryWithEncodedPluses(url, q);
 
     QNetworkRequest req(url);
     req.setRawHeader("OCS-APIRequest", "true");
@@ -942,14 +947,16 @@ void ApiClient::listNextcloudFolder(const QString &path, QObject *context,
         callback(false, {}, 0, tr("Not signed in to Nextcloud"));
         return;
     }
+    if (!davUserKnown()) {
+        callback(false, {}, 0, tr("Nextcloud user ID unavailable"));
+        return;
+    }
 
     QString p = path;
     while (p.startsWith(QLatin1Char('/'))) p.remove(0, 1);
     while (p.endsWith(QLatin1Char('/'))) p.chop(1);
 
-    const QString userPrefix = QStringLiteral("/remote.php/dav/files/") + m_user;
-    const QString encPath = p.isEmpty() ? QString() : QString::fromLatin1(QUrl::toPercentEncoding(p, "/"));
-    QUrl url(m_serverUrl + userPrefix + (encPath.isEmpty() ? "/" : "/" + encPath));
+    QUrl url(m_serverUrl + davFilePath(p));
 
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/xml; charset=utf-8");
@@ -979,6 +986,8 @@ void ApiClient::listNextcloudFolder(const QString &path, QObject *context,
     bindReplyLifetime(reply, context);
 
     const QString requestPathNormalized = p.isEmpty() ? QStringLiteral("/") : "/" + p;
+    // The hrefs of the answer are compared after percent-decoding, so the prefix is the decoded one.
+    const QString userPrefix = QStringLiteral("/remote.php/dav/files/") + davUser();
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback, userPrefix, requestPathNormalized]() {
         reply->deleteLater();
@@ -1185,8 +1194,10 @@ void ApiClient::fetchUpcomingReminders(QObject *context,
             r.source      = Reminder::NextcloudTalk;
             r.when        = QDateTime::fromSecsSinceEpoch(
                 o.value(QStringLiteral("reminderTimestamp")).toVariant().toLongLong());
-            r.token       = o.value(QStringLiteral("token")).toString();
-            r.messageId   = o.value(QStringLiteral("id")).toInt();
+            r.token       = o.value(QStringLiteral("roomToken")).toString(
+                                o.value(QStringLiteral("token")).toString());
+            r.messageId   = o.value(QStringLiteral("messageId")).toInt(
+                                o.value(QStringLiteral("id")).toInt());
             r.actorName   = o.value(QStringLiteral("actorDisplayName")).toString();
             r.messageText = o.value(QStringLiteral("message")).toString();
             out.push_back(r);

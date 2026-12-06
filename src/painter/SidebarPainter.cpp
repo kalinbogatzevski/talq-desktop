@@ -316,7 +316,9 @@ void SidebarPainter::rebuildLayouts()
 
         bool modeOk = true;
         switch (m_filterMode) {
-        case FilterUnread:    modeOk = cl.unreadCount > 0;          break;
+        // Any unread badge on the row, the grey (muted) count too: news in a muted chat is still
+        // unread, only quieter (owner, 2026-12-06). "Unread first" keeps the coloured number.
+        case FilterUnread:    modeOk = cl.unreadCount > 0 || cl.mutedCount > 0; break;
         case FilterFavorites: modeOk = cl.isFavorite;               break;
         case FilterDirect:    modeOk = cl.conversationType == 1;    break;  // OneToOne
         case FilterGroups:    modeOk = cl.conversationType == 2

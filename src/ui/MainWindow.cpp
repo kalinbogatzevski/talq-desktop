@@ -1437,6 +1437,9 @@ void MainWindow::buildChatPage()
     m_chatPainter->setMyUserId(m_auth->userId());
     m_chatPainter->setSignaling(m_signaling);
     m_chatPainter->setTheme(m_themeId);
+    // The same store SettingsDialog writes it to (and the theme lives in).
+    m_chatPainter->setChatPattern(ChatPattern::fromId(
+        m_settings.value(ChatPattern::settingsKey()).toString()));
     m_chatPainter->setFontScale(m_fontScale);
     m_chatPainter->setLinkPreviewsEnabled(m_linkPreviews);
     m_chatPainter->hide();
@@ -7625,6 +7628,11 @@ void MainWindow::ensureSettingsDialog()
     connect(m_settingsDialog, &SettingsDialog::themeIdChanged,
             this, [this](int id) {
                 applyThemeId(static_cast<PainterTheme::Theme>(id));
+            });
+    connect(m_settingsDialog, &SettingsDialog::chatPatternChanged,
+            this, [this](const QString &id) {
+                if (m_chatPainter)
+                    m_chatPainter->setChatPattern(ChatPattern::fromId(id));
             });
     connect(m_settingsDialog, &SettingsDialog::checkForUpdatesRequested,
             this, [this]() {

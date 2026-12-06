@@ -8,6 +8,7 @@
 
 #include <QLineEdit>
 #include "painter/PainterTheme.h"
+#include "painter/ChatPattern.h"
 #include "core/MediaDeviceManager.h"
 #include "core/Diagnostics.h"
 #include "core/NotificationManager.h"
@@ -212,6 +213,27 @@ static QFrame *makeDivider()
     line->setFixedHeight(1);
     // Line colour from AppStyle QFrame[frameShape] (theme-driven).
     return line;
+}
+
+// A small piece of the chat's ground with the pattern on it, for the Chat
+// background picker. Drawn stronger than in a chat so it shows at this size.
+static QPixmap chatPatternSwatch(ChatPattern::Kind kind, const PainterTheme &th,
+                                 const QSize &logical, qreal dpr)
+{
+    QPixmap pm((QSizeF(logical) * dpr).toSize());
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(th.bgPrimary);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const bool paper = th.theme == PainterTheme::Theme::Paper;
+    ChatPattern::paint(p, QSizeF(logical), kind, th.textPrimary,
+                       ChatPattern::inkAlpha(paper) * 2.5, dpr);
+    QColor edge = th.textPrimary;
+    edge.setAlpha(60);
+    p.setPen(edge);
+    p.setBrush(Qt::NoBrush);
+    p.drawRect(QRectF(0.5, 0.5, logical.width() - 1.0, logical.height() - 1.0));
+    return pm;
 }
 
 // The active theme as persisted by the picker (same key MainWindow reads),
@@ -1622,11 +1644,47 @@ QWidget *SettingsDialog::buildGeneralTab()
         PainterTheme::Theme th = PainterTheme::themeFromId(
             m_themeCombo->currentData().toString(), PainterTheme::Theme::Vivid);
         emit themeIdChanged(static_cast<int>(th));
+        // The chat-background previews are drawn in the theme's colours: redraw them now.
+        if (m_chatPatternCombo) {
+            const PainterTheme pt(th);
+            for (int i = 0; i < m_chatPatternCombo->count(); ++i) {
+                const ChatPattern::Kind k = ChatPattern::fromId(m_chatPatternCombo->itemData(i).toString());
+                m_chatPatternCombo->setItemIcon(i, QIcon(chatPatternSwatch(
+                    k, pt, m_chatPatternCombo->iconSize(), devicePixelRatioF())));
+            }
+        }
     });
     layout->addWidget(makeSettingRow(
         tr("Theme"),
         tr("Or cycle with Ctrl+D or the sidebar swatch."),
         m_themeCombo));
+
+    // Chat background: the faint pattern behind the messages. Saved here and
+    // announced; MainWindow hands it to the chat view.
+    m_chatPatternCombo = new QComboBox();
+    m_chatPatternCombo->setIconSize(QSize(42, 30));
+    {
+        const PainterTheme th = activeTheme();
+        for (ChatPattern::Kind k : ChatPattern::all()) {
+            m_chatPatternCombo->addItem(
+                QIcon(chatPatternSwatch(k, th, m_chatPatternCombo->iconSize(), devicePixelRatioF())),
+                ChatPattern::label(k), ChatPattern::id(k));
+            m_chatPatternCombo->setItemData(m_chatPatternCombo->count() - 1,
+                                            ChatPattern::description(k), Qt::ToolTipRole);
+        }
+        const QString cur = ChatPattern::id(ChatPattern::fromId(
+            m_settings.value(ChatPattern::settingsKey()).toString()));
+        m_chatPatternCombo->setCurrentIndex(qMax(0, m_chatPatternCombo->findData(cur)));
+    }
+    connect(m_chatPatternCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        const QString id = m_chatPatternCombo->currentData().toString();
+        m_settings.setValue(ChatPattern::settingsKey(), id);
+        emit chatPatternChanged(id);
+    });
+    layout->addWidget(makeSettingRow(
+        tr("Chat background"),
+        tr("A faint pattern behind the messages in a conversation."),
+        m_chatPatternCombo));
 
     layout->addSpacing(kGroupGap - kRowGap);
     layout->addWidget(makeSectionHeader("Startup"));
@@ -2306,6 +2364,21 @@ void SettingsDialog::loadGeneralSettings()
         m_themeCombo->blockSignals(true);
         m_themeCombo->setCurrentIndex(idx < 0 ? 2 : idx);
         m_themeCombo->blockSignals(false);
+    }
+
+    if (m_chatPatternCombo) {
+        // The picker's previews follow the theme in force now.
+        const PainterTheme th = activeTheme();
+        for (int i = 0; i < m_chatPatternCombo->count(); ++i) {
+            const ChatPattern::Kind k = ChatPattern::fromId(m_chatPatternCombo->itemData(i).toString());
+            m_chatPatternCombo->setItemIcon(i, QIcon(chatPatternSwatch(
+                k, th, m_chatPatternCombo->iconSize(), devicePixelRatioF())));
+        }
+        const QString cur = ChatPattern::id(ChatPattern::fromId(
+            m_settings.value(ChatPattern::settingsKey()).toString()));
+        m_chatPatternCombo->blockSignals(true);
+        m_chatPatternCombo->setCurrentIndex(qMax(0, m_chatPatternCombo->findData(cur)));
+        m_chatPatternCombo->blockSignals(false);
     }
 }
 

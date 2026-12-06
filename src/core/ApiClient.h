@@ -218,7 +218,7 @@ public:
     void searchAllConversations(const QString &query, QObject *context,
                                 std::function<void(bool ok, const QVector<SearchHit> &)> callback);
 
-    // WebDAV PROPFIND on /remote.php/dav/files/<user>/<path>. Lists immediate
+    // WebDAV PROPFIND on /remote.php/dav/files/<uid>/<path>. Lists immediate
     // children. `path` is the user-root-relative path, empty for root.
     // Callback gets the HTTP status and an error string on failure so the UI
     // can distinguish offline / auth-expired / server-error.
@@ -519,11 +519,8 @@ public:
                          const QString &threadTitle = QString(),
                          const QString &referenceId = QString());
 
-    // Long-poll (custom timeout). The headers map lets callers send hints like
-    // X-Chat-Last-Common-Read so the server can break the long-poll early when
-    // that value changes (a 304 cannot carry custom headers — RFC restriction).
-    QNetworkReply *getLongPoll(const QString &path, const QUrlQuery &params, int timeoutSecs,
-                               const QMap<QByteArray, QByteArray> &headers = {});
+    // Long-poll with a custom timeout.
+    QNetworkReply *getLongPoll(const QString &path, const QUrlQuery &params, int timeoutSecs);
 
     // Drop any server-issued session (cookie jar + cached connections and
     // auth/credential cache). MUST be called when the authenticated user

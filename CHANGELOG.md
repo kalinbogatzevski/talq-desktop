@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.0.9 "ONE" — STABLE (2026-12-06)
+
+### New
+* **A pattern behind the chat.** The messages of a conversation now sit on a faint pattern of small drawings,
+  so the chat no longer looks like the list beside it. Pick it in Settings > Appearance > Chat background:
+  Festive (trees, gifts, snowflakes and candy canes; the default for the holidays), Doodles, Nature, Shapes,
+  or Plain for none. The same choices as in TalQ for Android.
+* **Others see when you type.** The people in a conversation now see "typing…" while you write to them in
+  TalQ, as they already did from the browser and the phone. Nothing is sent while you edit a message, or when
+  your Talk settings keep your typing private.
+
+### Fixed
+* **"Unread" shows muted conversations too.** With Show > Unread, a muted conversation with new messages, or
+  one whose news is only in muted topics, is now in the list with its grey number.
+* **Reminders open their message.** Clicking an upcoming reminder opens the message again, and cancelling a
+  reminder works.
+* **A "+" in a search is found.** A search for "C++" or for a phone number with "+" read the "+" as a space.
+* **The Webinar kind of conversation is created as it should be**, not as a private group.
+* **Picking a file from Nextcloud works on servers where you sign in with an email address or a company
+  login.**
+* **Read marks change sooner.** The server is now asked for changes of who has read the conversation the way
+  it expects, so the marks on your messages can update while the conversation is open.
+
 ## v1.0.8 "ONE" — STABLE (2026-12-04)
 
 ### Fixed

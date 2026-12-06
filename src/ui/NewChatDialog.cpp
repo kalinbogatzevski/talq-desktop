@@ -762,13 +762,16 @@ void NewChatDialog::onCreateClicked()
     // sending the identifier alone would create a room with none of the
     // preset's actual settings applied.
     QJsonObject extras;
+    int roomType = 2;
     if (m_selectedPreset >= 0 && m_selectedPreset < m_presets.size()) {
         const RoomPreset &p = m_presets[m_selectedPreset];
         extras.insert(QStringLiteral("preset"), p.identifier);
+        roomType = p.parameters.value(QStringLiteral("roomType")).toInt(2);
         // The individual parameters (listable, messageExpiration, …) are all
         // gated on a DIFFERENT capability — `conversation-creation-all`. On a
         // server without it those create-time params are refused, so send the
-        // identifier alone. That still produces a correct VOICE ROOM, because
+        // identifier and required room type. That still produces a correct
+        // VOICE ROOM, because
         // the server keys the voice-room attribute off the identifier and
         // never reads the parameters: `if ($preset === VoiceRoom::…)`. The
         // room just does not get the preset's extra settings applied.
@@ -777,12 +780,12 @@ void NewChatDialog::onCreateClicked()
                 extras.insert(it.key(), it.value());
         } else if (!p.parameters.isEmpty()) {
             qInfo() << "presets: server lacks conversation-creation-all —"
-                    << "sending preset identifier only, without its parameters";
+                    << "sending preset identifier and room type without optional parameters";
         }
         m_createdPreset = p.identifier;
     }
 
-    m_api->createRoom(2, name, QString(), this,
+    m_api->createRoom(roomType, name, QString(), this,
         [this](bool ok, const QString &token, const QString &error) {
             if (!ok) {
                 m_status->setProperty("role", "danger");
