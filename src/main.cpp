@@ -688,6 +688,19 @@ int main(int argc, char *argv[])
         }
     }
 
+    // 1.0.13 -- one-time again: automatic updates back ON for everyone, both the
+    // check and the install, including anyone who switched either off, so the
+    // whole base takes later fixes by itself. A version-stamped flag, so it runs
+    // once; the switches in Settings work as before afterwards.
+    {
+        QSettings s;
+        if (!s.value(QStringLiteral("updates/forcedAutoUpdate_v1013"), false).toBool()) {
+            s.setValue(QStringLiteral("updates/autoCheck"), true);
+            s.setValue(QStringLiteral("updates/autoInstall"), true);
+            s.setValue(QStringLiteral("updates/forcedAutoUpdate_v1013"), true);
+        }
+    }
+
     // EmojiData reads/writes recents via QSettings — must run after
     // setApplicationName/setOrganizationName so the right storage is used.
     EmojiData::initialize();

@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.13 "ONE" — STABLE (2026-12-07)
+
+### Fixed
+* **An update can no longer leave TalQ unable to start.** Since 1.0.2 the installer removed TalQ's program
+  files before copying the new ones, and if one of them was still in use the update stopped halfway: TalQ was
+  left without its files and said, for example, "Qt6Gui.dll was not found". The installer now replaces each file
+  where it is, first waits up to 30 seconds for anything still using TalQ's files to let go, and if something
+  still holds one it changes nothing and starts your current TalQ again. Files a new version no longer needs are
+  removed only after the new ones are in place. If TalQ already fails to start, install this version by hand.
+
+### Changed
+* **Automatic updates are on again for everyone.** Once, with this version, TalQ switches checking for and
+  installing updates back on, also where they had been switched off, so fixes like the one above reach every
+  computer. You can still switch them off in Settings.
+
 ## v1.0.12 "ONE" — STABLE (2026-12-06)
 
 ### New

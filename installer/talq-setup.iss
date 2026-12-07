@@ -5,14 +5,14 @@
 ; replaces the old separate "Update" installer — one .exe, both modes.
 AppId={{B7E2A6F4-3D14-4F2A-9B5E-0A1C8F4E2D31}}
 AppName=TalQ
-AppVersion=1.0.12
+AppVersion=1.0.13
 AppPublisher=TalQ
 AppPublisherURL=https://github.com/kalinbogatzevski/talq-desktop
 DefaultDirName={localappdata}\Programs\TalQ
 PrivilegesRequired=lowest
 DefaultGroupName=TalQ
 OutputDir=..\dist
-OutputBaseFilename=TalQ-v1.0.12-Setup
+OutputBaseFilename=TalQ-v1.0.13-Setup
 SetupIconFile=..\resources\talq.ico
 UninstallDisplayIcon={app}\talq.exe
 WizardImageFile=..\resources\talq-wizard.bmp
@@ -31,6 +31,9 @@ UsePreviousTasks=yes
 ; honour those flags by allowing the kill-and-restart of a running TalQ.
 CloseApplications=yes
 RestartApplications=yes
+; Every run writes "Setup Log <date> #<n>.txt" to the user's %TEMP%, so a
+; failed update can be read afterwards instead of guessed at.
+SetupLogging=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -58,20 +61,23 @@ Name: "autostart"; Description: "Start TalQ when Windows starts"; GroupDescripti
 ; reboot DLL — never a MISSING one. The invariant we must preserve: never
 ; delete a working file before its replacement is safely on disk.
 ;
-; Stale-file cleanup (a file a NEW version no longer ships) is the only
-; thing we lose. That is benign for us (an unused extra DLL/plugin just
-; sits there). If a specific obsolete file ever genuinely must go, retire
-; it with a TARGETED named entry for that exact file — it is safe precisely
-; because [Files] won't recreate it and the new binary doesn't need it.
-; Never reintroduce a wildcard delete of files this version still ships.
-
-[InstallDelete]
-; Remove the previous version's DLLs; [Files] installs the current set.
-Type: files; Name: "{app}\*.dll"
-Type: files; Name: "{app}\gst-plugins\*.dll"
+; Stale files (a DLL a NEW version no longer ships, such as the MinGW64 set
+; the UCRT64 switch of 1.0.2 left behind) are removed AFTER the copy, by
+; RemoveStaleDlls in [Code]: only names this version does not ship, and only
+; at ssPostInstall, which an aborted or failed install never reaches.
+;
+; 1.0.2 to 1.0.12 shipped exactly the wildcard wipe described above
+; ({app}\*.dll and {app}\gst-plugins\*.dll). With one DLL in use, a silent
+; update aborts and its rollback deletes every DLL it had copied (151 of 164 in
+; a test): a cause that matches an auto-update that ended with "Qt6Gui.dll was
+; not found" (2026-12-07). Never reintroduce a wildcard delete of files this
+; version still ships.
+;
+; overwritereadonly: a DLL marked read-only (by a backup or sync tool, say) made
+; the silent update abort ("marked read-only"); nothing of ours should be read-only.
 
 [Files]
-Source: "..\dist\TalQ-v1.0.12-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\TalQ-v1.0.13-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
 
 [Icons]
 Name: "{group}\TalQ"; Filename: "{app}\talq.exe"; Tasks: startmenuicon
@@ -91,15 +97,223 @@ Filename: "{app}\talq.exe"; Description: "Launch TalQ"; Flags: nowait postinstal
 // swallows the Restart-Manager close, the old process keeps the program files
 // locked and the update silently never installs (field: a box left on the old
 // version with the new one already downloaded). Force-terminate any lingering
-// talq.exe here, BEFORE the file copy, so a stuck old process can never block the
-// update. The [Run] entry relaunches talq.exe afterwards; TalQ's single-instance
-// guard collapses any duplicate launch. Runs for silent (auto-update) AND manual
-// installs — closing the target app before an upgrade is expected either way.
+// talq.exe (and an orphaned gst-plugin-scanner.exe) in this install directory
+// BEFORE the file copy, then WAIT until no DLL or EXE of the install is held
+// open. A file still held when [Files] reaches it makes Setup abort (the silent
+// default for Abort/Retry/Ignore) and roll back, which leaves a mix of old and
+// new DLLs. If something still holds a file after 30 s, nothing is changed and
+// the old TalQ is started again. The [Run] entry relaunches talq.exe after a
+// successful install; TalQ's single-instance guard collapses any duplicate
+// launch. Runs for silent (auto-update) AND manual installs: closing the target
+// app before an upgrade is expected either way.
+
+// --- What this version ships --------------------------------------------------
+// Made at COMPILE time from the [Files] source folder, never from what a run
+// happened to copy: a file whose copy failed must keep its old copy.
+#define StaleDist AddBackslash(SourcePath) + "..\dist\TalQ-v" + SetupSetting("AppVersion") + "-win64"
+#if !DirExists(StaleDist)
+  #error The [Files] source folder for this version does not exist
+#endif
+#define StaleSub ""
+#define StaleFileH
+#define StaleFileR
+#define StaleDirH
+#define StaleDirR
+#define StaleDirName ""
+
+#sub StaleEmitFile
+  #emit "  AddShipped('" + LowerCase(StaleSub + FindGetFileName(StaleFileH)) + "');"
+#endsub
+
+#sub StaleEmitFolder
+  #emit "  AddSweepDir('" + StaleSub + "');"
+  #for {StaleFileH = StaleFileR = FindFirst(StaleDist + "\" + StaleSub + "*.dll", 0); StaleFileR; StaleFileR = FindNext(StaleFileH)} StaleEmitFile
+  #if StaleFileH
+    #expr FindClose(StaleFileH)
+  #endif
+#endsub
+
+#sub StaleEmitSubfolder
+  #define public StaleDirName FindGetFileName(StaleDirH)
+  #if StaleDirName != "." && StaleDirName != ".." && DirExists(StaleDist + "\" + StaleDirName)
+    #define public StaleSub StaleDirName + "\"
+    #expr StaleEmitFolder
+  #endif
+#endsub
+
+var
+  ShippedDlls: String;    // '|name.dll|sub\name.dll|', lower case
+  SweepDirs: TStringList; // '' for {app}, 'sub\' for each folder this version ships
+
+procedure AddShipped(const RelPath: String);
+begin
+  ShippedDlls := ShippedDlls + RelPath + '|';
+end;
+
+procedure AddSweepDir(const RelDir: String);
+begin
+  SweepDirs.Add(RelDir);
+end;
+
+procedure LoadShippedDlls;
+begin
+  if SweepDirs <> nil then
+    Exit;
+  ShippedDlls := '|';
+  SweepDirs := TStringList.Create;
+#define public StaleSub ""
+#expr StaleEmitFolder
+#for {StaleDirH = StaleDirR = FindFirst(StaleDist + "\*", faDirectory); StaleDirR; StaleDirR = FindNext(StaleDirH)} StaleEmitSubfolder
+#if StaleDirH
+  #expr FindClose(StaleDirH)
+#endif
+end;
+
+procedure DeinitializeSetup;
+begin
+  if SweepDirs <> nil then
+    SweepDirs.Free;
+end;
+
+// --- Files held open ------------------------------------------------------------
+// Asks Windows for write access to the file with no sharing. That fails while a
+// process has the file open, and while it is loaded as an image (a DLL in use, a
+// running EXE), which is what makes [Files] fail. DELETE access alone does not
+// see a loaded image (tested). The file is not written. Over installed files the
+// check takes milliseconds; on files copied a moment earlier an antivirus may
+// still be scanning them, which only makes the wait longer.
+const
+  FILE_WRITE_DATA = $2;
+  OPEN_EXISTING = 3;
+  ERROR_FILE_NOT_FOUND = 2;
+  ERROR_PATH_NOT_FOUND = 3;
+  ERROR_ACCESS_DENIED = 5;
+  FILE_ATTRIBUTE_READONLY_BIT = 1;
+
+function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+  dwCreationDisposition, dwFlagsAndAttributes: Cardinal; hTemplateFile: Integer): Integer;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseHandle(hObject: Integer): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+// True when no process holds the file, or when it does not exist. A read-only
+// file refuses write access whoever holds it; [Files] overwrites it
+// (overwritereadonly), so it counts as free.
+function FileIsFree(const Path: String; Attributes: Cardinal): Boolean;
+var
+  H, Err: Integer;
+begin
+  H := CreateFileW(Path, FILE_WRITE_DATA, 0, 0, OPEN_EXISTING, $80, 0);  // $80: FILE_ATTRIBUTE_NORMAL
+  if H <> -1 then begin
+    CloseHandle(H);
+    Result := True;
+  end else begin
+    Err := DLLGetLastError;
+    Result := (Err = ERROR_FILE_NOT_FOUND) or (Err = ERROR_PATH_NOT_FOUND) or
+              ((Err = ERROR_ACCESS_DENIED) and (Attributes and FILE_ATTRIBUTE_READONLY_BIT <> 0));
+  end;
+end;
+
+// The first DLL or EXE in {app} or a folder this version installs into that
+// another process still holds open; '' when there is none.
+function FirstBusyFile: String;
+var
+  I: Integer;
+  Dir, Ext: String;
+  Rec: TFindRec;
+begin
+  Result := '';
+  for I := 0 to SweepDirs.Count - 1 do begin
+    if Result <> '' then
+      Break;
+    Dir := ExpandConstant('{app}\') + SweepDirs[I];
+    if FindFirst(Dir + '*', Rec) then
+      try
+        repeat
+          Ext := Lowercase(ExtractFileExt(Rec.Name));
+          if (Rec.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0) and
+             ((Ext = '.dll') or (Ext = '.exe')) and
+             not FileIsFree(Dir + Rec.Name, Rec.Attributes) then
+            Result := SweepDirs[I] + Rec.Name;
+        until (Result <> '') or not FindNext(Rec);
+      finally
+        FindClose(Rec);
+      end;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ResultCode: Integer;
+  ResultCode, Waited: Integer;
+  Dir, Script, Busy: String;
 begin
-  Exec('taskkill.exe', '/F /IM talq.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(800);   // let the OS release the killed process's file handles
   Result := '';  // empty string = proceed with the install
+  Dir := ExpandConstant('{app}');
+  StringChangeEx(Dir, #39, #39 + #39, True);
+  Script := '$dir = ' + #39 + Dir + #39 +
+    '; Get-CimInstance Win32_Process' +
+    ' | Where-Object { ($_.Name -eq ''talq.exe'' -or $_.Name -eq ''gst-plugin-scanner.exe'')' +
+    ' -and $_.ExecutablePath -and ((Split-Path -Parent $_.ExecutablePath) -ieq $dir) }' +
+    ' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }';
+  Log('Closing TalQ if it still runs from ' + ExpandConstant('{app}') + '.');
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       '-NoProfile -NonInteractive -Command ' + AddQuotes(Script),
+       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // A killed process lets go of its files a moment later, longer on a slow PC.
+  LoadShippedDlls;
+  Log('Checking that no DLL or EXE of the install is in use.');
+  Waited := 0;
+  Busy := FirstBusyFile;
+  while (Busy <> '') and (Waited < 30000) do begin
+    Sleep(500);
+    Waited := Waited + 500;
+    Busy := FirstBusyFile;
+  end;
+  if Busy = '' then begin
+    Log(Format('No file of the install is in use (waited %d ms).', [Waited]));
+    Exit;
+  end;
+  Log('Still in use after 30 s, so nothing was changed: ' + Busy);
+  Result := 'TalQ was not updated, because another program is using ' + Busy +
+    '. Nothing was changed. Restart the PC and run this installer again.';
+  // The auto-update closed TalQ; give the user the version that is still there.
+  if WizardSilent and FileExists(ExpandConstant('{app}\talq.exe')) then
+    Exec(ExpandConstant('{app}\talq.exe'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
+// --- Stale DLLs -----------------------------------------------------------------
+// Remove the DLLs this version no longer ships, from {app} and from each folder
+// this version installs into. ssPostInstall comes after [Files] has finished;
+// an aborted or failed install never gets here, so nothing is removed before the
+// new set is on disk.
+procedure RemoveStaleDlls;
+var
+  I: Integer;
+  Dir: String;
+  Rec: TFindRec;
+begin
+  LoadShippedDlls;
+  for I := 0 to SweepDirs.Count - 1 do begin
+    Dir := ExpandConstant('{app}\') + SweepDirs[I];
+    if FindFirst(Dir + '*.dll', Rec) then
+      try
+        repeat
+          if (Rec.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0) and
+             (Pos('|' + Lowercase(SweepDirs[I] + Rec.Name) + '|', ShippedDlls) = 0) then begin
+            if DeleteFile(Dir + Rec.Name) then
+              Log('Removed a DLL this version no longer ships: ' + SweepDirs[I] + Rec.Name)
+            else
+              Log('Could not remove a DLL this version no longer ships: ' + SweepDirs[I] + Rec.Name);
+          end;
+        until not FindNext(Rec);
+      finally
+        FindClose(Rec);
+      end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RemoveStaleDlls;
 end;
