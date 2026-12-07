@@ -14,11 +14,21 @@
 //   * uniqueUploadNames  names made distinct within one batch. Two files called "image.png" from
 //                      two folders would otherwise be uploaded to the SAME path, the second
 //                      replacing the first: both shares would then point at the second file.
+//   * numberedName / suffixedName  the name an upload takes when its own is already on the server
+//                      from an EARLIER send: "report (2).pdf" (the first number a WebDAV PROPFIND
+//                      finds free), or "report-7f3a9c01.pdf" when that check cannot be made.
+//   * davFileIdNumber / sharePostedInPage  whether a share that failed already posted its file
+//                      message: the history check before the one re-share (Talk stores the message
+//                      before it answers, so a failed share may be in the room already).
 
 #pragma once
 
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QRegularExpression>
 #include <QSet>
 #include <QString>
@@ -119,6 +129,27 @@ inline QString uploadNameFor(const QString &path)
     return name;
 }
 
+// `name` with `tag` added before its extension ("report.pdf", " (2)" -> "report (2).pdf"). A leading
+// dot (".gitignore") is no extension.
+inline QString taggedName(const QString &name, const QString &tag)
+{
+    const int dot = name.lastIndexOf(QLatin1Char('.'));
+    return dot > 0 ? name.left(dot) + tag + name.mid(dot) : name + tag;
+}
+
+// The n-th name of a kind: the name itself for 1, "report (n).pdf" after that.
+inline QString numberedName(const QString &name, int n)
+{
+    return n <= 1 ? name : taggedName(name, QStringLiteral(" (%1)").arg(n));
+}
+
+// The fallback when the server could not be asked whether a name is free: a short random `tag`
+// ("report-7f3a9c01.pdf"), so the upload cannot replace an earlier one.
+inline QString suffixedName(const QString &name, const QString &tag)
+{
+    return taggedName(name, QStringLiteral("-") + tag);
+}
+
 // `names` made distinct from each other, in order, keeping the first of a kind as it is:
 // "a.png", "a.png" -> "a.png", "a (2).png". Compared without case (Windows, and a Nextcloud
 // whose storage is case-insensitive would treat "A.png" and "a.png" as one file).
@@ -129,19 +160,64 @@ inline QStringList uniqueUploadNames(const QStringList &names)
     for (const QString &name : names) {
         QString candidate = name;
         int n = 1;
-        while (used.contains(candidate.toLower())) {
-            ++n;
-            const int dot = name.lastIndexOf(QLatin1Char('.'));
-            // A leading dot (".gitignore") is no extension.
-            if (dot > 0)
-                candidate = name.left(dot) + QStringLiteral(" (%1)").arg(n) + name.mid(dot);
-            else
-                candidate = name + QStringLiteral(" (%1)").arg(n);
-        }
+        while (used.contains(candidate.toLower()))
+            candidate = numberedName(name, ++n);
         used.insert(candidate.toLower());
         out.append(candidate);
     }
     return out;
+}
+
+// The file id in a WebDAV OC-FileId header, as Talk's file parameter gives it: the header is the
+// id zero-padded to 8 digits followed by the instance id ("00000123oc1a2b3c4d" -> 123). 0 when
+// there is none.
+inline qint64 davFileIdNumber(const QString &ocFileId)
+{
+    int n = 0;
+    while (n < ocFileId.size() && ocFileId.at(n) >= QLatin1Char('0') && ocFileId.at(n) <= QLatin1Char('9'))
+        ++n;
+    return n > 0 ? ocFileId.left(n).toLongLong() : 0;
+}
+
+// Whether a page of the room's history (newest messages, as the chat API gives them) holds the
+// file message of OUR share: its referenceId (Talk copies the share request's referenceId onto
+// the message; the share's talkMetaData carries it too), or the file just uploaded -- by its id,
+// which no earlier message can name, or by its path, on a message newer than `newerThanId` (an
+// earlier share of the same path would otherwise read as this one; 0 = no path match).
+inline bool sharePostedInPage(const QJsonArray &page, const QString &referenceId, qint64 fileId,
+                              const QString &path, qint64 newerThanId)
+{
+    const auto trimmed = [](QString p) {
+        while (p.startsWith(QLatin1Char('/'))) p.remove(0, 1);
+        return p;
+    };
+    const QString wantedPath = trimmed(path);
+    for (const QJsonValue &v : page) {
+        const QJsonObject msg = v.toObject();
+        if (!referenceId.isEmpty()) {
+            if (msg.value(QStringLiteral("referenceId")).toString() == referenceId)
+                return true;
+            const QJsonValue meta = msg.value(QStringLiteral("talkMetaData"));
+            const QJsonObject metaObject = meta.isObject()
+                ? meta.toObject()
+                : QJsonDocument::fromJson(meta.toString().toUtf8()).object();
+            if (metaObject.value(QStringLiteral("referenceId")).toString() == referenceId)
+                return true;
+        }
+        const qint64 messageId = msg.value(QStringLiteral("id")).toVariant().toLongLong();
+        const QJsonObject params = msg.value(QStringLiteral("messageParameters")).toObject();
+        for (const QJsonValue &p : params) {
+            const QJsonObject file = p.toObject();
+            if (file.value(QStringLiteral("type")).toString() != QLatin1String("file"))
+                continue;
+            if (fileId > 0 && file.value(QStringLiteral("id")).toVariant().toLongLong() == fileId)
+                return true;
+            if (!wantedPath.isEmpty() && newerThanId > 0 && messageId > newerThanId
+                && trimmed(file.value(QStringLiteral("path")).toString()) == wantedPath)
+                return true;
+        }
+    }
+    return false;
 }
 
 } // namespace talq::multifile

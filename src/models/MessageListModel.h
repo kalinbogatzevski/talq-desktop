@@ -153,14 +153,23 @@ public:
     // it never bypasses the check-then-resend gate and never fires faster than
     // SendRetryPolicy::kMinSpacingMs after an entry's last activity.
     void kickOutbox();
-    // Drop every unsent message and its row. For logout / account change: unsent
-    // text belongs to the SESSION, exactly like the composer drafts (see the
-    // loggedInChanged handler in MainWindow) -- it must not be re-sent as, or
-    // shown to, the next account that signs in on this machine.
+    // Drop every unsent message and its row, and delete the outbox file on disk. For logout /
+    // account change: unsent text belongs to the SESSION, exactly like the composer drafts (see
+    // the loggedInChanged handler in MainWindow) -- it must not be re-sent as, or shown to, the
+    // next account that signs in on this machine.
     void clearOutbox();
+    // Take up what an earlier run left unsent (core/OutboxStore.h): every kept message of the
+    // account signed in now goes back into its room's outbox. Its first attempt is UNKNOWN (the
+    // process may have ended with the POST on its way), so it is only ever sent again through the
+    // check-then-resend path, never re-POSTed blind; a given-up one stays a failed bubble with
+    // Retry / Discard. Once per account and session: the owner calls it when the conversation list
+    // has loaded, and the first send of a session calls it too, so a write can never replace a
+    // file that has not been read yet. Another account's file is deleted unread.
+    void restoreOutbox();
     // Every message in the outbox, given-up ones included, for the automatic-update gate
-    // (UpdateInstallGatePolicy.h outboxHoldsInstall): a restart throws each of them away. Never
-    // the text. roomListed is left true: this model does not know the conversation list.
+    // (UpdateInstallGatePolicy.h outboxHoldsInstall). They are kept on disk, but a restart in the
+    // middle of an attempt turns its outcome into "unknown". Never the text. roomListed is left
+    // true: this model does not know the conversation list.
     QVector<talq::OutboxMessage> outboxForInstallGate() const;
     // False while the message's last attempt is still in flight (its answer is on
     // its way, Retry has nothing to do yet) or when it is no longer tracked.
@@ -202,7 +211,7 @@ public:
     // Several files in one go (the composer's paste, drop and file dialog). The caption goes with
     // the FIRST file; `firstDeleteWhenShared` is that file's flag (only a pasted image is a temp
     // file TalQ made, and that is always a batch of one). Files are uploaded ONE AFTER ANOTHER,
-    // never together: the engine keeps a single progress state and name-keyed bookkeeping, and a
+    // never together: the engine keeps a single progress state and per-upload bookkeeping, and a
     // queue is what keeps two uploads from clobbering each other (the upload bar showed whichever
     // finished first). The room and the topic are taken NOW, when the user pressed Send, so a long
     // batch lands where it was sent even if they move on meanwhile. Names that clash within the
@@ -217,7 +226,25 @@ public:
     int uploadBatchTotal() const { return m_uploadBatchTotal; }
     // Something is uploading OR waiting to. For the automatic-update gate: between two files of a
     // batch the progress is back at -1 for an instant, which must not read as "idle".
+    //
+    // One upload at a time, so the single m_uploadProgress / m_uploadFileName pair cannot read
+    // "idle" while another upload is in flight: every file send (one file, a batch, a voice note)
+    // starts only from pumpFileQueue, and the next one only after the previous one's end edge
+    // (m_fileQueueRunning). startFileSend, uploadFileChunked and shareUploadedFile have no other
+    // caller. The one overlap is a transfer the stall watchdog gave up on: its share POST cannot be
+    // aborted and may still land while the next file uploads, but every callback of it is fenced by
+    // m_uploadGen and never writes the progress, so it neither ends nor holds the next file's state.
+    // (Such a late share is not counted by this gate: the file is on the server by then.)
     bool hasQueuedUploads() const { return m_fileQueueRunning || !m_fileQueue.isEmpty(); }
+    // The room the file in flight goes to (for the update gate's log line); empty when none.
+    QString uploadRoom() const { return m_uploadRoom; }
+    // The file in flight's id for the update gate (its "upload:<id>" hold key); empty when none.
+    QString uploadHoldId() const { return m_uploadHoldId; }
+    // Every file send that holds the automatic install -- the one in flight and each queued one --
+    // with its room and when it was queued (its two-hour ceiling counts from then,
+    // UpdateInstallGatePolicy.h). Never a file name.
+    struct UploadGateItem { QString id, room; qint64 sinceMs = 0; };
+    QVector<UploadGateItem> uploadsForInstallGate() const;
     // Files waiting behind the one in flight (for the update gate's log line).
     int queuedUploadCount() const { return int(m_fileQueue.size()); }
     // Drop the files still waiting (the session ended); the one in flight finishes. A temp file
@@ -258,6 +285,7 @@ public:
     double uploadProgress() const { return m_uploadProgress; }
     QString uploadFileName() const { return m_uploadFileName; }
     Q_INVOKABLE void refresh();  // trigger immediate poll for read status, new messages
+    // Forward text to any room, through that room's send outbox (see sendMessage).
     Q_INVOKABLE void sendMessageToToken(const QString &targetToken, const QString &text);
     // 0.65.3 — forward an attachment by re-sharing its path into another
     // conversation. Talk 24 has no forward endpoint, so this is what
@@ -327,6 +355,9 @@ signals:
     // success). Emitted on every path, a room switched meanwhile included.
     void editFinished(int messageId, bool ok);
     void newMessagesAtEnd();
+    // A topic was made (its `thread_created` notice came in). The topic strip
+    // asks the server again; a view that shows no notice would not trigger that.
+    void topicsCreated();
     void connectedChanged();
     void threadIdChanged();
     void hideThreadMessagesChanged();
@@ -363,6 +394,13 @@ signals:
     // arm the reply again with the text (talq::rearmReplyAfterRefusal).
     void scheduleFailed(const QString &token, const QString &text, const QString &reason,
                         int replyToId, talq::ScheduleRefusal why);
+    // A forward the outbox gave up on whose bubble is not on screen (another room, or the open
+    // room while a topic is shown).
+    // The owner says so quietly, naming the room.
+    void forwardFailedInOtherRoom(const QString &token);
+    // Something sent in the background failed and nothing on screen says so (a reaction). Quiet:
+    // never a sound. `message` is user-facing and already translated.
+    void quietFailure(const QString &message);
 
 private slots:
     void onMessagesReceived(const QJsonArray &messages);
@@ -401,6 +439,30 @@ private slots:
 
 private:
     void startPoller();
+
+    // A topic's first post can be read before the server has made the topic, so
+    // it is stored as in no topic (isThread false) and nothing later replaced
+    // that copy: it showed in General until the room was opened again. Two ways
+    // to learn better, both ending in the same re-filing of the row held:
+    //  - the topic's `thread_created` notice, which sits inside the topic and
+    //    names the root by threadId (topicsCreatedIn reads them off a page; the
+    //    notice's `parent` is the server's own copy of the root when it says so),
+    //    and the topic list, rebuilt from the server (refileTopicRoots);
+    //  - a page read from the server that carries the root already in its topic
+    //    (adoptTopicRoot), which the thread filter used to drop unseen.
+    // The row is replaced, or taken out of a view that no longer shows it, and the
+    // new copy is cached over the old one.
+    struct TopicMade {
+        QString title;
+        QJsonObject root;   // the server's copy of the root, when the notice carries it; else empty
+    };
+    static QHash<int, TopicMade> topicsCreatedIn(const QJsonArray &page);
+    static void fileAsTopicRoot(Message &m, const TopicMade &made);
+    int refileTopicRoots(const QHash<int, TopicMade> &topics);
+    bool adoptTopicRoot(const Message &fresh);
+    // Puts `now` (a topic's root) in place of the held row `row`, or takes the row out when the
+    // view no longer shows it, and caches `now`. Returns true when the row was taken out.
+    bool putTopicRoot(int row, const Message &now);
     // markAsRead() with `onlyHiddenRows`: the marker may then only cross rows the
     // view does not show, never a visible message still unread on the server
     // (core/ChatSyncLogic.h hiddenRowsReadAllowed), so a "Mark as unread" stands.
@@ -491,12 +553,20 @@ private:
     // user may have left the room or the topic by then).
     struct FileSend {
         QString path, name, token;            // name = the upload name; empty = derive from the path
+        QString holdId;                       // this send, for the update gate (uploadsForInstallGate)
+        qint64 holdSinceMs = 0;               // when it was queued: its hold ceiling counts from here
         bool owned = false;                   // a temp file TalQ made: removed after its share
+        bool voice = false;                   // a voice message (sendVoiceMessage)
+        bool nameChecked = false;             // the server-side name is settled (startFileSend)
+        int nameNumber = 1;                   // the "name (n).ext" being checked
         FileShareMeta share;                  // caption, topic, reply, silent
         int batchIndex = 1, batchTotal = 1;
     };
     QVector<FileSend> m_fileQueue;
     bool m_fileQueueRunning = false;
+    QString m_uploadRoom;          // the room of the file in flight (uploadRoom())
+    QString m_uploadHoldId;        // the file in flight's holdId: stable across name checks and the share
+    qint64 m_uploadHoldSinceMs = 0;
     int m_uploadBatchIndex = 0, m_uploadBatchTotal = 0;
     // An upload that makes no progress for this long is given up on, so one hung transfer cannot
     // hold the queue (and so every later file send) forever: the small-file PUT has no transfer
@@ -519,16 +589,19 @@ private:
     void enqueueFileSends(const QVector<FileSend> &items);
     void pumpFileQueue();
     void startFileSend(const FileSend &fs);
-    // Filenames queued by sendVoiceMessage, consumed by shareUploadedFile.
-    QSet<QString> m_voiceMessageFiles;
-    // Uploaded file name -> the local temp file TalQ made for it, removed once the share succeeds
-    // (sendFileWithCaption's deleteWhenShared). Keyed by the uploaded name like the set above.
-    QHash<QString, QString> m_tempUploadSources;
+    // Voice flags keyed by the upload id, consumed by shareUploadedFile.
+    QSet<quint64> m_voiceMessageFiles;
+    // Upload id -> the local temp file TalQ made for it, removed once the share succeeds.
+    QHash<quint64, QString> m_tempUploadSources;
     // An upload that ended before its share step: forget the bookkeeping for it. The temp file,
     // if any, is deliberately left on disk for the startup sweep.
-    void forgetPendingUpload(const QString &fileName);
+    void forgetPendingUpload(quint64 uploadId);
+    // fileId: the uploaded file's id (OC-FileId of the PUT or the MOVE), 0 when not known.
     void shareUploadedFile(const QString &fileName, const QString &token,
-                           const FileShareMeta &share, quint64 gen);
+                           const FileShareMeta &share, quint64 gen, qint64 fileId = 0);
+    void postUploadShare(const QJsonObject &body, const QString &token, const QString &referenceId,
+                         qint64 fileId, const QString &path, int knownNewestId, quint64 gen,
+                         const std::function<void(bool ok, int status)> &finish);
     void uploadFileChunked(const QString &readPath, const QString &fileName,
                            const QString &token, const FileShareMeta &share,
                            const QString &tempCopy, quint64 gen);
@@ -570,6 +643,7 @@ private:
         QJsonObject replyTo;             // the parent as drawn in the quote; empty if not loaded
         int         threadId = 0;
         bool        silent = false;
+        bool        forward = false;    // a forward to another room gets a quiet failure notice
         qint64      sentAtSecs = 0;      // CLIENT clock; shown as the bubble's time only
         qint64      sentAtMs = 0;
         // The newest SERVER id this room had in the model when the message was
@@ -597,6 +671,8 @@ private:
         qint64      lastActivityMs = 0;
         int         probeFailures = 0;
         int         lastStatus = 0;
+        // Restored from disk (restoreOutbox): no check before this, whatever pulls it forward.
+        qint64      settleUntilMs = 0;
     };
 
     OutboxEntry *findEntry(int tempId);
@@ -606,6 +682,10 @@ private:
     bool entryVisibleInView(const OutboxEntry &e) const;
     void refreshRowStatus(int tempId);
     void startAttempt(int tempId);
+    // The outbox's way in, for a composer send (the open room) and a forward (any room).
+    void queueTextForRoom(const QString &token, const QString &text, int replyToId,
+                          bool silent, int threadId, bool forward);
+    void noteForwardGivenUp(const OutboxEntry &e);
     void onAttemptSlow(int tempId, quint64 seq);
     void onAttemptFinished(int tempId, quint64 seq, const QString &token, bool ok,
                            const QJsonObject &data, int status);
@@ -620,6 +700,10 @@ private:
     void sendNextQueued(const QString &token);
     void syncOutboxTimer();
     void reinsertOutboxTemps();
+    // Writes the outbox of the account signed in to disk (core/OutboxStore.h), or removes the file
+    // when it is empty. Called after every change of an entry and before every POST. Does nothing
+    // until restoreOutbox() has read that account's file.
+    void persistOutbox();
     // The newest / oldest SERVER id in the list, or 0 when only pending temps
     // (negative ids) are there. The poll cursor and the scroll-back cursor must
     // never be seeded from a temp.
@@ -632,6 +716,8 @@ private:
     QSet<QString> m_probing;                  // rooms with a history probe in flight
     QTimer m_outboxTimer;                     // 2 s tick while any entry is still active
     quint64 m_attemptCounter = 0;
+    QString m_outboxLoadedFor;                // the owner whose outbox file has been read (restoreOutbox)
+    QByteArray m_outboxSavedBytes;            // what the last write put on disk: an equal one is skipped
     int m_latestArrivedRow = 0;               // see latestArrivedRow()
     QVector<int> m_latestBatchIds;            // see latestBatchRows()
 

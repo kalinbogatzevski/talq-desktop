@@ -4,6 +4,7 @@
 
 #include <string>
 
+#include "AudioSinkDiscont.h"
 #include "LogRedaction.h"
 #include "LogSink.h"
 
@@ -31,6 +32,9 @@ inline void logFunction(GstDebugCategory *category, GstDebugLevel level, const g
                         const gchar *function, gint line, GObject *object,
                         GstDebugMessage *message, gpointer /*user_data*/)
 {
+    // Counts a playback sink's resync warnings (AudioSinkDiscont.h): they exist only as
+    // debug records, so this is the one place they can be seen.
+    talq::noteAudioSinkDebugRecord(category, level, object, message);
     gchar *raw = gst_debug_log_get_line(category, level, file, function, line, object, message);
     if (!raw) return;
     try {
@@ -52,6 +56,7 @@ inline bool install()
     if (file && *file) return false;
     gst_debug_remove_log_function(gst_debug_log_default);
     gst_debug_add_log_function(logFunction, nullptr, nullptr);
+    talq::audioSinkDiscontHookInstalled().store(true);
     return true;
 }
 

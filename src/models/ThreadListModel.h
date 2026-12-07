@@ -3,6 +3,7 @@
 #include <QVector>
 #include <QJsonArray>
 #include <QSet>
+#include <QHash>
 #include "core/ApiClient.h"
 #include "core/ChatSyncLogic.h"
 #include "core/MessageCache.h"
@@ -23,6 +24,12 @@ struct ThreadInfo {
     int lastReadMessageId = 0;
     int lastMessageId = 0;      // newest real message in the topic (what "read" means for it)
     bool lastIsOwn = false;     // server-only topics: that newest message is our own
+    // Where this topic's unread begins (TopicOpenPolicy.h): its oldest unread message, or its read
+    // floor + 1 when that may lie before the scanned window. 0 = nothing unread.
+    int firstUnreadId = 0;
+    // firstUnreadId is only the read floor + 1 (the topic's unread may begin anywhere after it), so it
+    // cannot decide which of several topics holds the oldest unread message.
+    bool firstUnreadEstimated = false;
     // Per-topic notification level (0 default / 1 all / 2 mentions / 3 never).
     // Talk keeps this per THREAD as well as per room, which is what lets a
     // busy conversation stay readable: follow the two topics that matter and
@@ -92,6 +99,10 @@ public:
     Q_INVOKABLE int colorForThread(int threadId) const;
     // Topic title by id; empty for an unknown id.
     Q_INVOKABLE QString titleForThread(int threadId) const;
+    // The topic this room should open on right after a click in the chat list, judged from the
+    // last scan (core/TopicOpenPolicy.h); 0 = stay in General. General counts as unread when it
+    // had unread at the moment the room was opened, or when that cannot be told.
+    int topicToOpenNow() const;
     // Per-topic notification level. This is the setting that makes a busy
     // conversation usable: follow the two topics that matter and mute the
     // rest, without muting the whole room. Server-side per thread; needs
@@ -142,6 +153,12 @@ signals:
     void loadingChanged();
     void countChanged();
     void hasTopicsChanged();
+    // A scan of room `token` answered (ok) or failed, after the list was rebuilt. Not for the
+    // cached list, which carries no unread counts.
+    void topicsScanned(const QString &token, bool ok);
+    // Every topic of `token` the list now holds (root id -> title), after each
+    // rebuild. The message model re-files a root it still holds as in no topic.
+    void topicsListed(const QString &token, const QHash<int, QString> &topics);
     // Emitted when deleteTopic() finishes: how many of the topic's messages were
     // deleted vs left behind (server permission/time limits).
     void topicDeleteFinished(int threadId, int deleted, int failed);
@@ -217,4 +234,10 @@ private:
     // Seeds a topic first seen by a LATER scan: its messages above this are new
     // to TalQ even if the room marker already moved past them.
     int m_lastScanNewestId = 0;
+    // General's read floor when this room was opened (the room marker or what General showed here,
+    // whichever is newer), -1 = not known. Taken at the switch: the General view marks itself seen
+    // as soon as it is on screen, and judged later it would always look read.
+    int m_generalFloorAtOpen = -1;
+    // Whether General had unread past that floor, by the last scan: 1 yes, 0 no, -1 cannot be told.
+    int m_generalUnreadAtOpen = -1;
 };

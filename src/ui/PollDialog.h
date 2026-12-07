@@ -12,6 +12,7 @@ class QLabel;
 class QLineEdit;
 class QVBoxLayout;
 class QPushButton;
+class QListWidget;
 
 /**
  * View a poll, vote in it, and see the result.
@@ -97,4 +98,21 @@ private:
     QAbstractButton    *m_hideResults = nullptr;
     QAbstractButton    *m_multiChoice = nullptr;
     QAbstractButton    *m_asDraft = nullptr;
+};
+
+/** Saved polls in one room, offered to moderators when Talk supports drafts. */
+class PollDraftsDialog : public QDialog
+{
+    Q_OBJECT
+public:
+    PollDraftsDialog(ApiClient *api, const QString &token, int threadId,
+                     QWidget *parent = nullptr);
+
+private:
+    ApiClient *m_api;
+    QString m_token;
+    int m_threadId;
+    QListWidget *m_list = nullptr;
+    QLabel *m_status = nullptr;
+    QPushButton *m_post = nullptr;
 };

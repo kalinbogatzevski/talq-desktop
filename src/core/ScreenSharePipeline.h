@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -197,6 +198,10 @@ private:
     // prefers WGC (m_wgcMonitor set) because DXGI Desktop Duplication fails on
     // hybrid-GPU laptops; it falls back to the d3d11 HMONITOR path otherwise.
     GstElement *m_wgcAppsrc  = nullptr;  // owned by the pipeline once bin-added
+    QTimer m_wgcRepeatTimer;             // keeps a still WGC capture feeding the encoder
+    std::mutex m_wgcFrameMutex;          // WGC callback thread vs. Qt repeat timer
+    GstBuffer *m_wgcLastFrame = nullptr; // ref of last frame, guarded by m_wgcFrameMutex
+    gint64 m_wgcLastPushUs = 0;          // monotonic time, guarded by m_wgcFrameMutex
     void       *m_wgcSession = nullptr;  // opaque talq_wgc_session*, NULL = none
     quintptr    m_wgcMonitor = 0;        // HMONITOR for a WGC MONITOR capture (0 = window/none)
     int         m_wgcW = 0, m_wgcH = 0;  // last pushed frame size (drives caps)

@@ -406,7 +406,7 @@ void AuthManager::fetchServerInfo()
         // config.signaling.mode (lib/Capabilities.php:329) and has done for
         // many versions; reading `signalingMode` matched nothing, fell into the
         // else-branch below and made every build report "Internal" — including
-        // the branded one, which is never anything but the HPB. That is
+        // a server that is never anything but the HPB. That is
         // log-only, but the HPB is exactly the subsystem we read logs to debug,
         // so it has been quietly misreporting the thing under investigation.
         // The old key stays as a fallback for servers old enough to send it.

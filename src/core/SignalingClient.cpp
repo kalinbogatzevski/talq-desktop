@@ -3,6 +3,7 @@
 #include "core/TalqLog.h"
 #include "core/ChatSyncLogic.h"
 #include "core/HpbPool.h"
+#include "core/HpbPoolPolicy.h"
 #include "core/WebSocketProxy.h"
 #include "core/SystemProxy.h"
 #include "core/MediaProxyPolicy.h"
@@ -291,6 +292,7 @@ void SignalingClient::onSettingsFetched(bool ok, const QJsonObject &data)
     }
 
     m_signalingUrl = data["server"].toString().trimmed();
+    m_serverAssignedHpbUrl = m_signalingUrl;
     // Server-provided HPB discovery (optional "servers" field -- see
     // m_discoveredHpbPool in the header). Absent on stock Nextcloud;
     // present when apps/spreed carries the additive server-side patch.
@@ -343,8 +345,8 @@ void SignalingClient::onSettingsFetched(bool ok, const QJsonObject &data)
 
     qDebug() << "Signaling: server at" << m_signalingUrl;
     // Automatic nearest-HPB selection: unless a server is pinned manually,
-    // probe the candidate pool (Nextcloud-assigned server + the branded
-    // build's or the organisation's regional pool) and connect to the
+    // probe the candidate pool (Nextcloud-assigned server + the
+    // organisation's regional pool) and connect to the
     // NEAREST reachable one — a short, stable WebSocket path is what
     // prevents the long-haul socket-death disconnects. Runs on every
     // (re)connect, so a dead HPB (fails the probe) is naturally skipped on
@@ -352,7 +354,7 @@ void SignalingClient::onSettingsFetched(bool ok, const QJsonObject &data)
     if (manualHpbPin()) {
         m_rehomeReturnUrl.clear();
         connectWebSocket();
-    } else if (!rehomeUrl.isEmpty()) {
+    } else if (!rehomeUrl.isEmpty() && hpbHostIsCandidate(rehomeUrl)) {
         // Idle re-home (switchHpbTo): the background probe chose this
         // server and its signaling answered a WebSocket handshake moments
         // ago. Probing again would only re-roll jitter against the server
@@ -380,16 +382,29 @@ bool SignalingClient::manualHpbPin() const
                 .value(QStringLiteral("Signaling/overrideServer")).toString().trimmed().isEmpty();
 }
 
+// By host: a re-home target has been through hpbBaseUrl() (no trailing "/" or
+// "/spreed"), while the candidates are the URLs as the server sent them.
+bool SignalingClient::hpbHostIsCandidate(const QString &url) const
+{
+    const QString host = hpbHostOf(url);
+    if (host.isEmpty()) return false;
+    for (const QString &candidate : hpbCandidateUrls())
+        if (hpbHostOf(candidate).compare(host, Qt::CaseInsensitive) == 0)
+            return true;
+    return false;
+}
+
 QStringList SignalingClient::hpbCandidateUrls() const
 {
     QStringList urls;
-    urls << m_signalingUrl;                               // Nextcloud baseline
-    urls << m_discoveredHpbPool;                          // server-discovered pool (both builds)
-    for (const char *const *p = TalQHpb::kPool; *p; ++p)  // branded static pool (empty on generic)
-        urls << QString::fromLatin1(*p);
-#ifndef TALQ_BRANDED
-    urls << TalQHpb::organisationPool(m_api ? m_api->serverUrl() : QString());  // organisation's pool
-#endif
+    QStringList serverPool;
+    if (!m_serverAssignedHpbUrl.isEmpty()) serverPool << m_serverAssignedHpbUrl;
+    serverPool << m_discoveredHpbPool;
+    const QStringList organisation = TalQHpb::organisationPool(m_api ? m_api->serverUrl() : QString());
+    if (!organisation.isEmpty())
+        urls << talq::allowedOrganisationHpbPool(serverPool, organisation);  // only nodes the server lists too
+    else
+        urls << m_signalingUrl << m_discoveredHpbPool;                         // Nextcloud baseline + discovered pool
 
     QStringList cands; QSet<QString> seen;
     for (const QString &u : urls) {
@@ -397,16 +412,24 @@ QStringList SignalingClient::hpbCandidateUrls() const
         if (h.isEmpty() || seen.contains(h)) continue;
         seen.insert(h); cands << u;
     }
+    if (cands != m_lastLoggedHpbPool) {
+        m_lastLoggedHpbPool = cands;
+        qInfo() << "Signaling: HPB candidate pool" << cands;
+    }
     return cands;
 }
 
-// Nearest-HPB selection on (re)connect: probe the pool, apply the shared rule
-// (talq::pickHpb, HpbRehomePolicy.h), connect. The Nextcloud-assigned server is
-// always a candidate AND the fail-safe fallback: if nothing answers we keep it
-// and connect anyway (never serverless).
+// Nearest-HPB selection on (re)connect: probe the allowed pool, apply the shared
+// rule (talq::pickHpb, HpbRehomePolicy.h), then connect. If nothing answers,
+// connect to an allowed candidate rather than retaining a now-excluded node.
 void SignalingClient::selectNearestHpbAndConnect()
 {
     const QStringList cands = hpbCandidateUrls();
+    bool currentAllowed = false;
+    for (const QString &candidate : cands)
+        currentAllowed |= hpbHostOf(candidate).compare(hpbHostOf(m_signalingUrl), Qt::CaseInsensitive) == 0;
+    if (!currentAllowed && !cands.isEmpty())
+        m_signalingUrl = cands.first();
     if (cands.size() <= 1) { connectWebSocket(); return; } // nothing to choose
 
     probeHpbPool(cands, [this](const QStringList &urls,
@@ -850,6 +873,12 @@ void SignalingClient::onTextMessage(const QString &msg)
             && errObj["message"].toString().contains(QLatin1String("request offer"),
                                                      Qt::CaseInsensitive)) {
             emit requestOfferRejected();
+        }
+        // #130 -- "Not allowed to publish." answers a publisher offer only.
+        if (code == QLatin1String("not_allowed")
+            && errObj["message"].toString().contains(QLatin1String("to publish"),
+                                                     Qt::CaseInsensitive)) {
+            emit publishOfferRejected();
         }
         if (m_resuming) {
             // Resume rejected (e.g. no_such_session -- the grace lapsed).

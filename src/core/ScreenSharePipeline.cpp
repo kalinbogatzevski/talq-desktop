@@ -132,6 +132,25 @@ ScreenSharePipeline::ScreenSharePipeline(QObject *parent)
     m_statsTimer.setInterval(500);
     connect(&m_statsTimer, &QTimer::timeout, this,
             &ScreenSharePipeline::pollOutboundRtp);
+
+    // WGC emits on screen damage, so a still image can leave the encoder idle.
+    // Repeat its most recent frame at 5 fps without waiting for another WGC
+    // callback. The timer only runs for WGC (window or monitor), not DXGI.
+    m_wgcRepeatTimer.setInterval(200);
+    connect(&m_wgcRepeatTimer, &QTimer::timeout, this, [this]() {
+        if (!m_wgcAppsrc || m_shuttingDown.load()) return;
+        std::lock_guard<std::mutex> lock(m_wgcFrameMutex);
+        if (!m_wgcLastFrame ||
+            g_get_monotonic_time() - m_wgcLastPushUs < 200000) return;
+        GstBuffer *copy = gst_buffer_copy(m_wgcLastFrame);
+        if (!copy) return;
+        // appsrc timestamps at push time; a saved frame's old timestamp must
+        // not make the duplicate late or reorder it behind a fresh callback.
+        GST_BUFFER_PTS(copy) = GST_CLOCK_TIME_NONE;
+        GST_BUFFER_DTS(copy) = GST_CLOCK_TIME_NONE;
+        gst_app_src_push_buffer(GST_APP_SRC(m_wgcAppsrc), copy);
+        m_wgcLastPushUs = g_get_monotonic_time();
+    });
 }
 
 GstPadProbeReturn ScreenSharePipeline::onCaptureBuffer(GstPad *, GstPadProbeInfo *,
@@ -834,6 +853,10 @@ bool ScreenSharePipeline::start(const QString &stunServer, const QList<TurnServe
     m_lastPacketsSent = 0;
     m_firstPacketsSent = 0;
     m_mediaFlowingEmitted = false;
+    if (m_wgcAppsrc) {
+        m_wgcRepeatTimer.start();
+        qInfo() << "ScreenSharePipeline: WGC still-frame repeat armed at 5 fps";
+    }
     m_startWatchdog.start();
     m_frameWatchdog.start();
     m_statsTimer.start();
@@ -882,6 +905,7 @@ void ScreenSharePipeline::stop()
 void ScreenSharePipeline::cleanup()
 {
     m_shuttingDown.store(true);
+    m_wgcRepeatTimer.stop();
 #ifdef Q_OS_WIN
     // Stop the WGC capture session BEFORE the pipeline goes to NULL. g_wgc_stop
     // blocks until the capture pool drains, so no onWgcFrame() callback can fire
@@ -891,6 +915,12 @@ void ScreenSharePipeline::cleanup()
     if (m_wgcSession) {
         if (g_wgc_stop) g_wgc_stop(m_wgcSession);
         m_wgcSession = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_wgcFrameMutex);
+        if (m_wgcLastFrame) gst_buffer_unref(m_wgcLastFrame);
+        m_wgcLastFrame = nullptr;
+        m_wgcLastPushUs = 0;
     }
     m_wgcAppsrc = nullptr;
     m_wgcMonitor = 0;
@@ -1011,6 +1041,7 @@ void ScreenSharePipeline::onWgcFrame(void *user, const unsigned char *bgra,
     // cleanup() nulls m_wgcAppsrc, so no callback runs past a live appsrc.
     GstElement *src = self->m_wgcAppsrc;
     if (!src || width <= 0 || height <= 0 || stride < width * 4) return;
+    std::lock_guard<std::mutex> lock(self->m_wgcFrameMutex);
 
     // (Re)negotiate appsrc caps on the first frame and whenever the captured
     // window changes size (WGC recreates its pool on resize). videoscale
@@ -1043,6 +1074,9 @@ void ScreenSharePipeline::onWgcFrame(void *user, const unsigned char *bgra,
             memcpy(mi.data + (gsize)y * rowBytes,
                    bgra   + (gsize)y * stride, rowBytes);
         gst_buffer_unmap(buf, &mi);
+        if (self->m_wgcLastFrame) gst_buffer_unref(self->m_wgcLastFrame);
+        self->m_wgcLastFrame = gst_buffer_ref(buf);
+        self->m_wgcLastPushUs = g_get_monotonic_time();
         gst_app_src_push_buffer(GST_APP_SRC(src), buf);  // takes ownership
     } else {
         gst_buffer_unref(buf);

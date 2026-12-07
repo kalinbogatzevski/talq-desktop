@@ -1,6 +1,3 @@
-#ifdef TALQ_BRANDED
-#include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
-#endif
 #include "UpdateChecker.h"
 #include "InstanceProfile.h"
 
@@ -27,7 +24,6 @@
 #include <QDebug>
 #include <QVector>
 
-#ifndef TALQ_BRANDED
 #include "core/Organisation.h"
 
 #include <QRandomGenerator>
@@ -91,7 +87,6 @@ QString assetBesideManifest(const QString &manifestUrl, const QString &fileName)
 }
 
 } // namespace
-#endif
 
 UpdateChecker::UpdateChecker(QNetworkAccessManager *nam, QObject *parent)
     : QObject(parent), m_nam(nam)
@@ -102,28 +97,23 @@ UpdateChecker::UpdateChecker(QNetworkAccessManager *nam, QObject *parent)
     // without restarting the app.
     m_pollTimer.setInterval(5 * 60 * 1000);
     connect(&m_pollTimer, &QTimer::timeout, this, &UpdateChecker::checkNow);
-#ifndef TALQ_BRANDED
     // After each poll: organisation mode draws its jitter again.
     connect(&m_pollTimer, &QTimer::timeout, this, &UpdateChecker::applyPollInterval);
     watchOrganisation();
-#endif
 }
 
 void UpdateChecker::start()
 {
     if (!TalQUpdates::kEnabled) return;   // updater compiled out
-    // A side-by-side test build never updates: an installer would taskkill every
-    // talq.exe, the real app next to it included (core/InstanceProfile.h).
+    // A side-by-side test build never updates (core/InstanceProfile.h).
     if (talq::profile::kSideBySide) return;
     if (!autoCheckEnabled()) return;
     // First check shortly after launch (the network stack and main window are
     // up by ~3 s; the manifest GET is a sub-1KB JSON on the network thread so
     // it never competes with the UI). Was 30 s, which felt unresponsive.
     QTimer::singleShot(3 * 1000, this, &UpdateChecker::checkNow);
-#ifndef TALQ_BRANDED
     watchOrganisation();
     applyPollInterval();
-#endif
     m_pollTimer.start();
 }
 
@@ -162,11 +152,9 @@ void UpdateChecker::checkNow()
     if (talq::profile::kSideBySide) return;   // see start()
     ++m_checkGen;   // supersede any in-flight async checksum continuation
     m_betaAttempt = betaChannelEnabled();
-#ifndef TALQ_BRANDED
     m_orgManifestUrl = organisationManifestUrl();
     if (!m_orgManifestUrl.isEmpty() && betaSiblingOf(m_orgManifestUrl).isEmpty())
         m_betaAttempt = false;   // no beta manifest beside this one
-#endif
     fetchManifest();
 }
 
@@ -194,11 +182,7 @@ void UpdateChecker::deferUpdate()
 
 QString UpdateChecker::brandKeyForThisBuild()
 {
-#ifdef TALQ_BRANDED
-    return QStringLiteral(TALQ_BRAND_UPDATE_CHANNEL);
-#else
     return QStringLiteral("generic");
-#endif
 }
 
 bool UpdateChecker::versionNewer(const QString &candidate, const QString &current)
@@ -211,39 +195,21 @@ bool UpdateChecker::versionNewer(const QString &candidate, const QString &curren
 void UpdateChecker::fetchManifest()
 {
     if (!m_nam) return;
-#ifndef TALQ_BRANDED
     if (!m_orgManifestUrl.isEmpty()) {
         fetchOrgManifest();
         return;
     }
-#endif
+    // GitHub: /releases/latest excludes prereleases & drafts; /releases
+    // returns ALL releases newest-first INCLUDING prereleases. Beta =
+    // the list endpoint, take the newest non-draft (see onManifestFetched).
     QNetworkRequest req;
-    if (TalQUpdates::kUseGithub) {
-        // GitHub: /releases/latest excludes prereleases & drafts; /releases
-        // returns ALL releases newest-first INCLUDING prereleases. Beta =
-        // the list endpoint, take the newest non-draft (see onManifestFetched).
-        QString api = QString::fromLatin1(TalQUpdates::kGithubApi);
-        if (m_betaAttempt)
-            api.replace(QStringLiteral("/releases/latest"),
-                        QStringLiteral("/releases?per_page=20"));
-        req.setUrl(QUrl(api));
-        req.setRawHeader("Accept", "application/vnd.github+json");
-        req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
-    } else {
-        // Branded channel: beta manifest is the talq-beta-latest.json
-        // sibling of the stable talq-latest.json. A missing one falls back
-        // to stable in onManifestFetched.
-        QString manifestUrl = QString::fromLatin1(TalQUpdates::kManifestUrl);
-        if (m_betaAttempt)
-            manifestUrl.replace(QStringLiteral("talq-latest.json"),
-                                QStringLiteral("talq-beta-latest.json"));
-        req.setUrl(QUrl(manifestUrl));
-        QString creds = QStringLiteral("%1:%2")
-                            .arg(QString::fromLatin1(TalQUpdates::kShareToken),
-                                 QString::fromLatin1(TalQUpdates::kSharePassword));
-        req.setRawHeader("Authorization",
-                         "Basic " + creds.toUtf8().toBase64());
-    }
+    QString api = QString::fromLatin1(TalQUpdates::kGithubApi);
+    if (m_betaAttempt)
+        api.replace(QStringLiteral("/releases/latest"),
+                    QStringLiteral("/releases?per_page=20"));
+    req.setUrl(QUrl(api));
+    req.setRawHeader("Accept", "application/vnd.github+json");
+    req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
     req.setTransferTimeout(30 * 1000);
 
     QNetworkReply *reply = m_nam->get(req);
@@ -275,7 +241,7 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
     QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
 
     QJsonObject root;
-    if (TalQUpdates::kUseGithub && m_betaAttempt && doc.isArray()) {
+    if (m_betaAttempt && doc.isArray()) {
         // GitHub /releases is newest-first; take the newest non-draft
         // (prereleases included — that is the beta).
         for (const QJsonValue &rv : doc.array()) {
@@ -298,58 +264,36 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
     }
 
     Manifest m;
-    QString checksumUrl;   // GitHub only; set below if a companion asset exists
-    if (TalQUpdates::kUseGithub) {
-        // GitHub Releases API response shape.
-        QString tag = root.value(QStringLiteral("tag_name")).toString();
-        if (tag.startsWith(QLatin1Char('v')) || tag.startsWith(QLatin1Char('V')))
-            tag.remove(0, 1);
-        m.version     = tag;
-        m.releaseDate = root.value(QStringLiteral("published_at")).toString();
-        m.notes       = root.value(QStringLiteral("body")).toString();
-        // The OSS release publishes the generic installer as
-        // TalQ-v<ver>-Setup.exe; pick that asset.
-        const QJsonArray assets = root.value(QStringLiteral("assets")).toArray();
+    QString checksumUrl;   // set below if a companion asset exists
+    // GitHub Releases API response shape.
+    QString tag = root.value(QStringLiteral("tag_name")).toString();
+    if (tag.startsWith(QLatin1Char('v')) || tag.startsWith(QLatin1Char('V')))
+        tag.remove(0, 1);
+    m.version     = tag;
+    m.releaseDate = root.value(QStringLiteral("published_at")).toString();
+    m.notes       = root.value(QStringLiteral("body")).toString();
+    // The release publishes the installer as TalQ-v<ver>-Setup.exe; pick
+    // that asset.
+    const QJsonArray assets = root.value(QStringLiteral("assets")).toArray();
+    for (const QJsonValue &av : assets) {
+        const QJsonObject a = av.toObject();
+        const QString name = a.value(QStringLiteral("name")).toString();
+        if (name.startsWith(QStringLiteral("TalQ-v"))
+            && name.endsWith(QStringLiteral("-Setup.exe"))) {
+            m.assetFilename = name;
+            m.assetUrl = a.value(QStringLiteral("browser_download_url")).toString();
+            break;
+        }
+    }
+    m.assetSha256.clear();   // GitHub exposes no per-asset digest field
+    if (!m.assetFilename.isEmpty()) {
+        const QString checksumName = m.assetFilename + QStringLiteral(".sha256");
         for (const QJsonValue &av : assets) {
             const QJsonObject a = av.toObject();
-            const QString name = a.value(QStringLiteral("name")).toString();
-            if (name.startsWith(QStringLiteral("TalQ-v"))
-                && name.endsWith(QStringLiteral("-Setup.exe"))) {
-                m.assetFilename = name;
-                m.assetUrl = a.value(QStringLiteral("browser_download_url")).toString();
+            if (a.value(QStringLiteral("name")).toString() == checksumName) {
+                checksumUrl = a.value(QStringLiteral("browser_download_url")).toString();
                 break;
             }
-        }
-        m.assetSha256.clear();   // GitHub exposes no per-asset digest field
-        if (!m.assetFilename.isEmpty()) {
-            const QString checksumName = m.assetFilename + QStringLiteral(".sha256");
-            for (const QJsonValue &av : assets) {
-                const QJsonObject a = av.toObject();
-                if (a.value(QStringLiteral("name")).toString() == checksumName) {
-                    checksumUrl = a.value(QStringLiteral("browser_download_url")).toString();
-                    break;
-                }
-            }
-        }
-    } else {
-        m.version     = root.value(QStringLiteral("version")).toString();
-        m.releaseDate = root.value(QStringLiteral("releaseDate")).toString();
-        m.notes       = root.value(QStringLiteral("notes")).toString();
-
-        QString brand = brandKeyForThisBuild();
-        const QString asset = root.value(QStringLiteral("assets")).toObject()
-                                  .value(brand).toString();
-        m.assetSha256   = root.value(QStringLiteral("sha256")).toObject()
-                              .value(brand).toString();
-        // An asset is a file name on the update share, or a full https:// URL
-        // (the public release of the unified app, which a branded install moves
-        // to). For a URL the file name is its last path segment.
-        if (asset.startsWith(QLatin1String("https://"))) {
-            m.assetUrl      = asset;
-            m.assetFilename = QUrl(asset).fileName();
-        } else if (!asset.isEmpty()) {
-            m.assetFilename = asset;
-            m.assetUrl      = QString::fromLatin1(TalQUpdates::kAssetBaseUrl) + asset;
         }
     }
 
@@ -364,7 +308,7 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
     // can tell at a glance what they're about to install.
     m.prerelease = m_betaAttempt
                 || root.value(QStringLiteral("prerelease")).toBool();
-    // #31 — forced-downgrade pin (branded manifest only; GitHub has no such field).
+    // #31 — forced-downgrade pin (an organisation manifest only; GitHub has no such field).
     m.pin = root.value(QStringLiteral("pin")).toBool();
 
     if (!checksumUrl.isEmpty())
@@ -373,7 +317,6 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
         finalizeManifest(m);
 }
 
-#ifndef TALQ_BRANDED
 QString UpdateChecker::organisationManifestUrl()
 {
     const Organisation *o = Organisation::instance();
@@ -428,14 +371,14 @@ void UpdateChecker::fetchOrgManifest()
     });
 }
 
-// The branded manifest's shape: {version, releaseDate, notes, assets{generic}, sha256{generic}, pin}.
+// The organisation manifest's shape: {version, releaseDate, notes, assets{generic}, sha256{generic}, pin}.
 void UpdateChecker::onOrgManifestFetched(QNetworkReply *reply, const QString &url, quint64 gen)
 {
     reply->deleteLater();
     if (gen != m_checkGen)
         return;   // a newer check (another organisation, the beta switch) supersedes this one
 
-    // As on the branded channel: a beta manifest that fails in any way falls back to stable once.
+    // As on GitHub: a beta manifest that fails in any way falls back to stable once.
     auto tryStableFallback = [this]() -> bool {
         if (!m_betaAttempt) return false;
         qInfo() << "UpdateChecker: beta channel unavailable — using stable";
@@ -495,7 +438,6 @@ void UpdateChecker::onOrgManifestFetched(QNetworkReply *reply, const QString &ur
     m.pin = root.value(QStringLiteral("pin")).toBool();
     finalizeManifest(m);
 }
-#endif
 
 void UpdateChecker::fetchChecksumThenFinalize(Manifest m, const QString &checksumUrl)
 {
@@ -593,7 +535,7 @@ void UpdateChecker::startDownload()
     // generic name if the manifest doesn't carry one, or carries one that is
     // not exactly an installer's name (InstallerSweep.h): it becomes a path.
     const QString assetName = QString::fromStdString(talq::installerDownloadName(
-        m_lastManifest.assetFilename.toStdString(), installerChannel()));
+        m_lastManifest.assetFilename.toStdString()));
     if (assetName != m_lastManifest.assetFilename)
         qWarning() << "UpdateChecker: asset name" << m_lastManifest.assetFilename
                    << "is not an installer name; saving it as" << assetName;
@@ -643,21 +585,7 @@ void UpdateChecker::startDownload()
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
-#ifndef TALQ_BRANDED
     withoutCredentials(req);
-#endif
-    // The update share's credentials go to the update share only, never to a
-    // host a manifest names in a full asset URL.
-    if (!TalQUpdates::kUseGithub
-        && QUrl(m_lastManifest.assetUrl).host().compare(
-               QUrl(QString::fromLatin1(TalQUpdates::kManifestUrl)).host(),
-               Qt::CaseInsensitive) == 0) {
-        QString creds = QStringLiteral("%1:%2")
-                            .arg(QString::fromLatin1(TalQUpdates::kShareToken),
-                                 QString::fromLatin1(TalQUpdates::kSharePassword));
-        req.setRawHeader("Authorization",
-                         "Basic " + creds.toUtf8().toBase64());
-    }
     req.setTransferTimeout(10 * 60 * 1000);
 
     QNetworkReply *reply = m_nam->get(req);
@@ -675,13 +603,6 @@ void UpdateChecker::startDownload()
     });
 }
 
-std::string UpdateChecker::installerChannel()
-{
-    // A branded installer is "<channel>-TalQ-v<ver>-Setup.exe"; the generic one has no prefix.
-    const QString key = brandKeyForThisBuild();
-    return key == QLatin1String("generic") ? std::string() : key.toStdString();
-}
-
 void UpdateChecker::sweepSpentInstallers(const QString &waitingInstaller)
 {
     // %TEMP% is shared with the installed app, whose waiting installer this could remove.
@@ -690,7 +611,7 @@ void UpdateChecker::sweepSpentInstallers(const QString &waitingInstaller)
     // what readyToLaunch handed out: kept, as is the one an install is waiting on.
     const talq::InstallerSweepResult r = talq::sweepSpentInstallers(
         QStandardPaths::writableLocation(QStandardPaths::TempLocation),
-        std::string(TALQ_VERSION), installerChannel(), {m_downloadPath, waitingInstaller});
+        std::string(TALQ_VERSION), {m_downloadPath, waitingInstaller});
     if (r.removed || r.failed)
         qInfo().noquote() << "UpdateChecker: removed" << r.removed
                           << "installer(s) of this version or older,"

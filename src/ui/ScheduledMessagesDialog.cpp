@@ -80,7 +80,18 @@ void ScheduledMessagesDialog::reload()
 
     m_api->getArray("apps/spreed/api/v1/chat/" + m_token + "/schedule",
         [this](bool ok, const QJsonArray &items, int) {
-            if (!ok || items.isEmpty()) { renderEmpty(); return; }
+            if (!ok) {
+                // Not "No scheduled messages": the list could not be read, and an empty list
+                // would say the scheduled messages are gone.
+                m_list->hide();
+                m_empty->hide();
+                if (auto *status = findChild<QLabel *>(QStringLiteral("status"))) {
+                    status->setText(tr("Couldn't load the scheduled messages."));
+                    status->show();
+                }
+                return;
+            }
+            if (items.isEmpty()) { renderEmpty(); return; }
             renderItems(items);
         });
 }

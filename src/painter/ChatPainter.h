@@ -14,6 +14,7 @@
 #include "core/ReactionWhoLogic.h"
 #include "painter/JumpToBottomLogic.h"
 #include "painter/CodeCopyLogic.h"
+#include "painter/CodeScrollLogic.h"
 #include "painter/ClickFocusGuard.h"
 
 class AudioPlayer;
@@ -327,12 +328,48 @@ private:
     QString codeBlockText(const MessageLayout &ml, int blockIndex) const;
     void copyCodeBlock(int messageId, int blockIndex);
 
+    // ── Code-block sideways scroll (geometry and rules: painter/CodeScrollLogic.h) ──
+    // A top-level code block wider than its panel is laid out unwrapped
+    // (talq::createBodyDoc) and scrolled sideways inside the panel, so columns
+    // survive. Like the chips, a row's scrolling blocks are recomputed from the
+    // live body document on every call and never stored in the cached
+    // MessageLayout; the OFFSET is view state, kept in m_codeScrollX by
+    // (message id, block ordinal) and clamped on every read. Paint, hit-test,
+    // the wheel and the scrollbar drag all go through codeScrollsFor.
+    struct CodeScroll {
+        int blockIndex = 0;          // ordinal among the message's code blocks (the chip's numbering)
+        int blockPosition = 0;       // QTextBlock::position() in bodyDoc
+        QRectF panel;                // the VISIBLE panel, canvas-absolute
+        qreal maxOffset = 0;         // how far it can scroll (always > 0 here)
+        qreal offset = 0;            // the view's offset, clamped
+        talq::CodeScrollBar bar;     // canvas-absolute (add -m_scrollY to paint)
+    };
+    QVector<CodeScroll> codeScrollsFor(const MessageLayout &ml) const;
+    // The scrolling block whose panel, or the strip under it, is under a canvas point.
+    bool codeScrollAt(const MessageLayout &ml, const QPointF &canvasPos,
+                      CodeScroll *out = nullptr) const;
+    // The scrolling block (message id, ordinal) in the current layouts, by id:
+    // m_layouts may have been rebuilt since a press.
+    bool findCodeScroll(int messageId, int blockIndex, CodeScroll *out) const;
+    void setCodeScroll(int messageId, const CodeScroll &s, qreal offset);
+    void beginCodeBarDrag(int messageId, int blockIndex, qreal x);
+    // A canvas point in the body document's own coordinates, with the sideways
+    // offset added over a scrolled block. False for a point beside a scrolled
+    // panel (over lines it hides) unless clampToPanel holds it at the edge.
+    bool bodyDocPoint(const MessageLayout &ml, const QPointF &canvasPos,
+                      bool clampToPanel, QPointF *docPos) const;
+    void paintCodeScrollBars(QPainter *p, const MessageLayout &ml,
+                             const QVector<CodeScroll> &scrolls, qreal offsetY);
+
     // ── Painting helpers ──
     void paintDateSep(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void paintUnreadSep(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void paintSystemMessage(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void paintOwnMessage(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void paintOtherMessage(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    // The body text, its selection highlight and its emoji: ONE copy for both
+    // message painters (they used to carry it twice, verbatim).
+    void paintMessageBody(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void paintReplyQuote(QPainter *p, const MessageLayout &ml, qreal offsetY);
     // Poll card. Non-interactive by design - the dialog does the voting.
     void paintPollCard(QPainter *p, const MessageLayout &ml, qreal offsetY);
@@ -425,6 +462,12 @@ private:
     CodeChipKey m_chipPressed;        // a left press landed on this chip, not yet released
     CodeChipKey m_chipCopied;         // shows the tick until m_chipCopiedTimer fires
     class QTimer *m_chipCopiedTimer = nullptr;
+    // Code-block sideways scroll: the offset of each block that has been moved,
+    // (message id, block ordinal) -> px. View state; pruned with the messages.
+    QHash<QPair<int, int>, qreal> m_codeScrollX;
+    CodeChipKey m_codeBarHover;       // the scrollbar under the pointer (same key shape as a chip's)
+    CodeChipKey m_codeBarDrag;        // a left press landed on this scrollbar, not yet released
+    qreal m_codeBarGrab = 0;          // where along the thumb the drag holds it
     qreal m_contentHeight = 0;
     int m_hoveredIndex = -1;
 

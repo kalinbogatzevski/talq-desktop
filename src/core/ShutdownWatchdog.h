@@ -21,11 +21,45 @@
 #include <chrono>
 #include <cstdlib>
 #include <QtGlobal>
+#include <QApplication>
+#include <QStringList>
+#include <QThread>
+#include <QTimer>
+#include <QWidget>
 #include "TalqLog.h"
 
 namespace talq {
 
 inline std::atomic<bool> g_shutdownWatchdogArmed{false};
+
+// Set once aboutToQuit has fired, i.e. quit() really propagated.
+inline std::atomic<bool> g_aboutToQuitSeen{false};
+
+// quit() is a REQUEST: Qt asks every top-level window to close, and one whose
+// closeEvent() ignores the close (close-to-tray, a call window during a call)
+// cancels the quit, so aboutToQuit never comes. A short while after the request,
+// if aboutToQuit has still not fired, name what is keeping the event loop going.
+// (If this line is missing while the grace window then elapses, the GUI thread
+// itself is blocked.)
+inline void logShutdownStall()
+{
+    if (g_aboutToQuitSeen.load())
+        return;
+    QStringList open;
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (w->isVisible() || w->isMinimized())
+            open << QStringLiteral("%1%2").arg(QLatin1String(w->metaObject()->className()),
+                                               w->isMinimized() ? QStringLiteral(" (minimized)")
+                                                                : QString());
+    }
+    const QWidget *modal = QApplication::activeModalWidget();
+    qWarning().noquote() << "[SHUTDOWN] 2 s after the quit request aboutToQuit has not fired; open windows:"
+                         << (open.isEmpty() ? QStringLiteral("none") : open.join(QStringLiteral(", ")))
+                         << "; modal:"
+                         << (modal ? QString::fromLatin1(modal->metaObject()->className())
+                                   : QStringLiteral("none"));
+    TalqLog::syncToDisk();
+}
 
 // Idempotent — first caller wins, later calls are no-ops.
 inline void armShutdownWatchdog(int graceSeconds = 6)
@@ -36,6 +70,8 @@ inline void armShutdownWatchdog(int graceSeconds = 6)
     qWarning() << "[SHUTDOWN] quit requested — force-exit watchdog armed ("
                << graceSeconds << "s grace)";
     TalqLog::syncToDisk();
+    if (QCoreApplication::instance() && QThread::currentThread() == QCoreApplication::instance()->thread())
+        QTimer::singleShot(2000, QCoreApplication::instance(), []() { logShutdownStall(); });
     std::thread([graceSeconds]() {
         std::this_thread::sleep_for(std::chrono::seconds(graceSeconds));
         qWarning() << "[SHUTDOWN] grace window elapsed — force-exiting "

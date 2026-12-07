@@ -5,14 +5,14 @@
 ; replaces the old separate "Update" installer — one .exe, both modes.
 AppId={{B7E2A6F4-3D14-4F2A-9B5E-0A1C8F4E2D31}}
 AppName=TalQ
-AppVersion=1.0.13
+AppVersion=1.0.14
 AppPublisher=TalQ
 AppPublisherURL=https://github.com/kalinbogatzevski/talq-desktop
 DefaultDirName={localappdata}\Programs\TalQ
 PrivilegesRequired=lowest
 DefaultGroupName=TalQ
 OutputDir=..\dist
-OutputBaseFilename=TalQ-v1.0.13-Setup
+OutputBaseFilename=TalQ-v1.0.14-Setup
 SetupIconFile=..\resources\talq.ico
 UninstallDisplayIcon={app}\talq.exe
 WizardImageFile=..\resources\talq-wizard.bmp
@@ -77,7 +77,7 @@ Name: "autostart"; Description: "Start TalQ when Windows starts"; GroupDescripti
 ; the silent update abort ("marked read-only"); nothing of ours should be read-only.
 
 [Files]
-Source: "..\dist\TalQ-v1.0.13-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
+Source: "..\dist\TalQ-v1.0.14-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
 
 [Icons]
 Name: "{group}\TalQ"; Filename: "{app}\talq.exe"; Tasks: startmenuicon

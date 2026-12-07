@@ -4,6 +4,7 @@
 #include "core/AvatarFetchPolicy.h"
 #include "core/SignalingClient.h"
 #include "core/ShiftStatusService.h"
+#include "painter/ShiftColor.h"
 #include "core/ConversationKind.h"
 #include "core/Talk25Rooms.h"
 #include "core/TooltipText.h"
@@ -1390,7 +1391,8 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     // Off-shift also dims the avatar. The marker says which state it is; the
     // dimming is what makes a row recede when you are scanning for someone to
     // ask right now.
-    const bool dimForOffShift = (shiftState == talq::ShiftState::OffShift);
+    const bool dimForOffShift = (shiftState == talq::ShiftState::OffShift
+                                || shiftState == talq::ShiftState::OutOfOffice);   // not working either
     if (dimForOffShift)
         p->setOpacity(0.55);
     paintAvatar(p, cl, avatarRect);
@@ -1398,13 +1400,8 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
         p->setOpacity(1.0);
 
     if (talq::shiftStateIsDrawable(shiftState)) {
-        QColor shiftColor;
-        switch (shiftState) {
-        case talq::ShiftState::OnShift:  shiftColor = m_theme.online;    break;
-        case talq::ShiftState::OnBreak:  shiftColor = m_theme.amber;     break;
-        case talq::ShiftState::OffShift: shiftColor = m_theme.textMuted; break;
-        case talq::ShiftState::Unknown:  break;
-        }
+        // One mapping for every surface (painter/ShiftColor.h); out of office is the light blue.
+        const QColor shiftColor = shiftStateColor(m_theme, shiftState);
         const qreal s = StatusDotSize;
         const qreal x = avatarRect.left() - 1;
         const qreal y = avatarRect.bottom() - s + 1;

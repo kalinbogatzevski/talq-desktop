@@ -77,6 +77,9 @@ public slots:
     // back (call from window activation / local input). No-op unless WE
     // auto-flipped to Away; never touches a user-chosen status.
     void tryRestoreFromAutoAway();
+    void setSessionLocked(bool locked);
+    void setRemoteSessionDisconnected(bool disconnected);
+    void setCallActive(bool active);
 
     // Poll the authoritative (per-user, server-side) status so a change made on
     // ANOTHER TalQ/Talk instance of the same account propagates here, then —
@@ -87,7 +90,7 @@ public slots:
     // poll and window activation (both false).
     void refreshFromServer(bool keepAliveOnline);
     // Tell the server we are here (status "online", or "away" while TalQ holds
-    // an auto-Away / the session is locked) via the user_status heartbeat.
+    // its own auto-Away) via the user_status heartbeat.
     void sendPresenceHeartbeat();
     // Write the auto-Away marker to disk when it changes.
     void persistAutoAway(bool on);
@@ -158,17 +161,12 @@ private:
     QTimer m_statusPoll;
     bool   m_statusPollInFlight = false;
 
-    // ---- Auto-away on Windows idle / lock / sleep ----
+    // ---- Auto-away on Windows idle, lock, screensaver and remote disconnect ----
     //
-    // Polls GetLastInputInfo every 30 s. When idle > threshold AND the
-    // user is currently Online (not user-set Away/Dnd/Invisible), flip
-    // to Away and remember the auto-flip. On the next input, restore
-    // to Online if the away was auto-set.
+    // Polls GetLastInputInfo and the screensaver every 30 s. Session changes
+    // arrive through MainWindow's native event handler. Only an Online status
+    // may be changed automatically, and only our own Away may be restored.
     //
-    // NOTE: lock / unlock / sleep / resume are currently handled best-effort by
-    // the 30 s GetLastInputInfo poll above — WTSRegisterSessionNotification is
-    // NOT yet wired (onSessionLocked/onSessionUnlocked are defined but never
-    // connected), so m_sessionLocked stays false at runtime. Follow-up.
     QTimer m_idlePoll;
     bool   m_autoAwayActive = false;   // true while we hold an auto-flipped Away
     // m_autoAwayActive, as last written to disk. TalQ's auto-Away is written to
@@ -177,6 +175,9 @@ private:
     // TalQ that quit while idle left the user showing Away for good.
     bool   m_autoAwayPersisted = false;
     bool   m_sessionLocked  = false;
+    bool   m_remoteDisconnected = false;
+    bool   m_screenSaverRunning = false;
+    bool   m_callActive = false;
     bool   m_inIdleTick     = false;   // reentrancy guard (nested event loops)
 public:
     // Idle threshold in milliseconds. 5 min matches upstream NC Talk web.
@@ -185,9 +186,6 @@ public:
 private:
     // Per-tick: read GetLastInputInfo, decide flip / restore.
     void onIdleTick();
-    // Intended to be driven by WTSRegisterSessionNotification (Windows) to flip
-    // Away immediately on lock and restore on unlock. NOT yet connected — see
-    // the m_idlePoll note above; today lock/unlock is covered by the idle poll.
-    void onSessionLocked();
-    void onSessionUnlocked();
+    void setAutomaticAway(const char *reason);
+    bool sessionUnavailable() const;
 };

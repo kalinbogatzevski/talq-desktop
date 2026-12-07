@@ -93,19 +93,6 @@ UserStatusManager::UserStatusManager(ApiClient *api, AuthManager *auth, QObject 
     m_idlePoll.setInterval(30000);
     connect(&m_idlePoll, &QTimer::timeout, this, &UserStatusManager::onIdleTick);
 
-#ifdef Q_OS_WIN
-    // Listen for session lock / sleep transitions so we react immediately
-    // (no 30 s tick wait). Qt's QSessionManager doesn't fire for Windows
-    // workstation lock - that's a WTS notification only delivered via
-    // window messages. The QGuiApplication-level signals we DO have:
-    // applicationStateChanged (focus + visibility) is too noisy for this,
-    // and commitDataRequest fires only on shutdown. So on Windows we
-    // additionally poll Qt's PowerNotification via QGuiApplication; for
-    // a richer signal a separate native event filter would be needed,
-    // tracked as a follow-up. For now: rely on the 30 s idle poll and
-    // catch sleep/resume via the same poll's "GetLastInputInfo returned
-    // a value older than 30 s" path.
-#endif
 }
 
 QString UserStatusManager::statusKey(Status s)
@@ -188,6 +175,9 @@ void UserStatusManager::onLoggedOut()
     m_idlePoll.stop();
     m_autoAwayActive = false;
     m_sessionLocked  = false;
+    m_remoteDisconnected = false;
+    m_screenSaverRunning = false;
+    m_callActive = false;
     m_inIdleTick     = false;
     // Logged out: the status is unknown again, and the next account must not
     // inherit this one's Do Not Disturb. Cleared BEFORE statusChanged below, so
@@ -223,6 +213,9 @@ void UserStatusManager::onIdleTick()
     if (m_status != Status::Online && !m_autoAwayActive) return;
 
 #ifdef Q_OS_WIN
+    BOOL screenSaver = FALSE;
+    if (SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &screenSaver, 0))
+        m_screenSaverRunning = screenSaver != FALSE;
     LASTINPUTINFO lii{};
     lii.cbSize = sizeof(lii);
     if (!GetLastInputInfo(&lii)) return;
@@ -236,43 +229,12 @@ void UserStatusManager::onIdleTick()
 #endif
 
 #ifdef Q_OS_WIN
-    if (!m_autoAwayActive && idleMs >= kIdleAwayThresholdMs
-        && m_status == Status::Online) {
-        // Flip up to Away. We hardcode the restore-target to Online
-        // (the only currently-writeable pre-state); a forward-defensive
-        // m_preAutoStatus member was over-engineered and removed per
-        // PR-review feedback.
-        // Optimistic UI update + server-driven rollback. setStatusType
-        // already established the pattern; mirror it here so a 401/5xx
-        // doesn't leave local state showing Away while the server is
-        // still Online.
-        const Status priorStatus = m_status;
-        const bool   priorAuto   = m_autoAwayActive;
-        // TalQ's own write counts as a local change: a status poll that was
-        // already in flight must not apply its older "Online" over this flip and
-        // strand us in a half-undone Away (see doRefresh's 10 s grace).
-        m_lastUserChangeMs = QDateTime::currentMSecsSinceEpoch();
-        m_status         = Status::Away;
-        m_autoAwayActive = true;
-        emit statusChanged();
-        qInfo() << "UserStatusManager: idle" << idleMs / 1000 << "s -> auto-Away";
-
-        QJsonObject body;
-        body["statusType"] = "away";
-        m_api->put(statusPath(QStringLiteral("/status")), body,
-                   [this, priorStatus, priorAuto](bool ok, const QJsonObject &, int) {
-            if (!ok) {
-                m_status         = priorStatus;
-                m_autoAwayActive = priorAuto;
-                emit statusChanged();
-                qWarning() << "UserStatusManager: auto-Away PUT failed, "
-                              "reverting local state";
-                return;
-            }
-            persistAutoAway(true);
-        });
+    if (!m_autoAwayActive && (idleMs >= kIdleAwayThresholdMs || sessionUnavailable())) {
+        setAutomaticAway(m_screenSaverRunning ? "screensaver" :
+                         m_sessionLocked ? "session locked" :
+                         m_remoteDisconnected ? "remote session disconnected" : "idle");
     } else if (m_autoAwayActive && idleMs < kIdleAwayThresholdMs
-               && !m_sessionLocked) {
+               && !sessionUnavailable()) {
         // OS-wide idle dropped below threshold — the user is back. (bug 13:
         // this is also reached IMMEDIATELY via tryRestoreFromAutoAway() on
         // TalQ window activation / local input, so the restore no longer waits
@@ -290,34 +252,29 @@ void UserStatusManager::tryRestoreFromAutoAway()
     // m_autoAwayActive (setStatusType clears it), so this never overrides an
     // intentional status. Cross-platform: the caller's activity is the
     // "user is back" signal, so no OS idle query is needed here.
-    if (m_sessionLocked) return;
+    if (sessionUnavailable() || m_callActive) return;
+    // Talk's own "in a call" status (messageId "call") is on top of ours for the
+    // moment; Talk puts the earlier status back when the call ends, so keep the
+    // marker and decide then.
+    if (m_messageId == QLatin1String("call")) return;
     // Only an Away can be restored. If the status has moved on without us -- most
     // importantly Do Not Disturb set on another device while TalQ held its
     // auto-Away -- the marker is stale, and writing Online here would silently
     // end the user's DND on every device. Drop the marker and leave the status.
-    if (m_status != Status::Away) {
+    if (m_status != Status::Away || !m_messageId.isEmpty() || !m_message.isEmpty()) {
         if (m_autoAwayActive) {
             m_autoAwayActive = false;
             persistAutoAway(false);
         }
         return;
     }
-    // bug 13 (broadened) — restore on activity for ANY *automatic* Away, not
-    // just one WE set: either m_autoAwayActive (TalQ flipped it) OR the status
-    // is Away and NOT user-defined (the server's presence-based auto-away, or
-    // another device's auto-away). A user-chosen Away/DND/Invisible has
-    // statusIsUserDefined=true and is never touched.
-    const bool autoAway = m_autoAwayActive
-                       || (m_status == Status::Away && !m_userDefined);
+    // Restore only the Away this client set. Another device's automatic Away
+    // does not belong to this marker.
+    const bool autoAway = m_autoAwayActive;
     if (!autoAway)
         return;   // no-op (the common case) — log NOTHING: this runs on every
                   // mouse/key/wheel input, so the old unconditional [BUG13]
                   // trace flooded the debug log (2026-06-04).
-    if (TalqLog::g_verbose)
-        qInfo().nospace() << "[BUG13] tryRestore RESTORING auto-Away -> Online "
-                          << "(status=" << static_cast<int>(m_status)
-                          << " autoFlag=" << m_autoAwayActive
-                          << " userDefined=" << m_userDefined << ")";
     const Status priorStatus = m_status;
     // Same as the auto-Away flip: our own write must not be undone by a status
     // read that left before it landed.
@@ -325,7 +282,7 @@ void UserStatusManager::tryRestoreFromAutoAway()
     m_status         = Status::Online;
     m_autoAwayActive = false;
     emit statusChanged();
-    qInfo() << "UserStatusManager: user active again — restoring to Online";
+    qInfo() << "[STATUS] auto-Away -> Online";
 
     QJsonObject body;
     body["statusType"] = "online";
@@ -339,25 +296,29 @@ void UserStatusManager::tryRestoreFromAutoAway()
                           "reverting local state, will retry on next activity/tick";
             return;
         }
-        persistAutoAway(false);
+        persistAutoAway(m_autoAwayActive);
     });
 }
 
-void UserStatusManager::onSessionLocked()
+bool UserStatusManager::sessionUnavailable() const
 {
-    // NOT wired to a Qt signal in 0.39.7 - declared for the WTS
-    // notification follow-up. The 30 s idle poll covers lock/sleep
-    // best-effort via GetLastInputInfo's natural climb (no input ->
-    // idle rises -> auto-Away). Listed in the changelog as a known
-    // gap to be filled by a native event filter in a later beta.
-    m_sessionLocked = true;
-    if (m_status != Status::Online) return;
+    return m_sessionLocked || m_remoteDisconnected || m_screenSaverRunning;
+}
+
+void UserStatusManager::setAutomaticAway(const char *reason)
+{
+    // Only a plain Online: a status message counts as a status the user chose
+    // (Talk's "call" one included), and it is the same rule the restore uses, so
+    // an Away set here can always be undone.
+    if (m_callActive || !m_messageId.isEmpty() || !m_message.isEmpty()
+        || m_autoAwayActive || m_status != Status::Online) return;
     const Status priorStatus = m_status;
     const bool   priorAuto   = m_autoAwayActive;
     m_lastUserChangeMs = QDateTime::currentMSecsSinceEpoch();   // our own write: see onIdleTick
     m_status         = Status::Away;
     m_autoAwayActive = true;
     emit statusChanged();
+    qInfo() << "[STATUS] auto-Away:" << reason;
     QJsonObject body;
     body["statusType"] = "away";
     m_api->put(statusPath(QStringLiteral("/status")), body,
@@ -366,18 +327,30 @@ void UserStatusManager::onSessionLocked()
             m_status         = priorStatus;
             m_autoAwayActive = priorAuto;
             emit statusChanged();
+            qWarning() << "[STATUS] auto-Away update failed";
             return;
         }
-        persistAutoAway(true);
+        persistAutoAway(m_autoAwayActive);
     });
 }
 
-void UserStatusManager::onSessionUnlocked()
+void UserStatusManager::setSessionLocked(bool locked)
 {
-    m_sessionLocked = false;
-    // bug 13 — restore immediately on unlock instead of waiting for the next
-    // idle tick (unlocking IS "the user is back").
-    tryRestoreFromAutoAway();
+    m_sessionLocked = locked;
+    if (locked) setAutomaticAway("session locked");
+    else if (!sessionUnavailable()) tryRestoreFromAutoAway();
+}
+
+void UserStatusManager::setRemoteSessionDisconnected(bool disconnected)
+{
+    m_remoteDisconnected = disconnected;
+    if (disconnected) setAutomaticAway("remote session disconnected");
+    else if (!sessionUnavailable()) tryRestoreFromAutoAway();
+}
+
+void UserStatusManager::setCallActive(bool active)
+{
+    m_callActive = active;
 }
 
 void UserStatusManager::fetchPredefined()
@@ -492,7 +465,9 @@ void UserStatusManager::sendPresenceHeartbeat()
         && m_status != Status::Offline)
         return;
     QJsonObject body;
-    body["status"] = (m_autoAwayActive || m_sessionLocked) ? "away" : "online";
+    // "away" only while TalQ holds its own Away: a locked session with a status
+    // the user chose, or during a call, must not change the status.
+    body["status"] = m_autoAwayActive ? "away" : "online";
     m_api->put(kHeartbeat, body, [this](bool ok, const QJsonObject &d, int) {
         // 204 = nothing changed; 200 carries the resulting status.
         if (!ok || !d.contains(QStringLiteral("status")))
@@ -684,6 +659,8 @@ void UserStatusManager::setStatusType(Status s)
 
 void UserStatusManager::setPredefined(const QString &messageId, qint64 clearAt)
 {
+    m_autoAwayActive = false;
+    persistAutoAway(false);
     takeSnapshot();
     m_lastUserChangeMs = QDateTime::currentMSecsSinceEpoch();
     m_messageId = messageId;
@@ -706,6 +683,8 @@ void UserStatusManager::setPredefined(const QString &messageId, qint64 clearAt)
 
 void UserStatusManager::setCustom(const QString &icon, const QString &text, qint64 clearAt)
 {
+    m_autoAwayActive = false;
+    persistAutoAway(false);
     takeSnapshot();
     m_lastUserChangeMs = QDateTime::currentMSecsSinceEpoch();
     m_icon = icon;

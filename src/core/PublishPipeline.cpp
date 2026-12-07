@@ -136,6 +136,17 @@ PublishPipeline::PublishPipeline(QObject *parent)
     m_farRefWatchdog.setInterval(1000);
     connect(&m_farRefWatchdog, &QTimer::timeout, this, [this]() { onFarRefWatchdogTick(); });
 
+    // [AUDDEV]: one line per burst of default-endpoint changes (Windows reports each change
+    // once per role, console / multimedia / communications, within milliseconds).
+    m_audDevDebounce.setSingleShot(true);
+    m_audDevDebounce.setInterval(750);
+    connect(&m_audDevDebounce, &QTimer::timeout, this, [this]() {
+        const QString what = m_audDevChanges.join(QLatin1Char(','));
+        m_audDevChanges.clear();
+        if (m_shuttingDown.load() || !m_pipeline) return;
+        logAudioDevicesAsync(QStringLiteral("default device changed (%1)").arg(what));
+    });
+
     // 1.0.7 -- watches an in-place microphone switch (switchMicrophoneInPlace) until it is
     // confirmed or has failed; idle otherwise (its limits: the kMicSwitch* constants).
     m_micSwitchWatch.setSingleShot(false);
@@ -1675,6 +1686,18 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
     armFarRefWatchdog();
     armAlignController();
 
+    // [AUDDEV] (diagnosis only): what this publisher's audio elements were given and what
+    // Windows calls the default endpoints now, and again whenever a default changes.
+    logAudioDevicesAsync(QStringLiteral("publisher built"));
+    if (!m_audDevWatch) {
+        m_audDevWatch = std::make_unique<talq::DefaultAudioDeviceWatch>();
+        if (!m_audDevWatch->start(this, [this](const QString &what) {
+                if (!m_audDevChanges.contains(what)) m_audDevChanges << what;
+                m_audDevDebounce.start();
+            }))
+            m_audDevWatch.reset();
+    }
+
     // Dummy feeds through dummyValve → funnel → shared encoder for the
     // first 5 s only (m_dummyHaltTimer below). After that the dummy valve
     // closes and RTP halts on the video m-line until enableCamera() flips
@@ -1725,6 +1748,13 @@ void PublishPipeline::cleanup()
                       "pool thread (wasapi2 activation not returning?) -- if the pipeline then fails to release, "
                       "this is why";
     m_farRefCell->alive.store(false);
+    // [AUDDEV]: no default-device report for a publisher that is going away.
+    if (m_audDevWatch) {
+        m_audDevWatch->stop();
+        m_audDevWatch.reset();
+    }
+    m_audDevDebounce.stop();
+    m_audDevChanges.clear();
     // 1.0.7: retire an in-place microphone switch the same way. A set still queued on the pool
     // thread stands down, a report from one already running is ignored (the cell is no longer
     // ours), and the watch can neither fire on a pipeline that is going away nor raise
@@ -2751,6 +2781,7 @@ void PublishPipeline::armFarRefWatchdog()
     m_farRefDrainedMs = 0;
     m_farRefReopens = 0;
     m_farRefPolicy.arm(0);
+    m_farRefSilence.reset();
     const int blackout = qEnvironmentVariableIntValue("TALQ_TEST_FARREF_BLACKOUT_AFTER_MS");
     m_farRefCell->testBlackout.store(blackout > 0);
     m_farRefTestBlackoutFromMs = blackout > 0 ? blackout : 0;
@@ -2846,6 +2877,93 @@ void PublishPipeline::onFarRefWatchdogTick()
     case talq::FarRefAction::None:
         break;
     }
+    // A reference that keeps ARRIVING but reads digital silence while a played peer is
+    // audible: the stall logic above cannot see it (messages arrive), the canceller has
+    // nothing to subtract all the same. Diagnosis only; nothing is re-opened for it.
+    const qint64 nowMs = m_farRefClock.elapsed();
+    if (m_farRefSilence.onTick(nowMs, m_farRefPolicy.referenceAlive(m_farRefDrainedMs))
+        == talq::FarRefSilenceEvent::Blind) {
+        const talq::FarRefSilenceConfig &sc = m_farRefSilence.config();
+        qWarning().nospace()
+            << "PublishPipeline: WARN AEC reference SILENT — arriving but at or below " << sc.silentDb
+            << " dB for " << m_farRefSilence.silentForMs(nowMs) / 1000 << " s while received audio played for "
+            << m_farRefSilence.flowMs() / 1000 << " s of it (peer peak up to " << m_farRefSilence.rxPeakDb()
+            << " dB): the canceller is blind. Likely the sound moved to an output the loopback does not capture "
+            << "(reference device=" << (m_farOutputDeviceId.isEmpty() ? QStringLiteral("<default>") : m_farOutputDeviceId)
+            << "); repeated at most every " << sc.repeatMs / 1000 << " s while it lasts";
+    }
+}
+
+void PublishPipeline::noteReceivedAudioPeak(double peakDb)
+{
+    if (!m_farRefWatchdog.isActive() || !m_farRefClock.isValid()) return;
+    m_farRefSilence.onRxPeak(m_farRefClock.elapsed(), peakDb);
+}
+
+// [AUDDEV] What the microphone (pub-audiosrc) and the AEC reference (pub-aec-ref) read
+// back, plus the default endpoints. Runs on GStreamer's pool thread with its own refs on
+// the two elements and never touches `this`: a wasapi2 element holds its object lock
+// through a device set (an in-place mic switch, a reference re-open), and the audio
+// service can be slow while a device arrives or leaves, so neither may stall the Qt thread.
+// A "device" that reads back NULL means "the default was requested": which endpoint that
+// resolved to is the matching default in the same line, as of now.
+void PublishPipeline::logAudioDevicesAsync(const QString &why)
+{
+    if (!m_pipeline) return;
+    struct Ctx {
+        QByteArray why;
+        GstElement *mic = nullptr;
+        GstElement *ref = nullptr;
+    };
+    auto *ctx = new Ctx;
+    ctx->why = why.toUtf8();
+    ctx->mic = gst_bin_get_by_name(GST_BIN(m_pipeline), "pub-audiosrc");   // a ref, or null
+    {
+        QMutexLocker farLk(&m_farPeerMutex);
+        if (m_farSrc) ctx->ref = static_cast<GstElement *>(gst_object_ref(m_farSrc));
+    }
+    gst_element_call_async(m_pipeline,
+        [](GstElement *, gpointer user) {
+            const Ctx &c = *static_cast<Ctx *>(user);
+            auto describe = [](GstElement *e) -> QString {
+                if (!e) return QStringLiteral("none");
+                GstElementFactory *f = gst_element_get_factory(e);
+                QString out = f ? QString::fromUtf8(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)))
+                                : QStringLiteral("?");
+                GObjectClass *k = G_OBJECT_GET_CLASS(e);
+                if (GParamSpec *lp = g_object_class_find_property(k, "loopback");
+                    lp && lp->value_type == G_TYPE_BOOLEAN) {
+                    gboolean loop = FALSE;
+                    g_object_get(e, "loopback", &loop, nullptr);
+                    if (loop) out += QStringLiteral("(loopback)");
+                }
+                GParamSpec *dp = g_object_class_find_property(k, "device");
+                if (!dp || dp->value_type != G_TYPE_STRING) return out + QStringLiteral(" device=n/a");
+                gchar *dev = nullptr;
+                g_object_get(e, "device", &dev, nullptr);
+                if (!dev || !*dev) {
+                    g_free(dev);
+                    return out + QStringLiteral(" device=<default>");
+                }
+                const QByteArray id(dev);
+                g_free(dev);
+                const QString name = talq::audioEndpointFriendlyName(id, false);
+                return out + QStringLiteral(" device=") + QString::fromUtf8(id)
+                       + (name.isEmpty() ? QString() : QStringLiteral(" \"%1\"").arg(name));
+            };
+            const QString mic = describe(c.mic);
+            const QString ref = describe(c.ref);
+            qInfo().noquote().nospace() << "[AUDDEV] " << QString::fromUtf8(c.why) << ": mic=" << mic
+                                        << " | ref=" << ref
+                                        << " | defaults " << talq::describeDefaultAudioEndpoints();
+        },
+        ctx,
+        [](gpointer user) {
+            auto *c = static_cast<Ctx *>(user);
+            if (c->mic) gst_object_unref(c->mic);
+            if (c->ref) gst_object_unref(c->ref);
+            delete c;
+        });
 }
 
 void PublishPipeline::reopenFarRefSource(bool deviceSwitch)
@@ -2872,6 +2990,7 @@ void PublishPipeline::reopenFarRefSource(bool deviceSwitch)
     }
     m_farRefRetargetPending = false;   // every dispatch carries the newest m_farOutputDeviceId
     if (!src) return;
+    m_farRefSilence.reset();           // a re-opened reference starts a new silence episode
     if (!deviceSwitch) ++m_farRefReopens;   // "RECOVERED after N re-open(s)" counts the watchdog's only
     m_farRefCell->inFlightSinceMs.store(m_farRefClock.elapsed(), std::memory_order_relaxed);
     m_farRefCell->inFlight.store(true, std::memory_order_release);
@@ -4168,6 +4287,10 @@ void PublishPipeline::pollBus()
                         if (now >= 0 && m_farRefPolicy.onMessage(now))
                             qInfo().nospace() << "PublishPipeline: AEC reference RECOVERED — delivering again after "
                                               << m_farRefReopens << " re-open(s), farRefRMS " << rmsDb << " dB";
+                        // Its CONTENT, for the silent-while-received-audio-plays check (diagnosis only).
+                        if (now >= 0 && m_farRefWatchdog.isActive() && m_farRefSilence.onFarRef(now, rmsDb))
+                            qInfo().nospace() << "PublishPipeline: AEC reference carries sound again (level "
+                                              << rmsDb << " dB) after reading digital silence while received audio played";
                     }
                 } else {
                     m_aecSendRms = rmsDb;

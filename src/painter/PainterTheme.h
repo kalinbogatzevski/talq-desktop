@@ -55,6 +55,9 @@ public:
     // a grey count beside the coloured one. Its ink goes through inkOn(), as every fill with text.
     QColor mutedBadge;
     QColor online;
+    // Shift status "out of office": a light blue, apart from the green (on shift), amber (break)
+    // and muted (off shift) marks. Painted as a marker, an outline and as text.
+    QColor outOfOffice;
     QColor danger;
     QColor success;
     QColor systemMsg;

@@ -1,6 +1,3 @@
-#ifdef TALQ_BRANDED
-#include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
-#endif
 #include "MainWindow.h"
 #include "core/TooltipText.h"
 #include "core/InstanceProfile.h"
@@ -25,6 +22,7 @@
 #include "core/ScheduleFailurePolicy.h"
 #include "core/TalkRefusalPolicy.h"
 #include "core/UpdateInstallGatePolicy.h"
+#include "core/TopicOpenPolicy.h"
 #include "core/VoiceRecorder.h"
 #include <QDir>
 #include <QFileInfo>
@@ -126,6 +124,7 @@
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <wtsapi32.h>
 #include <dwmapi.h>
 #endif
 
@@ -230,6 +229,8 @@ void MainWindow::forwardOneMessage(const QVariantMap &msg, const QString &target
 void MainWindow::jumpToMessage(int messageId)
 {
     if (messageId <= 0 || !m_messages) return;
+    // A jump names the place to look at: the room must not move to a topic after it (#182).
+    m_topicPullToken.clear();
 
     // Harmless when the target is not laid out yet -- scrollToMessage simply
     // finds nothing and returns.
@@ -289,6 +290,9 @@ void MainWindow::beginEditingMessage(int messageId, const QString &fallbackPlain
 MainWindow::~MainWindow()
 {
     qInfo() << "[SHUTDOWN] ~MainWindow begin";   // 0.51.15 TEMP hang diag
+#ifdef Q_OS_WIN
+    WTSUnRegisterSessionNotification(reinterpret_cast<HWND>(winId()));
+#endif
     // Folder sync: the destructor does not go through detachFolders(). Cut the
     // controller's signals to this window first (detach() emits stateChanged, and
     // nothing may run into a window being torn down), then detach it: no network
@@ -500,6 +504,8 @@ MainWindow::MainWindow(
     // Dark title bar on Windows
 #ifdef Q_OS_WIN
     HWND hwnd = reinterpret_cast<HWND>(winId());
+    if (!WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION))
+        qWarning() << "[STATUS] Windows session notifications unavailable";
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode));
     // Register for the taskbar-button-created broadcast so nativeEvent() can
@@ -888,7 +894,19 @@ void MainWindow::buildChatPage()
             this, &MainWindow::observeShiftUsers);
 
     connect(m_searchField, &QLineEdit::textChanged, m_sidebar, &SidebarPainter::setFilterText);
-    connect(m_sidebar, &SidebarPainter::conversationClicked, this, &MainWindow::onConversationSelected);
+    connect(m_sidebar, &SidebarPainter::conversationClicked, this,
+            [this](const QString &token, const QString &name, const QString &userId, int convType,
+                   const QString &status, const QString &statusMessage, const QString &statusIcon) {
+        // #182: a click that opens ANOTHER room may move it to the topic holding its oldest unread
+        // message once its topics are known (maybeOpenUnreadTopic). Clicking the room already open
+        // changes nothing; any other way into a room (a notification, search, followed topics)
+        // never arms this.
+        if (token != m_activeConvToken) {
+            m_topicPullToken = token;
+            m_topicPullArmedMs = QDateTime::currentMSecsSinceEpoch();
+        }
+        onConversationSelected(token, name, userId, convType, status, statusMessage, statusIcon);
+    });
 
     // ── Restore persisted sort / filter, sync menu checks, wire changes ──
     m_settings.beginGroup("Sidebar");
@@ -1052,6 +1070,7 @@ void MainWindow::buildChatPage()
         // Home hides the composer, so a recording left running here kept the microphone open with
         // no control. Going Home leaves the room: the recording ends and goes where it started.
         endVoiceRecording(talq::voice::Place{});
+        m_topicPullToken.clear();
         m_sidebar->setSelectedIndex(-1);
         if (m_chatPainter->selectionMode())
             m_chatPainter->exitSelectionMode();
@@ -1340,6 +1359,7 @@ void MainWindow::buildChatPage()
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         connect(dlg, &SubscribedTopicsDialog::topicChosen, this,
                 [this](const QString &token, int threadId) {
+            m_topicPullToken.clear();   // a topic was named: nothing may move the view elsewhere
             // The room opens in General on its way to the topic. General is on screen only for
             // that moment: it must not count as read (its first page and refresh would mark it
             // seen and move the room's read marker past its unread messages).
@@ -1364,10 +1384,16 @@ void MainWindow::buildChatPage()
     });
     m_topicTabBar->setTheme(m_themeId);   // bug 10 — theme the chips from PainterTheme
     chatLayout->addWidget(m_topicTabBar);
+    // A chip clicked by the user: the user picked the tab, so the room no longer moves by itself (#182).
     connect(m_topicTabBar, &TopicTabBar::threadSelected, this,
-            [this](int threadId, const QString &title) { openThread(threadId, title); });
-    connect(m_topicTabBar, &TopicTabBar::allMessagesSelected, this,
-            &MainWindow::closeThread);
+            [this](int threadId, const QString &title) {
+        m_topicPullToken.clear();
+        openThread(threadId, title);
+    });
+    connect(m_topicTabBar, &TopicTabBar::allMessagesSelected, this, [this]() {
+        m_topicPullToken.clear();
+        closeThread();
+    });
     connect(m_topicTabBar, &TopicTabBar::newTopicRequested,
             this, &MainWindow::createNewTopic);
 
@@ -1796,6 +1822,19 @@ void MainWindow::buildChatPage()
     // normal view, and a conversation the user is writing in must not be hidden from them.
     connect(m_messages, &MessageListModel::userSentTo, m_conversations,
             &ConversationListModel::unarchiveIfArchived);
+    // Something sent in the background failed where nothing on screen shows it: a forward the
+    // outbox gave up on in a room that is not open (its failed bubble with Retry / Discard is in
+    // that room), or a reaction. Quiet -- notifySilently, never a sound -- and the in-window toast
+    // when the notice is not shown (notifications off, Do Not Disturb).
+    connect(m_messages, &MessageListModel::forwardFailedInOtherRoom, this,
+            [this](const QString &token) {
+        QString name = m_conversations ? m_conversations->displayNameForToken(token) : QString();
+        if (name.isEmpty()) name = token;
+        quietNotice(tr("Forward failed"), tr("Forward to %1 failed").arg(name));
+    });
+    connect(m_messages, &MessageListModel::quietFailure, this, [this](const QString &message) {
+        quietNotice(tr("Not sent"), message);
+    });
 
     connect(m_composer, &ComposerWidget::sendMessage, this, [this](const QString &text, bool silent) {
         // 0.40.9 — only pass `replyTo` when the user explicitly clicked
@@ -1965,6 +2004,13 @@ void MainWindow::buildChatPage()
     // the composer (click, focus, type, or send).
     connect(m_composer, &ComposerWidget::userInteracted,
             m_chatPainter, &ChatPainter::dismissUnreadSeparator);
+    // #182: something sent from the box (typed, then sent before the topic list answered) means the
+    // user is writing here; the room must not move away under them. Not userInteracted: that also
+    // fires on the box's own focus and text changes when a room opens.
+    connect(m_composer, &ComposerWidget::sendMessage, this,
+            [this](const QString &, bool) { m_topicPullToken.clear(); });
+    connect(m_composer, &ComposerWidget::sendFilesRequested, this, [this]() { m_topicPullToken.clear(); });
+    connect(m_composer, &ComposerWidget::voiceRecordToggled, this, [this]() { m_topicPullToken.clear(); });
     connect(m_composer, &ComposerWidget::sendMessage,
             m_chatPainter, [this](const QString &, bool) {
         m_chatPainter->dismissUnreadSeparator();
@@ -2518,6 +2564,12 @@ void MainWindow::buildChatPage()
         if (m_showTopics)
             m_topicUnreadDebounce.start();
     });
+    // A topic was made: the strip asks the server again, also while General (which
+    // does not show the topic's rows) is the open view.
+    connect(m_messages, &MessageListModel::topicsCreated, this, [this]() {
+        if (m_showTopics)
+            m_topicUnreadDebounce.start();
+    });
     connect(m_messages, &MessageListModel::errorOccurred, this, [this](const QString &error) {
         QMessageBox::warning(this, "Error", error);
     });
@@ -2556,6 +2608,8 @@ void MainWindow::buildChatPage()
         const bool active     = isRealConv && m_auth->hasThreadsSupport();
         updateTopicMode(active);
     });
+    // #182: the first scan of a room opened from the chat list decides where it opens.
+    connect(m_threads, &ThreadListModel::topicsScanned, this, &MainWindow::maybeOpenUnreadTopic);
 
     // Keep header updated with typing/call state
     connect(m_signaling, &SignalingClient::typingUserChanged, this, [this]() {
@@ -2567,6 +2621,7 @@ void MainWindow::buildChatPage()
 
     connect(m_callManager, &CallManager::stateChanged, this, [this]() {
         const CallManager::CallState st = m_callManager->state();
+        m_userStatus->setCallActive(st != CallManager::Idle);
         // Our call's room, kept while the call runs (teardown clears the token
         // before it goes Idle). When a call we joined ends, the room list still
         // says "call in progress" there from while we were in it, so the header
@@ -2716,6 +2771,7 @@ void MainWindow::buildChatPage()
             // Sent-but-unconfirmed messages are the same kind of thing: still the
             // session's. Left alone they would be probed and re-POSTed with the NEXT
             // account's credentials, or redrawn in its window as its own message.
+            // clearOutbox also deletes the copy kept on disk.
             if (m_messages) m_messages->clearOutbox();
             // A voice message still being recorded is the session's as well. Left running it kept
             // the microphone open and the automatic install held, and stopping it later would
@@ -2734,6 +2790,10 @@ void MainWindow::buildChatPage()
     // SUCCESSFUL list refresh and never on a failed one, so a network error
     // cannot empty the list and take real drafts with it.
     connect(m_conversations, &ConversationListModel::countChanged, this, [this]() {
+        // What an earlier run left unsent goes back into the send outbox once the account's
+        // conversation list is here (once per login; MessageListModel::restoreOutbox).
+        if (m_messages && m_auth && m_auth->isLoggedIn())
+            m_messages->restoreOutbox();
         // A recording whose room has left the list (deleted, left or removed on another device)
         // has nowhere to go. An empty list proves nothing (startRoomPresent), so a glitch cannot
         // throw a recording away.
@@ -2788,6 +2848,7 @@ void MainWindow::buildChatPage()
             m_callManager->setRecordingAvailable(m_auth->recordingAvailable());
         if (m_composer) {
             m_composer->setPollsAvailable(m_auth->capabilities().supportsPolls());
+            m_composer->setPollDraftsAvailable(m_auth->capabilities().supportsPollDrafts());
             // "Send later" / "Manage scheduled…": Talk 23+ only.
             m_composer->setSchedulingAvailable(
                 m_auth->capabilities().supportsScheduledMessages());
@@ -3124,6 +3185,7 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
         int msgId = it->data(Qt::UserRole).toInt();
         if (msgId <= 0) return;
         m_searchResults->hide();
+        m_topicPullToken.clear();   // the jump names the place (#182)
         // A cross-conversation hit carries its own room token. Open that room
         // first, then jump -- otherwise the id means nothing in the room the
         // user happens to be looking at.
@@ -3151,7 +3213,11 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
         const QString token = m_messages->conversationToken();
         auto *dlg = new PollComposerDialog(this);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
-        dlg->setDraftsAvailable(m_auth && m_auth->capabilities().supportsPollDrafts());
+        const int participantType = m_conversations->participantTypeForToken(token);
+        dlg->setDraftsAvailable(m_auth && m_auth->capabilities().supportsPollDrafts()
+            && (participantType == RoomParticipant::Owner
+                || participantType == RoomParticipant::Moderator
+                || participantType == RoomParticipant::GuestModerator));
         connect(dlg, &QDialog::accepted, this, [this, dlg, token]() {
             // Keep a poll made while a topic is open inside that topic, the
             // same way messages and file shares now do.
@@ -3192,11 +3258,8 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
                 // A draft posts nothing to the chat, so there is no new message
                 // to refresh in for -- say it landed instead of looking inert.
                 if (draft) {
-                    // TalQ can create a draft but has no list of drafts to post one from; the
-                    // Talk web interface does (moderators only). Do not promise more than that.
                     QMessageBox::information(this, tr("Poll"),
-                        tr("Saved as a draft. TalQ can’t post drafts — open this "
-                           "conversation’s poll drafts in Nextcloud Talk in your browser to post it."));
+                        tr("Saved as a draft. Open Poll drafts from the attachment menu to post it."));
                     return;
                 }
                 if (m_messages && m_messages->conversationToken() == token)
@@ -3206,6 +3269,24 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
                 if (m_messages)
                     m_messages->holdBackAfterOwnPost(token, threadId, markerBefore);
             }, draft);
+        });
+        dlg->show();
+    });
+
+    connect(m_composer, &ComposerWidget::pollDraftsRequested, this, [this]() {
+        if (!m_messages || m_messages->conversationToken().isEmpty() || !m_auth
+            || !m_auth->capabilities().supportsPollDrafts()) return;
+        const QString token = m_messages->conversationToken();
+        const int participantType = m_conversations->participantTypeForToken(token);
+        if (participantType != RoomParticipant::Owner
+            && participantType != RoomParticipant::Moderator
+            && participantType != RoomParticipant::GuestModerator) return;
+        const int threadId = m_messages->threadId();
+        auto *dlg = new PollDraftsDialog(m_api, token, threadId, this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dlg, &QDialog::accepted, this, [this, token]() {
+            if (m_messages && m_messages->conversationToken() == token)
+                m_messages->refresh();
         });
         dlg->show();
     });
@@ -3598,7 +3679,10 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
     }
     m_threads->setConversationType(convType);
     // Polls are refused in one-to-one rooms, so the composer needs the type.
-    if (m_composer) m_composer->setConversationType(convType);
+    if (m_composer) {
+        m_composer->setConversationType(convType);
+        m_composer->setParticipantType(m_conversations->participantTypeForToken(token));
+    }
     m_threads->setConversationToken(token);
     m_threadsPainter->setGroupName(name);
 
@@ -3677,6 +3761,39 @@ void MainWindow::openThread(int threadId, const QString &title)
     // read. The chips come through here and never did, so the model only
     // learned of topics opened from the old side panel.
     if (m_threads) m_threads->selectTopic(threadId);
+}
+
+// #182: a room clicked in the chat list whose unread messages are only in topics opens on the topic
+// holding the oldest of them (core/TopicOpenPolicy.h has the rule and why). Decided ONCE, by the first
+// scan of that room's topics after the click, and only while nothing the user did has picked a place:
+// still that room, still in General, a composer with nothing in it (drafts are per room here, and
+// openThread points the composer at the topic, so a half-typed line would go there), and soon enough
+// after the click (kPullWindowMs). The topic opens the way a chip click opens it: its own view, held
+// at its newest message by the room-open pin (ChatPainter::pinToBottom), with the "New messages" line
+// above its first unread message; that line can be above the fold when the topic has many unread.
+void MainWindow::maybeOpenUnreadTopic(const QString &token, bool scanOk)
+{
+    if (m_topicPullToken.isEmpty() || token != m_topicPullToken)
+        return;
+    const qint64 armedMs = m_topicPullArmedMs;
+    m_topicPullToken.clear();   // once, whatever this answer says
+    if (!scanOk || !m_threads || token != m_activeConvToken || !m_showTopics || m_activeThreadId != 0)
+        return;
+    if (!talq::topicopen::inTime(armedMs, QDateTime::currentMSecsSinceEpoch()))
+        return;
+    const bool composerIdle = m_composer
+        && !talq::isUnsentText(m_composer->currentText())
+        && !m_composer->isEditing() && !m_composer->hasStagedAttachment()
+        && m_replyToId == 0 && m_editingMessageId == 0
+        && !(m_recorder && m_recorder->isRecording());
+    if (!composerIdle)
+        return;
+    const int threadId = m_threads->topicToOpenNow();
+    if (threadId <= 0)
+        return;
+    // No room or topic name in the log: what someone reads is not for a log file.
+    qInfo() << "topics: opening on the topic with the oldest unread message";
+    openThread(threadId, m_threads->titleForThread(threadId));
 }
 
 void MainWindow::closeThread()
@@ -4259,13 +4376,9 @@ void MainWindow::buildWelcomeContent()
         cmdBar->addWidget(pre);
     }
 #endif
-#ifdef TALQ_BRANDED
-    cmdBar->addWidget(makeTag(QStringLiteral(TALQ_BRAND_SHORT_NAME)));
-#else
     m_orgTag = makeTag(QString());   // the organisation's name; set by applyOrgLook()
     m_orgTag->hide();
     cmdBar->addWidget(m_orgTag);
-#endif
     // Per-release codename pill. A celebratory moment, so it wears the warm
     // amber (secondary), not the accent (the accent stays the one "needs
     // you" signal). Hidden when no codename is set for the release.
@@ -4288,8 +4401,8 @@ void MainWindow::buildWelcomeContent()
     cmdBar->addWidget(m_wcStatusPill);
     welcomeLayout->addLayout(cmdBar);
 
-    // Greeting (still the empty state: who you are, what to do next). On the
-    // branded build the brand logo fills the top-right free space beside the
+    // Greeting (still the empty state: who you are, what to do next). The logo
+    // (the organisation's, else TalQ's) fills the top-right free space beside the
     // two-line greeting, just below the status pill.
     auto *greetRow = new QHBoxLayout();
     greetRow->setSpacing(16);
@@ -4312,30 +4425,23 @@ void MainWindow::buildWelcomeContent()
     greetRow->addLayout(greetCol);
     greetRow->addStretch();
     {
-#ifdef TALQ_BRANDED
-        QPixmap lp(QStringLiteral(TALQ_BRAND_LOGO_RESOURCE));
-#else
         Organisation *org = Organisation::instance();
         QPixmap lp = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
-#endif
         if (!lp.isNull()) {
             auto *brandLogo = new QLabel(root);
             // Match the two-line greeting height (25px name + 14px sub + gap).
             brandLogo->setPixmap(lp.scaledToHeight(56, Qt::SmoothTransformation));
             greetRow->addWidget(brandLogo, 0, Qt::AlignRight | Qt::AlignVCenter);
-#ifndef TALQ_BRANDED
             m_greetLogo = brandLogo;
-#endif
         }
     }
     welcomeLayout->addLayout(greetRow);
     applyOrgLook();
 
     // ── Phone screen-pop: configured, but this device was never paired ──────
-    // Deliberately NOT gated on the brand ifdef. The real question is "is a
-    // call service configured that we have no credential for", which is true
-    // for a branded install out of the box and for any organisation that ships
-    // its own defaults, and false for a plain build that has no URL. Without
+    // The question is "is a call service configured that we have no credential
+    // for", which is true for any organisation that ships its own defaults, and
+    // false for a plain install that has no URL. Without
     // this the feature is invisible: nothing rings, nothing pops, and there is
     // no hint that anything was ever meant to.
     if (!CtiService::serverUrl().isEmpty() && CtiService::token().isEmpty()) {
@@ -4590,6 +4696,12 @@ void MainWindow::showThemeToast(const QString &name)
 void MainWindow::showToast(const QString &text)
 {
     showToastFor(text, 1600);
+}
+
+void MainWindow::quietNotice(const QString &title, const QString &text)
+{
+    if (!m_notifications || !m_notifications->notifySilently(title, text))
+        showToastFor(text, 4000);
 }
 
 void MainWindow::showToastFor(const QString &text, int ms)
@@ -4865,9 +4977,15 @@ void MainWindow::closeEvent(QCloseEvent *event)
     // close does. With close-to-tray the close below only minimises, Qt 6 can then
     // drop the quit, and aboutToQuit may never come before the watchdog's exit:
     // stop folder sync here, in both branches (D18).
-    if (talq::g_shutdownWatchdogArmed.load(std::memory_order_relaxed))
+    const bool quitRequested = talq::g_shutdownWatchdogArmed.load(std::memory_order_relaxed);
+    if (quitRequested)
         stopFolderSyncForQuit();
-    if (m_chatMode && m_closeToTray) {
+    // qApp->quit() asks every window to close, and a closeEvent() that ignores the
+    // close cancels the quit: the minimise below made tray Quit do nothing until the
+    // watchdog's force-exit (aboutToQuit never came). A requested quit must close.
+    if (quitRequested)
+        qInfo() << "[SHUTDOWN] main window: closing for the requested quit";
+    if (m_chatMode && m_closeToTray && !quitRequested) {
         event->ignore();
         // Capture fullscreen separately — isMaximized() returns false while
         // fullscreen, so without this we'd silently downgrade fullscreen
@@ -5009,6 +5127,18 @@ void MainWindow::hideEvent(QHideEvent *event)
 bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr *result)
 {
 #ifdef Q_OS_WIN
+    const MSG *msg = static_cast<const MSG *>(message);
+    if (msg && msg->message == WM_WTSSESSION_CHANGE && m_userStatus) {
+        switch (msg->wParam) {
+        case WTS_SESSION_LOCK:       m_userStatus->setSessionLocked(true); break;
+        case WTS_SESSION_UNLOCK:     m_userStatus->setSessionLocked(false); break;
+        case WTS_REMOTE_DISCONNECT: m_userStatus->setRemoteSessionDisconnected(true); break;
+        case WTS_REMOTE_CONNECT:    m_userStatus->setRemoteSessionDisconnected(false); break;
+        // Back at the physical console after a remote session: no longer disconnected.
+        case WTS_CONSOLE_CONNECT:   m_userStatus->setRemoteSessionDisconnected(false); break;
+        default: break;
+        }
+    }
     // Windows broadcasts the registered "TaskbarButtonCreated" message every
     // time our taskbar button appears — first show, restore from the tray, or
     // an Explorer restart. The unread overlay badge (ITaskbarList3::
@@ -5017,7 +5147,6 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
     // reason the badge never showed: badges pushed while the window was hidden
     // in the tray were dropped, and nothing re-applied them on restore.
     if (m_taskbarButtonCreatedMsg && m_notifications) {
-        const MSG *msg = static_cast<const MSG *>(message);
         if (msg && msg->message == m_taskbarButtonCreatedMsg)
             m_notifications->reapplyTaskbarOverlay();
     }
@@ -5061,6 +5190,9 @@ void MainWindow::restoreFromTray()
 
 void MainWindow::openConversation(const QString &token)
 {
+    // #182: a room opened by code (a notification, a toast, a link) names its own place: a pull
+    // armed by an earlier click in the chat list must not move it.
+    m_topicPullToken.clear();
     // Bring window to front — Windows blocks focus stealing, so use SetForegroundWindow.
     // Restore path branches on three cases so fullscreen/maximized survive:
     //   1. Minimized: clear the WindowMinimized flag — Qt retains the
@@ -5642,6 +5774,13 @@ void MainWindow::noteInstallGateChange(const talq::InstallGateInputs &gates)
 {
     const QString note = QString::fromStdString(talq::closedGateNames(gates, kPostCallInstallGraceMs));
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // Since when each thing has held the install (the open box, a draft, what is staged, the file
+    // uploading now): installGateInputs tracks them on every tick, before this, so the line can say
+    // "for N min" for each.
+    const auto heldFor = [this, now](const QString &key) {
+        const qint64 ms = talq::heldForMs(m_installHoldSince, key, now);
+        return ms < 0 ? QString() : QStringLiteral(", for %1").arg(talq::holdAgeText(ms));
+    };
     constexpr qint64 kHeartbeatMs = 10 * 60 * 1000;   // a hold that lasts is re-stated, so the log
                                                       // still says why if the process dies mid-hold
     if (note == m_lastInstallGateNote
@@ -5659,28 +5798,40 @@ void MainWindow::noteInstallGateChange(const talq::InstallGateInputs &gates)
         QStringList detail;
         if (gates.unsentText) {
             if (m_composer && talq::isUnsentText(m_composer->currentText()))
-                detail << QStringLiteral("open composer has text (room %1)").arg(m_activeConvToken);
+                detail << QStringLiteral("open composer has text (room %1%2)")
+                              .arg(m_activeConvToken, heldFor(QStringLiteral("text:") + m_activeConvToken));
             const QStringList draftRooms =
                 talq::roomsWithUnsentDrafts(m_composerDrafts, m_activeConvToken);
-            if (!draftRooms.isEmpty())
+            if (!draftRooms.isEmpty()) {
+                QStringList drafts;
+                for (const QString &room : draftRooms) {
+                    const QString since = heldFor(QStringLiteral("text:") + room);
+                    drafts << (since.isEmpty() ? room
+                                               : QStringLiteral("%1 (%2)").arg(room, since.mid(2)));
+                }
                 detail << QStringLiteral("draft in %1 other conversation(s): %2")
                               .arg(QString::number(draftRooms.size()),
-                                   talq::namedList(draftRooms, QStringLiteral(", ")));
+                                   talq::namedList(drafts, QStringLiteral(", ")));
+            }
             const QString outbox = talq::describeOutboxHold(outboxForInstallGate(), now);
             if (!outbox.isEmpty())
                 detail << outbox;
         }
         if (gates.attachmentStaged && m_composer)
-            detail << QStringLiteral("staged in the composer: %1")
-                          .arg(m_composer->stagedAttachmentForLog());
+            detail << QStringLiteral("staged in the composer: %1 (open room %2%3)")
+                          .arg(m_composer->stagedAttachmentForLog(), m_activeConvToken,
+                               heldFor(QStringLiteral("staged:") + m_activeConvToken));
         if (gates.voiceRecording && m_recorder)
-            detail << QStringLiteral("voice message recording for %1")
-                          .arg(talq::holdAgeText(m_recorder->elapsedMs()));
+            detail << QStringLiteral("voice message recording for %1 (room %2)")
+                          .arg(talq::holdAgeText(m_recorder->elapsedMs()), m_voiceStart.token);
         if (gates.uploadInProgress && m_messages) {
             const QString upload = talq::describeUploadHold(
                 m_messages->uploadFileName(), m_messages->uploadProgress(),
                 m_messages->uploadBatchIndex(), m_messages->uploadBatchTotal(),
-                m_messages->queuedUploadCount());
+                m_messages->queuedUploadCount(),
+                talq::heldForMs(m_installHoldSince,
+                                QStringLiteral("upload:") + m_messages->uploadHoldId(), now),
+                m_messages->uploadRoom());
             if (!upload.isEmpty())
                 detail << upload;
         }
@@ -5878,12 +6029,6 @@ void MainWindow::onUpdateAutoInstallTick()
     }
 }
 
-bool MainWindow::hasUnsentComposerText() const
-{
-    return talq::hasUnsentComposerText(m_composer ? m_composer->currentText() : QString(),
-                                       m_composerDrafts, m_activeConvToken);
-}
-
 QVector<talq::OutboxMessage> MainWindow::outboxForInstallGate() const
 {
     QVector<talq::OutboxMessage> outbox = m_messages ? m_messages->outboxForInstallGate()
@@ -5895,9 +6040,73 @@ QVector<talq::OutboxMessage> MainWindow::outboxForInstallGate() const
     return outbox;
 }
 
-talq::InstallGateInputs MainWindow::installGateInputs() const
+talq::InstallGateInputs MainWindow::installGateInputs()
 {
     talq::InstallGateInputs in;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // Every thing that holds the install, one key each, with the ceiling it has
+    // (UpdateInstallGatePolicy.h, "Ceilings"). Keys only -- never a message's text. The
+    // same keys give the hold line its "for N min" (noteInstallGateChange).
+    struct HoldItem { QString key; talq::HoldKind kind; QString room; };
+    QVector<HoldItem> items;
+    QHash<QString, qint64> knownStart;
+    // The open box and a draft are one key per room, so entering or leaving the room does not
+    // restart its count.
+    if (m_composer && talq::isUnsentText(m_composer->currentText()))
+        items.append({QStringLiteral("text:") + m_activeConvToken, talq::HoldKind::Text, m_activeConvToken});
+    for (const QString &room : talq::roomsWithUnsentDrafts(m_composerDrafts, m_activeConvToken))
+        items.append({QStringLiteral("text:") + room, talq::HoldKind::Text, room});
+    // Sent text the server has not confirmed -- a given-up message too, whose bubble still offers
+    // Retry and Discard. It is kept on disk across a restart, but a restart in the middle of an
+    // attempt leaves its outcome unknown, and a kept message whose history check cannot prove it
+    // absent comes back as a failed bubble instead of being sent.
+    for (const talq::OutboxMessage &m : outboxForInstallGate()) {
+        if (!talq::outboxMessageHoldsInstall(m))
+            continue;
+        const QString key = QStringLiteral("outbox:%1/%2").arg(m.roomToken).arg(m.tempId);
+        items.append({key, talq::HoldKind::OutboxMessage, m.roomToken});
+        knownStart.insert(key, m.sentAtMs);
+    }
+    if (m_recorder && m_recorder->isRecording()) {
+        const QString key = QStringLiteral("voice:") + m_voiceStart.token;
+        items.append({key, talq::HoldKind::VoiceRecording, m_voiceStart.token});
+        knownStart.insert(key, now - qMax<qint64>(0, m_recorder->elapsedMs()));
+    }
+    // Between two files of a batch the progress is back at -1 for an instant: a queued file counts.
+    if (m_messages) {
+        const auto uploads = m_messages->uploadsForInstallGate();
+        for (const auto &upload : uploads) {
+            const QString key = QStringLiteral("upload:") + upload.id;
+            items.append({key, talq::HoldKind::Upload, upload.room});
+            knownStart.insert(key, upload.sinceMs);
+        }
+        if (uploads.isEmpty() && m_messages->uploadProgress() >= 0.0)   // never expected; holds as before
+            items.append({QStringLiteral("upload:"), talq::HoldKind::Upload, m_messages->uploadRoom()});
+    }
+    QStringList keys;
+    for (const HoldItem &item : items)
+        keys << item.key;
+    const bool staged = m_composer && m_composer->hasStagedAttachment();   // no ceiling; timed for the log
+    if (staged)
+        keys << QStringLiteral("staged:") + m_activeConvToken;
+    talq::trackHoldItems(m_installHoldSince, keys, now, knownStart);
+    talq::forgetReleasedHolds(m_installHoldReleased, keys);
+    for (const HoldItem &item : items) {
+        const talq::HoldCeilingCheck c =
+            talq::checkHoldCeiling(m_installHoldSince, m_installHoldReleased, item.key, item.kind, now);
+        if (c.announce)
+            logUpdateLine(talq::holdReleasedLine(item.kind, c.heldMs, item.room),
+                          talq::holdReleasedLine(item.kind, c.heldMs, QString()));
+        if (!c.holds)
+            continue;
+        switch (item.kind) {
+        case talq::HoldKind::Text:
+        case talq::HoldKind::OutboxMessage:  in.unsentText = true; break;
+        case talq::HoldKind::Upload:         in.uploadInProgress = true; break;
+        case talq::HoldKind::VoiceRecording: in.voiceRecording = true; break;
+        }
+    }
+    in.attachmentStaged = staged;
     in.kind = m_installKind;
     in.explicitRequest = m_explicitInstallRequested;
     in.waitingForCallToEnd = m_installWaitingForCall;
@@ -5907,15 +6116,6 @@ talq::InstallGateInputs MainWindow::installGateInputs() const
     in.msSinceLastCall = m_lastCallActiveMs > 0
         ? qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - m_lastCallActiveMs)
         : -1;
-    // Typed text the user has not sent, or sent text the server has not yet
-    // confirmed: the send outbox lives in memory only, and a restart discards it --
-    // a given-up message too, whose bubble still offers Retry and Discard.
-    in.unsentText = hasUnsentComposerText() || talq::outboxHoldsInstall(outboxForInstallGate());
-    in.attachmentStaged = m_composer && m_composer->hasStagedAttachment();
-    in.voiceRecording = m_recorder && m_recorder->isRecording();
-    // Between two files of a batch the progress is back at -1 for an instant: a queued file counts.
-    in.uploadInProgress = m_messages
-        && (m_messages->uploadProgress() >= 0.0 || m_messages->hasQueuedUploads());
     // Qt's own view sticks when a press inside TalQ is released outside its windows, which held
     // an automatic install for 35 minutes: Windows may clear that hold, never add one (its state
     // is desktop-wide, and a click in another application is not input to TalQ).
@@ -5926,6 +6126,12 @@ talq::InstallGateInputs MainWindow::installGateInputs() const
 
 void MainWindow::startAutoInstallCountdown()
 {
+    // Hold ages are only kept while an install waits (installGateInputs). What was tracked before
+    // this start may be stale -- a draft sent and typed again since would inherit the old start and
+    // be let go at once -- so the counts begin again; outbox messages, uploads and a recording keep
+    // their own start and get it back on the first tick.
+    m_installHoldSince.clear();
+    m_installHoldReleased.clear();
     m_autoInstallActive = true;
     m_countdownNotified = false;
     logUpdateLine(QStringLiteral("Update: auto-install countdown started -- installs after %1 min"
@@ -6780,8 +6986,8 @@ void MainWindow::attachFolders()
     m_folderScopeKey = key;
     m_foldersLoadFailed = false;
     // Folder sync's switch is READ here, because the Settings dialog is built
-    // lazily; this path never writes it (the key is shared by the generic and the
-    // branded build on one PC). Read BEFORE the store attaches, so nothing sits
+    // lazily; this path never writes it (the key is shared by every install of TalQ
+    // on one PC). Read BEFORE the store attaches, so nothing sits
     // between the store's attach and the controller's.
     const QString syncKey = talq::folderSyncEnabledKey(key);
     const bool syncOn = !syncKey.isEmpty() && m_settings.value(syncKey, false).toBool();
@@ -7385,6 +7591,7 @@ void MainWindow::openNewChatDialog()
 void MainWindow::createNewTopic()
 {
     if (m_activeConvToken.isEmpty() || !m_messages) return;
+    m_topicPullToken.clear();   // the user is starting a topic here (#182)
 
     QDialog dlg(this);
     dlg.setWindowTitle(tr("New topic"));
@@ -7744,11 +7951,7 @@ void MainWindow::openSettingsToPhone()
 void MainWindow::updateWindowTitle()
 {
     QString t =
-#ifdef TALQ_BRANDED
-        QStringLiteral(TALQ_BRAND_APP_NAME)
-#else
         talq::appDisplayName()
-#endif
         + QLatin1Char(' ') + QApplication::applicationVersion();
 #ifdef TALQ_PRERELEASE
     t += QStringLiteral(" — PRE-RELEASE");
@@ -7761,7 +7964,6 @@ void MainWindow::updateWindowTitle()
 void MainWindow::applyOrgLook()
 {
     updateWindowTitle();
-#ifndef TALQ_BRANDED
     Organisation *org = Organisation::instance();
     const bool active = org && org->isActive();
     if (m_orgTag) {
@@ -7772,7 +7974,6 @@ void MainWindow::applyOrgLook()
         const QPixmap lp = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
         m_greetLogo->setPixmap(lp.scaledToHeight(56, Qt::SmoothTransformation));
     }
-#endif
 }
 
 void MainWindow::runPeopleSearch()

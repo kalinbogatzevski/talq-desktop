@@ -3,6 +3,7 @@
 #include "core/AvatarPaths.h"
 #include "core/PersonCardLogic.h"
 #include "core/ShiftStatusService.h"
+#include "painter/ShiftColor.h"
 
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -336,8 +337,10 @@ void PersonCardPopup::refreshShiftChip()
         serverLabel = m_shiftStatus->labelFor(m_actorId);
     }
 
-    const QString text = QString::fromStdString(
+    QString text = QString::fromStdString(
         talq::personShiftChipText(st, serverLabel.toStdString()));
+    if (m_shiftStatus && !text.isEmpty())
+        text = m_shiftStatus->withBreakEnd(m_actorId, text);   // "On break until 12:30" when given
     const bool draw = talq::personShiftChipIsDrawable(st) && !text.isEmpty();
 
     // Unknown HIDES the chip rather than reserving space for it: the card just
@@ -348,13 +351,7 @@ void PersonCardPopup::refreshShiftChip()
     if (!draw)
         return;
 
-    QColor accent;
-    switch (st) {
-    case talq::ShiftState::OnBreak:  accent = th.amber;     break;
-    case talq::ShiftState::OffShift: accent = th.textMuted; break;
-    default:                         accent = th.online;    break;
-    }
-    m_shift->setAccent(accent);
+    m_shift->setAccent(shiftStateColor(th, st));
     m_shift->setText(text);   // the pill's own margins make room for the disc
 }
 

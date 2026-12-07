@@ -75,12 +75,12 @@ your messages, calls, contacts, account details, or usage statistics.
 - No automatic crash/error reporting to the developers.
 - No selling or sharing of any data (there is none to sell or share).
 
-## Branded builds
+## Organisation mode
 
-An organisation may distribute its own branded build of TalQ to its users. A
-branded build is the **same open-source application**, differing only in
-pre-configured Nextcloud server endpoints and branding. It collects no
-additional data; the same statements above apply.
+An organisation may set TalQ up for its users: its own Nextcloud server
+endpoints and branding are applied from an organisation code. That is the
+**same open-source application**, differing only in that configuration. It
+collects no additional data for the developers; the same statements above apply.
 
 Data you exchange with the Nextcloud server you connect to is governed by that
 server operator's own privacy terms, not by this policy — which covers the

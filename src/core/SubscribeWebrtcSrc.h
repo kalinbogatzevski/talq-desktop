@@ -59,9 +59,16 @@ public:
     // teardown that overtakes it is harmless. Public only so the .cpp's file-scope helper
     // can name it.
     struct AudioOutputCell {
-        std::mutex wantedMx;   // guards `wanted`; never held while calling into a sink
+        std::mutex wantedMx;   // guards `wanted` and `tag`; never held while calling into a sink
         QByteArray wanted;     // WASAPI endpoint id; empty = the system default
+        QByteArray tag;        // this peer, for the [AUDDEV] / [AUDSINK] lines
         std::mutex applyMx;    // one device set at a time (applyAudioOutput in the .cpp)
+        // What the sink read back after the newest set, where that set ran (never the Qt
+        // thread): the endpoint ("<default>" or its id) and its buffering, in µs.
+        std::mutex boundMx;    // guards the three below
+        QByteArray boundShown;
+        qint64     bufferTimeUs = -1;
+        qint64     latencyTimeUs = -1;
     };
 
     // 0.51.x AEC single-pipeline fix: when set BEFORE start(), the decoded audio
@@ -122,6 +129,13 @@ public:
         std::atomic<quint64> packetsReceived{0};
         std::atomic<quint64> jitterUs{0};   // latest jitter sample, microseconds
         std::atomic<bool>    valid{false};  // true once a reply has been parsed
+        // The no-sound re-ask (core/SilentPeerReaskPolicy.h): packets-received of the
+        // AUDIO streams only, whether the latest reply named the kind of its streams
+        // at all, and how many replies have been parsed (a tick that finds no new
+        // reply measured nothing). Written with the fields above, replies last.
+        std::atomic<quint64> audioPacketsReceived{0};
+        std::atomic<bool>    audioKindKnown{false};
+        std::atomic<quint64> replies{0};
     };
     void pollInboundRtp();
     quint64 rxPacketsLost() const {
@@ -142,6 +156,17 @@ public:
     // rather than guesses while this is false.
     bool rxStatsValid() const {
         return m_inboundStats->valid.load(std::memory_order_relaxed);
+    }
+    // See InboundStatsCell. Read rxStatsReplies() FIRST: the audio fields are then at
+    // least as new as that reply.
+    quint64 rxStatsReplies() const {
+        return m_inboundStats->replies.load(std::memory_order_acquire);
+    }
+    quint64 rxAudioPacketsReceived() const {
+        return m_inboundStats->audioPacketsReceived.load(std::memory_order_relaxed);
+    }
+    bool rxAudioKindKnown() const {
+        return m_inboundStats->audioKindKnown.load(std::memory_order_relaxed);
     }
 
     // Loss-driven keyframe requests (1.0.7; see onDepayEvent in the .cpp). Shared with the
@@ -180,6 +205,11 @@ public:
         // reads keyOpenUs on every buffer and must not take a lock there.
         std::atomic<qint64>  keyOpenUs{0};      // when its first IDR slice came out; 0 = no keyframe open
         std::atomic<bool>    keyHit{false};     // it lost a packet, or began below its first slice: not a repair
+        // Does the sender send keyframes on its own? (see "The sender's own keyframes" in the .cpp.) Under mx.
+        qint64               lastKeyAnyUs  = 0; // start of the last keyframe that came out, whole or damaged; 0 = none yet
+        qint64               cleanGapUs    = 0; // the last gap between two keyframes with no request of ours in it; 0 = none
+        qint64               periodUs      = 0; // learned: two such gaps in a row agreed within 25%; 0 = not (or no longer) known
+        qint64               heldLossUs    = 0; // the lastLossUs the "follow-up held back" line was logged for, once per loss
         // The depayloader's sink pad, for the tick's request (main thread). Weak: the pad
         // belongs to decodebin3 and may go at any time; g_weak_ref_get is thread-safe.
         GWeakRef             depaySink;
@@ -327,6 +357,15 @@ private:
     // not ask the sender again. Main thread (start() replaces m_lossPli there).
     void               noteKeyframeRequested(qint64 atUs);
     void               logReceiveStats();
+    // [AUDSINK] (diagnosis only): the playback sinks' resync warnings, counted by the log
+    // function (AudioSinkDiscont.h). Called from the bus watch's 5 s RX audio window, so at
+    // most one line per 5 s, carrying the count since the last line. Main thread.
+    void               reportPlaybackDiscont();
+    quint64            m_discontLogged = 0;             // total count at the last [AUDSINK] line
+    qint64             m_discontLoggedUs = 0;           // g_get_monotonic_time() of that line; 0 = none yet
+    // The audio jitterbuffer's latency and lost / late totals right now (read-only; the
+    // [RXSTATS] deltas are untouched). False when no audio jitterbuffer was found.
+    bool               audioJitterSnapshot(guint &latencyMs, quint64 &lost, quint64 &late) const;
     int                m_livenessBadTicks = 0;
     int                m_livenessPliCooldown = 0;   // ticks remaining before another forced keyframe
     // 0.51.x AEC single-pipeline fix: external appsrc (publisher pipeline's

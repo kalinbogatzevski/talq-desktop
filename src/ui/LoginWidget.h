@@ -19,7 +19,7 @@ protected:
 
 private:
     void updateState();
-    void applyLook();          // organisation look (generic build)
+    void applyLook();          // the organisation's look
     QString loginServer() const;
 
     AuthManager *m_auth;
@@ -35,7 +35,4 @@ private:
     QLabel *m_serverCaption = nullptr;
     QLabel *m_fixedServerLabel = nullptr;
     QPushButton *m_orgButton = nullptr;
-    bool m_isBranded = false;
-    QString m_brandServer;
-    QString m_brandName;
 };

@@ -2,6 +2,7 @@
 #include "core/VideoFrameProvider.h"
 #include "core/MediaDeviceManager.h"
 #include "core/ShiftStatusService.h"
+#include "painter/ShiftColor.h"
 #include "painter/VectorIcons.h"
 #include "ui/NoticeStack.h"
 #include "ui/SubstreamPolicy.h"
@@ -1408,17 +1409,17 @@ void CallStage::paintCentered(QPainter &p, const PainterTheme &th)
                 case talq::ShiftState::OnShift:  chip = tr("Working");  break;
                 case talq::ShiftState::OnBreak:  chip = tr("On break");  break;
                 case talq::ShiftState::OffShift: chip = tr("Outside hours"); break;
+                case talq::ShiftState::OutOfOffice: chip = tr("OOO"); break;
                 case talq::ShiftState::Unknown:  break;
                 }
             }
+            chip = m_shiftStatus->withBreakEnd(m_call->remotePeerId(), chip);
             // Marker + colour, same vocabulary as the chat header pill and the
             // person card, so every surface reads identically. Every state
             // takes a colour: a neutral on-shift blends into whatever is beside
             // it and gets misread. The marker is a rounded SQUARE -- a disc is
             // the presence token app-wide, and in the same green.
-            const QColor shiftColor = st == talq::ShiftState::OnBreak  ? th.amber
-                                    : st == talq::ShiftState::OffShift ? th.textMuted
-                                                                       : th.online;
+            const QColor shiftColor = shiftStateColor(th, st);
             const QFontMetrics fm(p.font());
             const qreal dotD = qMax<qreal>(6.0, fm.height() * 0.34);
             const qreal gap  = 6.0;

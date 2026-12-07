@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.0.13 LANGUAGES CXX)
+project(talq VERSION 1.0.14 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -100,6 +100,7 @@ qt_add_executable(talq
     src/models/MessageListModel.cpp
     src/models/ThreadListModel.cpp
     src/core/PublishPipeline.cpp
+    src/core/AudioDeviceLog.cpp
     src/core/SubscribePipeline.cpp
     src/core/SubscribeWebrtcSrc.cpp
     src/core/Diagnostics.cpp
@@ -428,9 +429,9 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # made in the year itself, written and directed by Michael Radford, with John Hurt as
 # Winston Smith and Richard Burton, in his last screen role, as O'Brien. Kalin's pick,
 # 2026-11-29 ("based on the movie and story"); it leaves the calendar thread. It is even,
-# so it is the STABLE line: it promotes 0.82.0 with the sound-only fix, and a branded build
-# starts writing the handoff record the unified app takes an install over from
-# (src/core/OrgHandoff.h). Source: en.wikipedia.org/wiki/Nineteen_Eighty-Four_(1984_film).
+# so it is the STABLE line: it promotes 0.82.0 with the sound-only fix, and its last
+# per-organisation build wrote the handoff record the one app takes an install over from
+# (format: src/core/OrgHandoff.h). Source: en.wikipedia.org/wiki/Nineteen_Eighty-Four_(1984_film).
 #
 # 1.0.x IS "ONE" -- Metallica's "One" (...And Justice for All, 1988): their first music video
 # and, in 1990, their first Grammy. The first official version: one app for everyone, an
@@ -528,31 +529,6 @@ if(TALQ_BG AND TALQ_BG_ORT)
 endif()
 
 
-# Branding. Brand assets live outside the tree in /private (never
-# published); a branded build pulls them in here. The default/public
-# build is unbranded and references none of this.
-if(TALQ_BRAND)
-    # The private store for brand X is private/branding/<x>/ (lower-case).
-    string(TOLOWER "${TALQ_BRAND}" _brand_dir_name)
-    set(_brand_dir "${CMAKE_SOURCE_DIR}/private/branding/${_brand_dir_name}")
-    # Brand identity/endpoints are NOT defined here (would leak into public
-    # source). They come from the private include store at compile time.
-    target_compile_definitions(talq PRIVATE TALQ_BRANDED)
-    set(_brand_qrc "${_brand_dir}/brand.qrc")
-    if(NOT EXISTS "${_brand_qrc}")
-        message(FATAL_ERROR
-            "TALQ_BRAND=${TALQ_BRAND} but ${_brand_qrc} is missing. "
-            "The branding store is private and not part of the "
-            "public source. Build without -DTALQ_BRAND for the generic app.")
-    endif()
-    target_sources(talq PRIVATE "${_brand_qrc}")
-    # Private update-channel config (brand_updates.inc) is included by
-    # AppSettings.h under the brand ifdef; put it on the path.
-    target_include_directories(talq PRIVATE
-        "${_brand_dir}")
-    message(STATUS "Building ${TALQ_BRAND} branded version")
-endif()
-
 target_include_directories(talq PRIVATE src ${GST_INCLUDE_DIRS})
 target_link_directories(talq PRIVATE ${GST_LIBRARY_DIRS})
 
@@ -580,7 +556,7 @@ if(WIN32)
         set_target_properties(talq PROPERTIES WIN32_EXECUTABLE TRUE)
     endif()
     # dxgi: #74 hardware-encoder probe GPU signature (adapter LUID + driver ver).
-    target_link_libraries(talq PRIVATE dwmapi winmm ole32 uuid dbghelp dxgi)
+    target_link_libraries(talq PRIVATE dwmapi winmm ole32 uuid dbghelp dxgi wtsapi32)
 endif()
 
 install(TARGETS talq RUNTIME DESTINATION bin)

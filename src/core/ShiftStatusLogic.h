@@ -8,6 +8,12 @@
 //
 //   {"statuses": {"<user-id>": {"state":"on_shift","label":"Working"}}}
 //
+// A server MAY add two optional things, and an answer without them behaves
+// exactly as it always did: for "on_break", "since" and "until" (UTC unix
+// seconds, integers) say when the break started and when it is due to end; and
+// the state "out_of_office", which the server ranks above every other state.
+// Both are read here and drawn by the painters; neither is ever required.
+//
 // That split is not incidental. TalQ has no permission model and cannot have
 // one -- it renders what arrives and cannot tell "you may not see this" from
 // "there is nothing to see". So every policy decision belongs to the server,
@@ -35,6 +41,7 @@ enum class ShiftState {
     OnShift,
     OnBreak,
     OffShift,
+    OutOfOffice,   // away for the day or longer; the server ranks it above every other state
 };
 
 inline const char *shiftStateName(ShiftState s)
@@ -43,6 +50,7 @@ inline const char *shiftStateName(ShiftState s)
     case ShiftState::OnShift:  return "OnShift";
     case ShiftState::OnBreak:  return "OnBreak";
     case ShiftState::OffShift: return "OffShift";
+    case ShiftState::OutOfOffice: return "OutOfOffice";
     case ShiftState::Unknown:  break;
     }
     return "Unknown";
@@ -58,6 +66,7 @@ inline ShiftState shiftStateFromWire(const std::string &state)
     if (state == "on_shift")  return ShiftState::OnShift;
     if (state == "on_break")  return ShiftState::OnBreak;
     if (state == "off_shift") return ShiftState::OffShift;
+    if (state == "out_of_office") return ShiftState::OutOfOffice;
     return ShiftState::Unknown;
 }
 
@@ -76,7 +85,53 @@ inline bool shiftStateIsDrawable(ShiftState s)
 // attention and there is room for words, still says it explicitly.
 inline bool shiftMarksExceptionInList(ShiftState s)
 {
-    return s == ShiftState::OnBreak || s == ShiftState::OffShift;
+    return s == ShiftState::OnBreak || s == ShiftState::OffShift || s == ShiftState::OutOfOffice;
+}
+
+// ── When a break ends ─────────────────────────────────────────────────────
+//
+// Optional, and only ever meaningful for OnBreak. The wire carries UTC unix
+// seconds; "no usable value" is 0, so an old server, a missing key and a
+// malformed one are all the same thing downstream.
+
+inline constexpr long long kMaxShiftUnixSeconds = 253402300799LL;   // 9999-12-31, keeps the maths far from overflow
+
+// One wire number to seconds. Anything but a positive whole number in range is
+// "absent": a string, a fraction, zero, a negative, a boolean, null. `isNumber`
+// is the JSON type check the caller can make and this header (Qt-free) cannot.
+inline long long shiftTimeFromWire(bool isNumber, double value)
+{
+    if (!isNumber) return 0;
+    if (!(value >= 1.0) || value > static_cast<double>(kMaxShiftUnixSeconds)) return 0;   // also false for NaN
+    const long long whole = static_cast<long long>(value);
+    return static_cast<double>(whole) == value ? whole : 0;
+}
+
+struct ShiftBreakTimes {
+    long long since = 0;   // 0 = not given
+    long long until = 0;   // 0 = not given
+};
+
+// What to keep of a break's two times. Only a break has them, so they are
+// dropped for every other state; and a pair that ends before it starts is not
+// trusted at all (a half-broken answer is no basis for a clock time).
+inline ShiftBreakTimes shiftBreakTimesFor(ShiftState state, long long since, long long until)
+{
+    ShiftBreakTimes t;
+    if (state != ShiftState::OnBreak) return t;
+    if (since > 0 && until > 0 && until <= since) return t;
+    t.since = since > 0 ? since : 0;
+    t.until = until > 0 ? until : 0;
+    return t;
+}
+
+// The end of the break to SHOW, in UTC seconds, or 0 for "say nothing". A time
+// already in the past is not shown: the break is over (or the answer is old),
+// and "until 12:30" at 12:45 would be wrong rather than merely stale.
+inline long long shiftBreakUntilToShow(ShiftState state, const ShiftBreakTimes &t, long long nowSec)
+{
+    if (state != ShiftState::OnBreak) return 0;
+    return (t.until > 0 && t.until > nowSec) ? t.until : 0;
 }
 
 inline constexpr int kMaxShiftBatch = 100;          // a request may never exceed this

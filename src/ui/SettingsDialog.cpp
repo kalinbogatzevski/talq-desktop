@@ -1,6 +1,3 @@
-#ifdef TALQ_BRANDED
-#include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
-#endif
 #include "SettingsDialog.h"
 #include "core/Organisation.h"
 
@@ -1892,14 +1889,10 @@ QWidget *SettingsDialog::buildGeneralTab()
 #else
             text += QStringLiteral("Channel:  stable build\n");
 #endif
-#ifdef TALQ_BRANDED
-            text += QStringLiteral("Brand:    " TALQ_BRAND_SHORT_NAME "\n");
-#else
             if (Organisation *org = Organisation::instance(); org && org->isActive())
                 text += QStringLiteral("Organisation: %1 (%2)\n").arg(org->displayName(), org->payload()->id);
             else
                 text += QStringLiteral("Brand:    generic\n");
-#endif
             text += "\n";
             text += talq::collectSystemDiagnostics();
             text += QStringLiteral("\n[Recent log: talq_debug.log]\n");
@@ -2528,7 +2521,7 @@ QWidget *SettingsDialog::buildPhoneTab()
 
     m_ctiServerUrl = new QLineEdit(w);
     m_ctiServerUrl->setPlaceholderText(QStringLiteral("wss://pbx.example.com:8790"));
-    // The EFFECTIVE value, so a branded install shows its own address already
+    // The EFFECTIVE value, so an organisation's install shows its own address already
     // filled in rather than an empty box the user is expected to guess at.
     m_ctiServerUrl->setText(CtiService::serverUrl().toString());
     m_ctiServerUrl->setMinimumWidth(260);

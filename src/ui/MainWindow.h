@@ -96,6 +96,10 @@ public:
 
     void restoreFromTray();
     void openConversation(const QString &token);
+    // A failure in the background that nothing on screen shows: a silent
+    // notification, or the in-window toast when that is not shown
+    // (notifications off, Do Not Disturb). Never a sound.
+    void quietNotice(const QString &title, const QString &text);
 
     // Must be public for sidebarSqueezedChanged call in cpp
     void sidebarSqueezedChanged();
@@ -143,15 +147,15 @@ private:
     // Log (only) which install gates are closed, when that set changes -- the one record of why an
     // automatic install is waiting. See UpdateInstallGatePolicy.h closedGateNames().
     void noteInstallGateChange(const talq::InstallGateInputs &gates);
-    // Unsent composer text in ANY conversation, not only the open one.
-    bool hasUnsentComposerText() const;
     // The send outbox with each message's room looked up in the conversation list
     // (talq::outboxHoldsInstall decides which of them hold the install).
     QVector<talq::OutboxMessage> outboxForInstallGate() const;
     // Everything the install decisions in UpdateInstallGatePolicy.h look at,
     // gathered in one place so the call-state handler, the countdown tick and
-    // the launch itself can never judge the same moment differently.
-    talq::InstallGateInputs installGateInputs() const;
+    // the launch itself can never judge the same moment differently. Not const: it
+    // also keeps since when each thing has held the install, lets one past its
+    // ceiling go and logs that once (UpdateInstallGatePolicy.h, "Ceilings").
+    talq::InstallGateInputs installGateInputs();
     // Shows the countdown banner (Install now / Cancel auto-install), resets
     // the one-minute notification and the idle anchor, and starts the tick.
     void startAutoInstallCountdown();
@@ -190,6 +194,9 @@ private:
     void openThread(int threadId, const QString &title);
     void closeThread();
     void updateTopicMode(bool active);
+    // #182: the room the chat list was just clicked on may still move to the topic holding its
+    // oldest unread message (core/TopicOpenPolicy.h) once its topic list answers.
+    void maybeOpenUnreadTopic(const QString &token, bool scanOk);
     void loadProfileAvatar(QLabel *avatarLabel);
     void openStatusPopover();
     void refreshStatusIndicator();
@@ -677,6 +684,8 @@ private:
     qint64  m_lastInstallGateChangeMs = 0; // when that set last changed
     qint64  m_installHeldSinceMs = 0;      // when the install first became held (not reset by a gate swap)
     qint64  m_lastInstallGateLogMs = 0;    // last line written for it (heartbeat while it stays closed)
+    QHash<QString, qint64> m_installHoldSince;   // hold item -> when it began holding (talq::trackHoldItems)
+    QSet<QString> m_installHoldReleased;          // items a ceiling let go (talq::checkHoldCeiling)
 
     // Search bar
     class QWidget *m_searchBar = nullptr;
@@ -727,6 +736,12 @@ private:
     QSet<QString> m_autoJoinedVoiceRooms;
     int m_activeThreadId = 0;
     QString m_activeThreadTitle;
+    // #182: set by a click in the chat list that opens ANOTHER room; the first scan of that room's
+    // topics decides once whether it moves to a topic (maybeOpenUnreadTopic). Cleared by anything
+    // the user does that picks a place (a tab, a jump, a new topic, Home). Never set by a
+    // notification, search, followed topics or any other programmatic open.
+    QString m_topicPullToken;
+    qint64 m_topicPullArmedMs = 0;
     int m_activeThreadColor = 0;
     bool m_isInTopicMode = false;
     int m_replyToId = 0;

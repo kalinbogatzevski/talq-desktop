@@ -421,9 +421,10 @@ public:
     void fetchSubscribedThreads(int limit, ArrayCallback callback);
 
     // Poll drafts (`talk-polls-drafts`): list the room's saved drafts, and
-    // publish one as a real poll.
+    // post a new poll from one (the saved template stays available).
     void fetchPollDrafts(const QString &token, ArrayCallback callback);
-    void publishPollDraft(const QString &token, int pollId, Callback callback);
+    void publishPollDraft(const QString &token, const QJsonObject &draft,
+                          int threadId, Callback callback);
 
     // AI chat summary (`chat-summary-api`). Needs a TaskProcessing text
     // provider installed on the server; without one the capability is absent

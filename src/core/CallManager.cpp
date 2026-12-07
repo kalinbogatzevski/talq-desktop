@@ -709,6 +709,17 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         m_parkedOffers.clear();
         m_subCandidates.clear();
         m_ownJoin.noteSessionReset();
+        // #130 -- a publisher built before the join was confirmed (the answer
+        // path's early offer) died with the old session. Drop it here: the
+        // rebuild below skips while call media has not started, and the
+        // join-confirmed media start would otherwise keep the dead one.
+        if (!m_callMediaStarted && m_publishPipeline) {
+            m_earlyOfferBlocked = true;
+            // The old session's publishers are gone on the server: refuse whatever
+            // still arrives for this one, also before the new sid is echoed.
+            m_pubSidGuard.kill(m_pubSidGuard.current());
+            dropPublisher("signaling session reset before the call join was confirmed");
+        }
 
         // (1) Re-register our NEW session in the server CALL record. The
         // SignalingClient already re-POSTed the ROOM (participants/active), but
@@ -768,6 +779,10 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         const auto peers = m_subscribePipelines.keys();
         for (const QString &sid : peers)
             dropSubscriber(sid);
+        // As TalQ for Android: a new session starts the no-sound re-asks over, and a
+        // re-ask still waiting belonged to the old one (the Active replay asks).
+        m_silentReask.clear();
+        m_offerHoldUntil.clear();
         m_resubscribeOnActive = true;
     });
 
@@ -820,6 +835,35 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         }
         for (const QString &sid : m_pendingRequestOffers)
             ++m_requestOfferRejections[sid];
+    });
+
+    // #130 -- a publisher offer was refused. Acted on only when it is the offer an
+    // ANSWERED call made while its join POST was on its way (TalQ for Android does
+    // the same): the signaling server takes publishers from sessions in the room,
+    // so this is not expected, but a refused offer is never answered and would
+    // leave the call without our sound and picture. Anything else is logged only,
+    // as before. Decision: talq::decideEarlyOfferRefusal (EarlyOfferPolicy.h).
+    connect(m_signaling, &SignalingClient::publishOfferRejected, this, [this]() {
+        if (callTornDown()) return;
+        switch (talq::decideEarlyOfferRefusal(m_pubOfferBeforeJoin, m_joinedCall)) {
+        case talq::EarlyRefusalAction::NotEarly:
+            qWarning() << "CallManager: the signaling server refused a publisher offer (not allowed to publish)";
+            return;
+        case talq::EarlyRefusalAction::RebuildAtJoin:
+            m_earlyOfferBlocked = true;
+            dropPublisher("the early offer was refused; offering again once the call join is confirmed");
+            return;
+        case talq::EarlyRefusalAction::RebuildNow:
+            m_earlyOfferBlocked = true;
+            dropPublisher("the early offer was refused; offering again now that the call join is confirmed");
+            if (!m_callMediaStarted) {
+                maybeStartCallMedia();   // still waiting for STUN/TURN: it builds when they land
+                return;
+            }
+            if (!buildAndStartPublisher())
+                teardown("Failed to start audio pipeline");
+            return;
+        }
     });
 
     // 2026-09-16 RCA D3/D5 — the HPB listing OUR session in the call proves the
@@ -1880,6 +1924,8 @@ void CallManager::updateCallStats()
     // would be UB) -- collect stalled sids, then recover after the loop.
     QStringList stalledSubs;
     QStringList rxStalledSubs;   // 2026-09-16 D8 — inbound RTP stopped (see below)
+    QStringList silentSubs;      // connected, microphone on, no sound (see below)
+    const qint64 statsNowMs = QDateTime::currentMSecsSinceEpoch();
     for (auto it = m_subscribePipelines.constBegin();
          it != m_subscribePipelines.constEnd(); ++it) {
         const QString &sid = it.key();
@@ -1922,6 +1968,25 @@ void CallManager::updateCallStats()
         if (m_subRxStall[sid].onTick(s->rxPacketsReceived(), s->rxStatsValid(), connectedNow,
                                      /*peerAudioMuted*/ !p || p->audioMuted(), pending))
             rxStalledSubs << sid;
+
+        // TalQ for Android 0.13.7 — the no-sound re-ask (core/SilentPeerReaskPolicy.h).
+        // A sender that publishes anew leaves this subscriber on a stream the server
+        // closed, often without any ICE event: no AUDIO packet over 8 s of fresh readings
+        // (the ask comes 10-12 s after the last one) while the peer's microphone is on asks
+        // for their stream again (also when video still flows, and when sound never came). "Microphone on" needs both the tile (flags and mute
+        // messages) and the signaling server's flags: with either one saying off, or the
+        // server's flags unknown, nothing is asked (a missed case, never a false one).
+        talq::SilentPeerTick st;
+        st.nowMs = statsNowMs;
+        st.replies = s->rxStatsReplies();   // first: the audio fields are at least this new
+        st.audioKnown = s->rxAudioKindKnown();
+        st.audioPackets = s->rxAudioPacketsReceived();
+        st.connected = connectedNow;
+        st.micOn = p && !p->audioMuted()
+                && (m_signaling->callFlagsForSession(sid) & CALL_FLAG_WITH_AUDIO) != 0;
+        st.reofferPending = pending;
+        if (m_silentReask[sid].onTick(st))
+            silentSubs << sid;
         s->pollInboundRtp();   // async refresh for the next tick
 
         if (fc > 0) m_neverDecodedRecoveries.remove(sid);   // D2 fix — real frame clears the budget
@@ -1946,13 +2011,22 @@ void CallManager::updateCallStats()
             stalledSubs << sid;
         }
     }
+    // First, so a peer two watchdogs caught in one tick gets the delayed request.
+    for (const QString &sid : silentSubs) {
+        qWarning() << "CallManager: subscriber" << sid.left(20)
+                   << "brings no sound although the peer's microphone is on -- asking again in"
+                   << talq::kSilentReaskDelayMs << "ms (ask" << m_silentReask.value(sid).asks()
+                   << "of" << talq::kSilentReaskMax << ")";
+        recoverSubscriber(sid, QStringLiteral("no-audio"), talq::kSilentReaskDelayMs);
+    }
     for (const QString &sid : stalledSubs) {
+        if (silentSubs.contains(sid)) continue;    // already rebuilt above
         qWarning() << "CallManager: subscriber" << sid.left(20)
                    << "frame-stalled -- rebuilding (publisher likely reconnected)";
         recoverSubscriber(sid, QStringLiteral("frame-stall"));
     }
     for (const QString &sid : rxStalledSubs) {
-        if (stalledSubs.contains(sid)) continue;   // already rebuilt above
+        if (stalledSubs.contains(sid) || silentSubs.contains(sid)) continue;   // already rebuilt above
         qWarning() << "CallManager: subscriber" << sid.left(20)
                    << "receives no RTP although the peer is unmuted -- rebuilding"
                       " (media path likely dead)";
@@ -2075,7 +2149,11 @@ void CallManager::setState(CallState newState)
     // point this call, jump straight to Active. The line above already
     // updated m_state to Connecting; recursing into setState(Active)
     // re-enters with newState=Active and proceeds normally.
-    if (newState == Connecting && m_pubIceConnectedSeen) {
+    // #130 -- and only once our own join is confirmed: an answered call's
+    // publisher is offered while its join POST is still on its way, and Active
+    // is where a failed join POST is no longer reconciled (talq::isStillJoining).
+    // onCallJoinConfirmed promotes when the confirmation comes later.
+    if (newState == Connecting && m_pubIceConnectedSeen && m_joinedCall) {
         qInfo() << "CallManager: media ICE already connected at Connecting-time"
                    " — promoting straight to Active"
                 << "(MCU)";
@@ -2313,6 +2391,13 @@ void CallManager::requestPeerStream(const QString &sessionId)
 {
     if (sessionId.isEmpty() || sessionId == m_signaling->sessionId()) return;
     if (m_subscribePipelines.contains(sessionId)) return;   // already subscribed
+    // A no-sound re-ask is waiting for the server to let go of the old subscriber
+    // (recoverSubscriber's askAfterMs); its own timer asks. Past the expiry the
+    // entry is stale and goes.
+    if (const qint64 until = m_offerHoldUntil.value(sessionId, 0)) {
+        if (QDateTime::currentMSecsSinceEpoch() < until) return;
+        m_offerHoldUntil.remove(sessionId);
+    }
     // F10 — a sid that left the room is dead until it re-enters; this funnel
     // covers every caller (reconcile sweep, escalation, flags, rejoin paths).
     if (!m_departedSids.mayRequest(sessionId)) {
@@ -2416,7 +2501,9 @@ void CallManager::reconcilePeerSubscriptions(const char *why)
                                                    p->audioMuted(), p->videoMuted());
         if (publishes
             && !m_subscribePipelines.contains(sid)
-            && !m_pendingRequestOffers.contains(sid)) {
+            && !m_pendingRequestOffers.contains(sid)
+            // a no-sound re-ask waiting out its 1.5 s: its own timer asks
+            && m_offerHoldUntil.value(sid, 0) <= QDateTime::currentMSecsSinceEpoch()) {
             qInfo() << "CallManager: subscribe-reconcile — in-call peer without a"
                        " subscriber:" << sid.left(20) << "(" << why << ")";
             requestPeerStream(sid);
@@ -2435,7 +2522,7 @@ void CallManager::reconcilePeerSubscriptions(const char *why)
 // budget resets whenever the subscriber successfully (re)connects. This
 // function NEVER ends the call — only a publisher failure / user hangup
 // does that.
-void CallManager::recoverSubscriber(const QString &sessionId, const QString &reason)
+void CallManager::recoverSubscriber(const QString &sessionId, const QString &reason, int askAfterMs)
 {
     if (sessionId.isEmpty()) return;
     // 2026-09-16 RCA D8 (MT-12) — a failure that arrives while Reconnecting (ICE
@@ -2450,7 +2537,8 @@ void CallManager::recoverSubscriber(const QString &sessionId, const QString &rea
     if (action == talq::SubscriberRecoveryAction::Ignore) return;  // teardown owns cleanup
 
     const bool hadSub = m_subscribePipelines.contains(sessionId);
-    if (!hadSub && m_pendingRequestOffers.contains(sessionId))
+    if (!hadSub && (m_pendingRequestOffers.contains(sessionId)
+                    || m_offerHoldUntil.value(sessionId, 0) > QDateTime::currentMSecsSinceEpoch()))
         return;  // already recovering (end-session + ICE-failed both fired for one death)
     if (!hadSub && action == talq::SubscriberRecoveryAction::DeferToActive) {
         // Nothing left to tear down (a second edge of the same death, or no
@@ -2508,6 +2596,25 @@ void CallManager::recoverSubscriber(const QString &sessionId, const QString &rea
     qInfo() << "CallManager: recovering subscriber for" << sessionId.left(20)
             << "(" << reason << ") attempt" << n << "— re-subscribing";
     setStatusDetail("Reconnecting peer video…");
+    if (askAfterMs > 0) {
+        // As TalQ for Android 0.13.7: the request goes out only after the server has
+        // let go of the old subscriber, or it may hand the request to that one again.
+        // Every other path (the reconcile sweep, flags, joins) is held off meanwhile in
+        // requestPeerStream; this timer sends it.
+        m_offerHoldUntil[sessionId] = QDateTime::currentMSecsSinceEpoch() + askAfterMs;
+        const int gen = m_callGen;
+        QTimer::singleShot(askAfterMs, this, [this, gen, sessionId]() {
+            if (gen != m_callGen) return;            // another call since
+            // Removed before asking: a timer may fire a little early.
+            if (!m_offerHoldUntil.remove(sessionId)) return;   // the peer left or teardown
+            if (!m_participants.contains(sessionId)) return;
+            if (m_state == Connecting || m_state == Active)
+                requestPeerStream(sessionId);
+            else if (m_state == Reconnecting)
+                m_resubscribeOnActive = true;        // the Active replay asks
+        });
+        return;
+    }
     requestPeerStream(sessionId);
 }
 
@@ -2530,6 +2637,8 @@ void CallManager::dropSubscriber(const QString &sessionId)
     m_subRxStall.remove(sessionId);
     m_subIceStall.remove(sessionId);
     m_signalQuality.remove(sessionId);
+    m_silentReask.remove(sessionId);     // the session is gone: its ask count with it
+    m_offerHoldUntil.remove(sessionId);  // and its waiting re-ask (the timer then does nothing)
     m_pendingRequestOffers.remove(sessionId);
     m_requestOfferAttempts.remove(sessionId);
     m_requestOfferRejections.remove(sessionId);
@@ -2596,8 +2705,13 @@ bool CallManager::buildAndStartPublisher()
             this, [this, pubSid](const QString &sdp) {
         setStatusDetail("Sending offer to MCU");
         // (SignalingClient already warned if it dropped the offer; don't log "sent".)
-        if (m_signaling->sendOffer(m_signaling->sessionId(), sdp, pubSid))
+        if (m_signaling->sendOffer(m_signaling->sessionId(), sdp, pubSid)) {
             qDebug() << "CallManager: sent publish offer to own session, sid=" << pubSid;
+            // #130 -- an offer that left before our join was confirmed (the answer
+            // path's early offer) is the one a "not allowed to publish" refusal
+            // can be about, until its answer comes (onAnswerReceived).
+            m_pubOfferBeforeJoin = !m_joinedCall;
+        }
     });
 
     // Self-heal: forced-exact camera caps mfvideosrc can't deliver → no frames;
@@ -2646,8 +2760,17 @@ bool CallManager::buildAndStartPublisher()
             // ICE may connect before participant-joined flips us to Connecting).
             m_pubIceConnectedSeen = true;
             if (m_state == Connecting) {
-                setState(Active);
-                m_durationTimer.start();
+                // #130 -- an answered call's publisher is offered while the join
+                // POST is on its way, so it can connect first. Active waits for the
+                // join: there a failed join POST is no longer reconciled or retried
+                // (talq::isStillJoining). onCallJoinConfirmed promotes then.
+                if (m_joinedCall) {
+                    setState(Active);
+                    m_durationTimer.start();
+                } else {
+                    qInfo() << "CallManager: publisher connected before the call join was confirmed"
+                               " -- Active waits for the join";
+                }
             }
             // Reconnect succeeded — the rebuilt publisher is up. Cancel the
             // pending retry, clear the in-flight guard, return to Active.
@@ -3004,6 +3127,13 @@ void CallManager::rebuildPublisherAndReoffer()
     if (!m_callMediaStarted) {
         qInfo() << "CallManager: publisher rebuild skipped -- call media not started yet"
                    " (join or STUN/TURN pending); startCallMedia builds the publisher";
+        // #130 -- a publisher that exists here was built early by an answered call
+        // and is the one that failed (ICE failed, or its session was reset). Drop
+        // it: startCallMedia keeps a publisher it finds, and this one is dead.
+        if (m_publishPipeline) {
+            m_earlyOfferBlocked = true;
+            dropPublisher("it failed before the call join was confirmed");
+        }
         return;
     }
 
@@ -5712,6 +5842,13 @@ void CallManager::joinCallOnServer(bool withVideo)
         [this, gen, token, withVideo](bool ok, const QJsonObject &, int statusCode) {
             onCallJoinPostResult(gen, token, withVideo, ok, statusCode);
         });
+
+    // #130 -- an answered call's publisher does not wait for this POST (1-3 s on
+    // the server). From the event loop, so the request is on its way before the
+    // synchronous build holds this thread.
+    QTimer::singleShot(0, this, [this, gen]() {
+        if (gen == m_callGen) maybeStartPublisherEarly();
+    });
 }
 
 void CallManager::resetCallJoinState(bool outgoing)
@@ -5721,6 +5858,8 @@ void CallManager::resetCallJoinState(bool outgoing)
     m_joinPosts        = talq::JoinPostLedger{};
     m_callMediaStarted = false;
     m_ownJoin.reset();
+    m_earlyOfferBlocked = false;   // #130
+    m_pubOfferBeforeJoin = false;
     m_iceFetchFailures = 0;
     m_callRoomRejoins  = 0;   // each call gets its own single forced room re-join
 }
@@ -5789,6 +5928,19 @@ void CallManager::rejoinRoomThenRepost(int gen, const QString &token, bool withV
     qWarning() << "CallManager: call-join answered" << failedStatus << "for" << token
                << "-- the room session did not take; re-joining the room once, then retrying the join";
     setStatusDetail(QStringLiteral("Joining room"));
+
+    // #130 -- leaving the room makes the signaling server close every publisher of
+    // our session (doLeaveRoom), so an early one is dead. This call then starts its
+    // media the old way, at join-confirmed: no second early offer, and a late
+    // answer to the first cannot meet a new publisher built right after.
+    m_earlyOfferBlocked = true;
+    if (!m_callMediaStarted && m_publishPipeline) {
+        // Leaving the room closes it on the server: a late answer to its offer must
+        // not reach the publisher built after the re-join (it would be applied
+        // before the new sid is echoed otherwise).
+        m_pubSidGuard.kill(m_pubSidGuard.current());
+        dropPublisher("the room is left for a re-join; the server closes its publisher");
+    }
 
     struct RejoinState {
         bool done = false;      // one outcome only: ack, failure or timeout, whichever comes first
@@ -6043,6 +6195,13 @@ void CallManager::onCallJoinConfirmed(const char *source, bool viaHpb)
     // second and a half to produce — ask for it first so the two overlap.
     reconcilePeerSubscriptions("join-confirmed");
     maybeStartCallMedia();
+    // #130 -- the answer path's early publisher may have connected while the join
+    // was on its way; Active waited for this confirmation.
+    if (m_state == Connecting && m_pubIceConnectedSeen) {
+        qInfo() << "CallManager: publisher already connected -- Active now that the join is confirmed";
+        setState(Active);
+        m_durationTimer.start();
+    }
 }
 
 void CallManager::maybeStartCallMedia()
@@ -6060,6 +6219,60 @@ void CallManager::maybeStartCallMedia()
     }
     m_callMediaStarted = true;
     startCallMedia();
+}
+
+void CallManager::maybeStartPublisherEarly()
+{
+    talq::EarlyPublishInputs in;
+    in.enabled         = !qEnvironmentVariableIsSet("TALQ_NO_EARLY_OFFER");
+    // Test seam, off by default: --selftest-call only ever PLACES calls
+    // (startCall), so TALQ_TEST_EARLY_OFFER_DIAL=1 lets a placed call in
+    // Connecting take this path too, and run-selftest.sh can drive the early
+    // build, the 404 drop and the Active gate headless.
+    in.answering       = m_state == Connecting
+                         && (!m_joinIsOutgoing || qEnvironmentVariableIsSet("TALQ_TEST_EARLY_OFFER_DIAL"));
+    in.joinConfirmed   = m_joinedCall;
+    in.joinPostSent    = m_joinPosts.sent;
+    in.roomAcked       = m_signaling->isConnected()
+                         && m_signaling->currentRoom() == m_callToken
+                         && m_signaling->roomJoinAcked()
+                         && !m_signaling->sessionId().isEmpty();
+    // A fetch still in flight from an earlier call is credited to this one when it
+    // lands (refreshIceServers), so also require that THIS call started it.
+    in.iceFetchedNow   = iceServersUsable() && !m_iceCache.fallback
+                         && m_iceCache.fetchedForCall == m_callGen
+                         && m_iceFetchStartGen == m_callGen;
+    in.publisherExists = m_publishPipeline != nullptr;
+    in.blocked         = m_earlyOfferBlocked;
+    if (!talq::shouldStartPublisherEarly(in)) return;
+
+    qInfo() << "CallManager: early offer -- building the publisher while the call join is on its way (#130)";
+    setStatusDetail("Starting pipeline");
+    if (!buildAndStartPublisher()) {
+        // A build that reports an error() has already ended the call (its handler
+        // tears down, as at join-confirmed). Any other failure is not the end of
+        // it: the join-confirmed media start builds once more and ends the call
+        // only if that fails too (startCallMedia).
+        qWarning() << "CallManager: the early publisher did not start -- trying again once the join is confirmed";
+        m_earlyOfferBlocked = true;
+        dropPublisher("the early build failed");
+    }
+}
+
+void CallManager::dropPublisher(const char *why)
+{
+    if (!m_publishPipeline) return;
+    qInfo() << "CallManager: dropping the publisher --" << why;
+    // Signals first (as rebuildPublisherAndReoffer and stopAllPipelines do): a
+    // queued offer or ICE edge of this pipeline must not reach us afterwards.
+    m_publishPipeline->disconnect(this);
+    m_publishPipeline->stop();
+    m_publishPipeline->deleteLater();   // may be one hop from its own callbacks
+    m_publishPipeline = nullptr;
+    m_localVideoProvider = nullptr;     // owned by the dying pipeline
+    emit localVideoProviderChanged();
+    m_pubIceConnectedSeen = false;      // that connection is gone with it
+    m_pubOfferBeforeJoin = false;
 }
 
 bool CallManager::iceServersUsable() const
@@ -6119,6 +6332,7 @@ void CallManager::refreshIceServers(bool force, const char *reason)
                                      m_callGen, m_iceFetchInFlight, force))
         return;
     m_iceFetchInFlight = true;
+    m_iceFetchStartGen = m_callGen;   // #130: the early offer takes only a list this call asked for
     const QString why = QString::fromLatin1(reason);
     qInfo() << "CallManager: fetching STUN/TURN servers (" << why << ")";
     // The result is applied to whatever call is CURRENT when it lands, not the
@@ -6199,6 +6413,7 @@ void CallManager::refreshIceServers(bool force, const char *reason)
             // Offers that arrived before ICE servers were usable.
             processPendingOffers();
             maybeStartCallMedia();
+            maybeStartPublisherEarly();   // #130: an answered call's join may still be on its way
         });
 }
 
@@ -6218,7 +6433,8 @@ void CallManager::startCallMedia()
     // running mic/camera pipeline. (rebuildPublisherAndReoffer no longer builds
     // before media start; this guards any other path.)
     if (m_publishPipeline) {
-        qWarning() << "CallManager: startCallMedia found a publisher already built -- keeping it";
+        // #130: expected for an answered call (built while its join was on its way).
+        qInfo() << "CallManager: startCallMedia found a publisher already built -- keeping it";
     } else if (!buildAndStartPublisher()) {
         teardown("Failed to start audio pipeline");
         return;
@@ -6662,6 +6878,8 @@ void CallManager::stopAllPipelines()
     m_pubSendLegStalled = false;
     m_subRxStall.clear();   // 2026-09-16 D8 — same lifecycle as m_subStall
     m_subIceStall.clear();  // per-call fire budget of the ICE-"new" watchdog
+    m_silentReask.clear();  // the no-sound re-ask's per-peer counts
+    m_offerHoldUntil.clear();
     // 2026-09-16 D12 — the while-ringing self check belongs to the ring. (A ring
     // pre-check is left alone: it only rings from Idle and self-cleans otherwise.)
     m_ringingSelfCheckTimer.stop();
@@ -7256,6 +7474,8 @@ void CallManager::onParticipantLeftCall(const QString &sessionId)
     m_requestOfferRejections.remove(sessionId);   // 0.52.7 — offer landed; clear rejection budget
     m_parkedOffers.dropPeer(sessionId);           // its MCU handles die with the leave
     m_subCandidates.forgetPeer(sessionId);
+    m_silentReask.remove(sessionId);              // no-sound re-ask: count and waiting request
+    m_offerHoldUntil.remove(sessionId);
 
     // Remove subscriber pipeline for this peer
     if (m_subscribePipelines.contains(sessionId)) {
@@ -7296,6 +7516,26 @@ void CallManager::onParticipantLeftCall(const QString &sessionId)
         const bool isOneToOne = isOneToOneCall();
         const QString peerUserId = m_signaling->userIdForSession(sessionId);
         if (!isOneToOne || peerUserId.isEmpty()) {
+            // #121 -- in a group call m_remoteSessionId is normally empty; it is set
+            // here only when the room's type was not known as the call was accepted
+            // (a room created seconds before, not in the list yet), which keeps the
+            // caller as "the peer". If others are still in the call, only that person
+            // goes (removeParticipant above): the call carries on, as for any group
+            // member. With nobody else left, the call ends as before.
+            if (!isOneToOne && m_state != Incoming) {
+                const QString self = m_signaling->sessionId();
+                bool othersRemain = false;
+                for (auto it = m_participants.constBegin(); it != m_participants.constEnd(); ++it) {
+                    if (it.key() != sessionId && it.key() != self) { othersRemain = true; break; }
+                }
+                if (othersRemain) {
+                    qInfo() << "CallManager: first joiner" << sessionId.left(20)
+                            << "left a group call others are still in -- not ending (#121)";
+                    m_remoteSessionId.clear();
+                    emit callInfoChanged();
+                    return;
+                }
+            }
             qDebug() << "CallManager: remote peer left call ("
                      << (!isOneToOne ? "group" : "guest")
                      << ") -- ending";
@@ -7590,6 +7830,11 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
             p->setAudioLevel(level);
             p->noteAudioLevelForVad(level);
         }
+        // Received audio that is PLAYED, for the publisher's "AEC reference silent while
+        // received audio plays" diagnosis. Not another device of our own account: its
+        // playback is muted after the meter, so its level says nothing about the speaker.
+        if (m_publishPipeline && !m_ownDeviceSids.contains(fromSessionId))
+            m_publishPipeline->noteReceivedAudioPeak(talq::peakDbFromMeterLevel(level));
     });
 
     connect(sub, &SubscribeWebrtcSrc::peerClientInfo,
@@ -7774,6 +8019,7 @@ void CallManager::onAnswerReceived(const QString &fromSessionId, const QString &
 
     // MCU answer to our publisher offer (from our own session ID)
     if (m_publishPipeline) {
+        m_pubOfferBeforeJoin = false;   // #130: the server took the offer
         m_publishPipeline->setRemoteAnswer(sdp);
         qDebug() << "CallManager: set publisher remote answer";
 

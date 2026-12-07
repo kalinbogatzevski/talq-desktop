@@ -116,6 +116,7 @@ inline std::string personShiftChipText(ShiftState state,
     case ShiftState::OnShift:  return "Working";
     case ShiftState::OnBreak:  return "On break";
     case ShiftState::OffShift: return "Outside hours";
+    case ShiftState::OutOfOffice: return "OOO";
     case ShiftState::Unknown:  break;
     }
     return {};

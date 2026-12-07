@@ -247,6 +247,10 @@ signals:
     // request offer."). Carries NO sid (the HPB error has none); CallManager
     // correlates it to the peers it currently has a requestoffer outstanding for.
     void requestOfferRejected();
+    // #130 -- the server refused a publisher offer ("not_allowed: Not allowed to
+    // publish.", hub.go processMcuMessage: no publish permission). No sid either;
+    // CallManager decides whether it was the early offer of an answered call.
+    void publishOfferRejected();
     // Our OWN session's inCall flags as listed in an HPB participants update for
     // `roomToken` (every update, not only changes). CallManager treats inCall>0
     // after its join POST as proof the join committed, even while that POST's
@@ -299,11 +303,13 @@ private:
     // URL, pool and hello auth, then connect.
     void onSettingsFetched(bool ok, const QJsonObject &data);
     void connectWebSocket();
-    // Probe the candidate HPB pool (Nextcloud server + branded-build pool) and
+    // Probe the candidate HPB pool (Nextcloud server + the organisation's pool) and
     // connect to the nearest reachable one; fail-safe to the Nextcloud default.
     void selectNearestHpbAndConnect();
     // The candidate HPB urls, deduplicated by host, Nextcloud's server first.
     QStringList hpbCandidateUrls() const;
+    // Whether a candidate has the same host as `url` (case-insensitive).
+    bool hpbHostIsCandidate(const QString &url) const;
     // A server pinned by hand (per-instance or QSettings override).
     bool manualHpbPin() const;
     // Measure TCP:443 RTT to every candidate WITHOUT touching the live socket,
@@ -419,10 +425,11 @@ private:
     // Nextcloud (apps/spreed) may include in the signaling-settings response
     // alongside the single "server" it already picked. Unpatched/stock
     // Nextcloud omits it entirely, so this is just empty -- selectNearestHpbAndConnect()
-    // falls back to exactly today's behaviour. Populated for BOTH generic and
-    // branded builds (the source is the user's own Nextcloud, not brand infra),
-    // unlike TalQHpb::kPool which is branded-only.
+    // falls back to exactly today's behaviour. The source is the user's own Nextcloud,
+    // not a built-in pool.
     QStringList m_discoveredHpbPool;
+    QString m_serverAssignedHpbUrl;
+    mutable QStringList m_lastLoggedHpbPool;
     QString m_userId;
     QString m_ticket;
     QString m_helloV2Token;   // signed JWT for hello v2.0 (preferred when present)

@@ -110,10 +110,8 @@ private slots:
     void onAuthenticationFailed(const QString &reason);
 
 private:
-#ifndef TALQ_BRANDED
     void watchOrganisation();
     void onOrganisationChanged();
-#endif
     void lookupCustomer(const QString &callId, const QString &caller);
     void dropCard(const QString &callId, int lingerMs);
     void repositionCards();
@@ -148,11 +146,9 @@ private:
     PainterTheme::Theme m_theme = PainterTheme::Theme::Vivid;
     bool m_doNotDisturb = false;
 
-#ifndef TALQ_BRANDED
     // Organisation::changed, and what start() last connected with.
     QMetaObject::Connection m_organisationWatch;
     bool m_startedEnabled = false;
     QUrl m_startedServer;
     bool m_startedWithToken = false;
-#endif
 };

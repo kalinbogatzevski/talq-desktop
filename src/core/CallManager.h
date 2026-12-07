@@ -34,9 +34,11 @@
 #include "core/ShareCapPolicy.h"        // screen-share quality level -> encode cap
 #include "core/SubscribeOfferPolicy.h"  // parked offers, per-sid candidate routing, requestoffer gate
 #include "core/CallJoinPolicy.h"        // STUN/TURN cache, media-start barrier, join-failure decisions
+#include "core/EarlyOfferPolicy.h"      // #130: an answered call offers its media while the join is on its way
 #include "core/CallRecoveryPolicy.h"    // publisher rebuild deadline/gates, subscriber recovery by phase
 #include "core/SubscriberRxStallPolicy.h" // inbound packets-received stall (audio-only peers)
 #include "core/SubscriberIceStallPolicy.h" // ICE "new" with zero remote candidates (any peer, video or not)
+#include "core/SilentPeerReaskPolicy.h"   // connected, microphone on, no sound: ask again with growing gaps
 #include "core/PublisherSidPolicy.h"      // stale answers/candidates for a replaced camera sid
 #include "core/SecondDeviceRingPolicy.h"  // no ring / no status revert for a call we're in elsewhere
 
@@ -469,6 +471,14 @@ private:
     void failCallJoin(int statusCode);               // the old "Couldn't start the call" path
     void maybeStartCallMedia();
     void startCallMedia();                           // publisher + peer discovery (was the join callback body)
+    // #130 -- an ANSWERED call builds and offers its publisher while the join POST
+    // is still on its way (decision: talq::shouldStartPublisherEarly). Tried when
+    // the POST goes out and when STUN/TURN land; the rest of startCallMedia (peer
+    // discovery, requests for their streams) still waits for the join.
+    void maybeStartPublisherEarly();
+    // Stop and forget the camera publisher, signals first: its server-side
+    // publisher was refused or is gone (room re-join, session reset).
+    void dropPublisher(const char *why);
     void flushDeferredRequestOffers();               // requestoffers held until our join was confirmed
     // Request the stream of every in-call peer that has media but no subscriber.
     // Called by the periodic onLoadTick sweep AND the moment our own join is
@@ -487,9 +497,16 @@ private:
     // async join / reconcile / STUN-TURN callback captures it; a mismatch means
     // the call it belonged to is gone (hung up, torn down, replaced).
     int  m_callGen = 0;
+    int  m_iceFetchStartGen = -1;   // #130: m_callGen when the STUN/TURN fetch in flight (or last) was started
     bool m_joinIsOutgoing = false;    // startCall (true) vs acceptCall (false)
     talq::JoinPostLedger m_joinPosts; // POST call/{token}s of THIS call: sent / in flight / unresolved
     bool m_callMediaStarted = false;  // startCallMedia() already ran for this call
+    // #130 -- this call lost an early publisher (refused, room re-join, session
+    // reset, failed build): its next one waits for the join, the old order.
+    bool m_earlyOfferBlocked = false;
+    // #130 -- our camera offer left before the join was confirmed and has no
+    // answer yet: the one a "not allowed to publish" refusal can be about.
+    bool m_pubOfferBeforeJoin = false;
     talq::OwnJoinGate m_ownJoin;      // our own session confirmed in the call
 
     // STUN/TURN for pipelines. Fetched per call at join time (in parallel with
@@ -555,7 +572,9 @@ private:
     // A subscriber feed died mid-call (SFU end-session / its webrtcbin ICE
     // went "failed" — both happen on a normal publisher renegotiation).
     // Tear down just that subscriber and re-subscribe; never kill the call.
-    void recoverSubscriber(const QString &sessionId, const QString &reason);
+    // askAfterMs > 0: the new request goes out only that long after the old
+    // subscriber was dropped (the no-sound re-ask; see m_offerHoldUntil).
+    void recoverSubscriber(const QString &sessionId, const QString &reason, int askAfterMs = 0);
     // Another device of OUR OWN account in this call (same userId, another session: the
     // phone, a second PC) has its playback silenced and its video kept. Its microphone hears
     // our speakers, so playing it out builds a feedback loop. No-op until the peer's userId is
@@ -753,6 +772,19 @@ private:
     // unlike m_subStall it is NOT pruned there -- only when the peer's subscriber
     // goes away for good (dropSubscriber / peer left / swept) and at teardown.
     QHash<QString, SubscriberIceStallPolicy> m_subIceStall;
+    // The no-sound re-ask (core/SilentPeerReaskPolicy.h, as TalQ for Android
+    // 0.13.7): a connected subscriber that brings no audio while the peer's
+    // microphone is on. Per PEER, and like m_subIceStall NOT pruned by
+    // recoverSubscriber or when a subscriber stops: its ask count and the time of
+    // the last ask must outlive the subscriber it rebuilt, or the gaps never grow
+    // (m_subscriberRecoveries resets on every connect). Forgotten when the peer
+    // leaves or its session is dropped, on a signaling session reset, at teardown.
+    QHash<QString, talq::SilentPeerReask> m_silentReask;
+    // sessionId -> wall ms until which requestPeerStream sends nothing for that
+    // peer: recoverSubscriber(askAfterMs) dropped its subscriber and its own timer
+    // sends the request then. An expiry, never a bare flag, so an entry whose
+    // timer never ran cannot swallow every later request for that peer.
+    QHash<QString, qint64> m_offerHoldUntil;
     // Per-tile signal-quality glyph. updateCallStats() ticks each subscriber's
     // SignalQualityPolicy every 2 s alongside m_subStall, from
     // SubscribeWebrtcSrc::pollInboundRtp()'s windowed loss/jitter, and

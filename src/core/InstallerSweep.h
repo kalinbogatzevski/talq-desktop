@@ -5,17 +5,14 @@
 //
 // The installer is saved under its published asset name, in the folder TempFileLogic.h sweeps
 // (which leaves installers alone):
-//   TalQ-v<version>-Setup.exe             the generic build's installer
-//   <channel>-TalQ-v<version>-Setup.exe   a branded build's installer, where <channel> is the
-//                                         build's update channel id, compared without case
-// UpdateChecker::startDownload() clears older installers, but only when the NEXT download starts
-// and only by the first shape. So a branded build kept every installer it ever ran (one ~60 MB
-// file per update), and every build kept the last one for good. This sweep, run once a session,
+//   TalQ-v<version>-Setup.exe
+// UpdateChecker::startDownload() clears older installers, but only when the NEXT download starts,
+// so the last one was kept for good. This sweep, run once a session,
 // removes each installer whose version is the running one or older: that install has happened or
 // been passed by, and the file is only dead weight that also draws AV attention.
 //
 // The rules, pinned by installer-sweep-test:
-//   - by exact SHAPE: the whole name must be one of the two above, the version two to four runs of
+//   - by exact SHAPE: the whole name must be the one above, the version two to four runs of
 //     at most six digits; anything looser is kept. VersionCompare's parser is lenient ("" reads as
 //     0, letters are skipped), so a name is never handed to it unchecked;
 //   - only versions <= the running one: a newer installer may be the next update, and it stays
@@ -62,28 +59,15 @@ inline bool isPlainVersion(const std::string &v)
     return segments >= 2 && segments <= 4;
 }
 
-// The version in an installer name of exactly one of the two shapes, or "" for any other name.
-// `channel` is a branded build's update channel id; "" (the generic build) means no prefixed name
-// is ours.
-inline std::string installerVersionOf(const std::string &fileName, const std::string &channel)
+// The version in an installer name of exactly the shape above, or "" for any other name.
+inline std::string installerVersionOf(const std::string &fileName)
 {
     static const std::string kStem = "TalQ-v";
     static const std::string kTail = "-Setup.exe";
-    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c; };
 
-    std::size_t from = 0;
-    if (fileName.compare(0, kStem.size(), kStem) != 0) {
-        const std::size_t n = channel.size();
-        if (n == 0 || fileName.size() <= n + 1 || fileName[n] != '-')
-            return std::string();
-        for (std::size_t i = 0; i < n; ++i)
-            if (lower(fileName[i]) != lower(channel[i]))
-                return std::string();
-        from = n + 1;
-        if (fileName.compare(from, kStem.size(), kStem) != 0)
-            return std::string();
-    }
-    from += kStem.size();
+    if (fileName.compare(0, kStem.size(), kStem) != 0)
+        return std::string();
+    const std::size_t from = kStem.size();
     if (fileName.size() < from + kTail.size()
         || fileName.compare(fileName.size() - kTail.size(), kTail.size(), kTail) != 0)
         return std::string();
@@ -92,25 +76,24 @@ inline std::string installerVersionOf(const std::string &fileName, const std::st
 }
 
 // The name UpdateChecker saves a downloaded installer under in the temp folder: the published
-// asset name when it is exactly one of the two shapes above (every release's is: the release
+// asset name when it is exactly the shape above (every release's is: the release
 // script refuses a version that is not plain digits), otherwise the fixed "TalQ-Setup.exe". The
 // asset name comes from the update manifest and is joined onto the temp folder's path, so a name
 // carrying a separator, "..", a drive or stream colon, or anything else, is never used as a path.
 // Only the local name falls back; the download still comes from the manifest's URL, and an update
 // is never refused over its name (a client that refuses its manifest cannot be updated out of it).
-inline std::string installerDownloadName(const std::string &assetName, const std::string &channel)
+inline std::string installerDownloadName(const std::string &assetName)
 {
-    return installerVersionOf(assetName, channel).empty() ? std::string("TalQ-Setup.exe")
+    return installerVersionOf(assetName).empty() ? std::string("TalQ-Setup.exe")
                                                           : assetName;
 }
 
 // True when `fileName` is an installer of `runningVersion` or older.
-inline bool installerIsSpent(const std::string &fileName, const std::string &channel,
-                             const std::string &runningVersion)
+inline bool installerIsSpent(const std::string &fileName, const std::string &runningVersion)
 {
     if (!isPlainVersion(runningVersion))
         return false;
-    const std::string v = installerVersionOf(fileName, channel);
+    const std::string v = installerVersionOf(fileName);
     return !v.empty() && !versionNewer(v, runningVersion);
 }
 
@@ -125,7 +108,6 @@ struct InstallerSweepResult {
 // must stay whatever their version; empty entries are ignored.
 inline InstallerSweepResult sweepSpentInstallers(const QString &dirPath,
                                                  const std::string &runningVersion,
-                                                 const std::string &channel,
                                                  const QStringList &keepPaths)
 {
     InstallerSweepResult r;
@@ -145,9 +127,9 @@ inline InstallerSweepResult sweepSpentInstallers(const QString &dirPath,
         if (!fi.isFile() || fi.isSymLink())
             continue;
         const std::string name = fi.fileName().toStdString();
-        if (installerVersionOf(name, channel).empty())
+        if (installerVersionOf(name).empty())
             continue;   // not one of ours
-        if (!installerIsSpent(name, channel, runningVersion)
+        if (!installerIsSpent(name, runningVersion)
             || keepNames.contains(fi.fileName(), Qt::CaseInsensitive)) {
             ++r.kept;
             continue;

@@ -3,6 +3,7 @@
 #include "core/ForwardLogic.h"
 #include "core/LocalFileName.h"
 #include "core/MultiFileLogic.h"
+#include "core/OutboxStore.h"
 #include "models/MessageListModel.h"
 #include <QPointer>
 #include "core/MessageCache.h"
@@ -683,6 +684,7 @@ void MessageListModel::loadHistory()
             // it to its real copy here, as refreshLatest and the poller do, or both
             // would be drawn until the next refresh.
             replaceTempByReferenceId(m);
+            adoptTopicRoot(m);
             if (m_messageIds.contains(m.id))
                 continue;
             if (!passesThreadFilter(m))
@@ -785,6 +787,7 @@ void MessageListModel::loadHistoryUntil(int messageId)
                     Message m = Message::fromJson(obj);
                     if (absorbControlMessage(obj, m))
                         continue;
+                    adoptTopicRoot(m);
                     if (m_messageIds.contains(m.id))
                         continue;
                     if (!passesThreadFilter(m))
@@ -1007,6 +1010,14 @@ void MessageListModel::refreshLatest()
         for (const auto &existing : m_messages)
             m_messageIds.insert(existing.id);
 
+        // A root held (from the cache, or a poll that read it too early) as in no topic,
+        // whose topic's notice is in this page: filed before the page is merged.
+        const QHash<int, TopicMade> madeTopics = topicsCreatedIn(data);
+        if (!madeTopics.isEmpty()) {
+            refileTopicRoots(madeTopics);
+            emit topicsCreated();
+        }
+
         // [BUG1] trace (verbose only): data is newest-first, so data[0].id is
         // the server's newest. If fetchedNewest carries the missing message
         // but the final model newest (logged at DONE) does not, it was lost in
@@ -1047,6 +1058,7 @@ void MessageListModel::refreshLatest()
                 continue;
             // 0.41.3-beta — own-message echo dedup (see onMessagesReceived).
             replaceTempByReferenceId(m);
+            adoptTopicRoot(m);   // a root held from before its topic existed (before the filter)
             if (!passesThreadFilter(m)) continue;
 
             if (!m_messageIds.contains(m.id)) {
@@ -1352,11 +1364,14 @@ void MessageListModel::runGapFillStep()
         }
         QVector<Message> filled;
         int               oldestInPage = std::numeric_limits<int>::max();
+        if (refileTopicRoots(topicsCreatedIn(data)) > 0)
+            emit topicsCreated();
         for (const auto &val : data) {
             const QJsonObject obj = val.toObject();
             Message m = Message::fromJson(obj);
             if (absorbControlMessage(obj, m))
                 continue;
+            adoptTopicRoot(m);
             // 0.41.3-beta — same client-side filter as the receive paths.
             if (!passesThreadFilter(m)) continue;
             oldestInPage = qMin(oldestInPage, m.id);
@@ -1420,6 +1435,14 @@ void MessageListModel::onMessagesReceived(const QJsonArray &messages)
     for (const auto &existing : m_messages)
         m_messageIds.insert(existing.id);
 
+    // A topic made since its first post was read: that post is filed in its topic
+    // (the rows held now, and the copy in this batch below), not left in General.
+    const QHash<int, TopicMade> madeTopics = topicsCreatedIn(messages);
+    if (!madeTopics.isEmpty()) {
+        refileTopicRoots(madeTopics);
+        emit topicsCreated();
+    }
+
     // [BUG1] trace (verbose only).
     if (TalqLog::g_verbose)
         qDebug().nospace() << "[BUG1] onMessagesReceived n=" << messages.size()
@@ -1432,6 +1455,11 @@ void MessageListModel::onMessagesReceived(const QJsonArray &messages)
     for (const auto &val : messages) {
         const QJsonObject obj = val.toObject();
         Message m = Message::fromJson(obj);
+        if (m.threadId <= 0 && !madeTopics.isEmpty()) {
+            const auto made = madeTopics.constFind(m.id);
+            if (made != madeTopics.cend())
+                fileAsTopicRoot(m, made.value());   // (a copy read too early; its cached JSON goes in with the batch)
+        }
         if (m.systemMessage == QLatin1String("history_cleared")) {
             // Whole-conversation clear (DELETE /chat/{token}) — purge locally on
             // every device that receives the event (actor + peer). Upstream says
@@ -1555,6 +1583,14 @@ void MessageListModel::onMessagesReceived(const QJsonArray &messages)
 
 static qint64 outboxNowMs() { return QDateTime::currentMSecsSinceEpoch(); }
 
+// The id of an unsent message's row: negative, unique for the process, newer = more negative.
+// Shared by sendMessage and restoreOutbox, so a restored message can never take a live one's id.
+static int nextOutboxTempId()
+{
+    static int counter = -1;
+    return counter--;
+}
+
 int MessageListModel::newestRealId() const
 {
     for (const auto &m : m_messages)
@@ -1590,6 +1626,7 @@ QVector<talq::OutboxMessage> MessageListModel::outboxForInstallGate() const
     for (const auto &e : m_outbox) {
         talq::OutboxMessage m;
         m.roomToken = e.token;
+        m.tempId = e.tempId;
         m.sentAtMs = e.sentAtMs;
         m.givenUp = e.permanent;
         m.inFlight = e.inFlight;
@@ -1635,6 +1672,13 @@ MessageListModel::ToastFacts MessageListModel::toastFactsAt(int row) const
 void MessageListModel::clearOutbox()
 {
     clearFileQueue();   // files still waiting to upload belong to the session that just ended
+    // The file goes whatever is in memory: it may hold messages not restored yet (logout before
+    // the conversation list loaded). One file of one account, so the owner, which the logout has
+    // already cleared from ApiClient, is not needed to find it.
+    if (!talq::outboxstore::remove(talq::outboxstore::defaultPath()))
+        qWarning() << "SendOutbox: could not delete the unsent messages kept on disk";
+    m_outboxLoadedFor.clear();
+    m_outboxSavedBytes.clear();
     if (m_outbox.isEmpty() && m_sendQueue.isEmpty()) return;
     qInfo().nospace() << "SendOutbox: cleared (" << m_outbox.size()
                       << " unsent message(s) dropped -- session ended)";
@@ -1646,6 +1690,151 @@ void MessageListModel::clearOutbox()
     m_sendQueue.clear();
     // m_probing is left alone on purpose: a probe in flight clears its own entry
     // when its reply lands, and the reply finds no entries to act on.
+    syncOutboxTimer();
+}
+
+void MessageListModel::persistOutbox()
+{
+    if (m_api->user().isEmpty() || m_api->serverUrl().isEmpty()) return;   // nobody signed in
+    const QString owner = outboxOwner();
+    // Never before this account's file has been read: the write would replace what an earlier run
+    // left unsent before it was taken up.
+    if (owner != m_outboxLoadedFor) return;
+    QVector<talq::outboxstore::Record> records;
+    records.reserve(m_outbox.size());
+    for (const auto &e : m_outbox) {
+        if (e.owner != owner) continue;    // another account's entry is dropped by outboxTick
+        talq::outboxstore::Record r;
+        r.token = e.token;
+        r.referenceId = e.referenceId;
+        r.text = e.text;
+        r.replyToId = e.replyToId;
+        r.replyTo = e.replyTo;
+        r.threadId = e.threadId;
+        r.silent = e.silent;
+        r.forward = e.forward;
+        r.sentAtSecs = e.sentAtSecs;
+        r.sentAtMs = e.sentAtMs;
+        r.knownNewestId = e.knownNewestId;
+        r.readMarkerAtSend = e.readMarkerAtSend;
+        r.postAttempts = e.postAttempts;
+        r.everPosted = e.everPosted;
+        r.permanent = e.permanent;
+        r.lastStatus = e.lastStatus;
+        r.lastPostMs = e.everPosted ? e.inFlightSinceMs : 0;
+        records.append(r);
+    }
+    const QByteArray bytes = records.isEmpty() ? QByteArray()
+                                               : talq::outboxstore::encode(owner, records);
+    if (bytes == m_outboxSavedBytes && !m_outboxSavedBytes.isNull()) return;
+    if (talq::outboxstore::save(talq::outboxstore::defaultPath(), owner, records)) {
+        // An empty outbox is remembered as "" (not null), so the next empty one is skipped too.
+        m_outboxSavedBytes = bytes.isNull() ? QByteArray("") : bytes;
+    } else {
+        m_outboxSavedBytes.clear();
+        // Never the text: only that the copy on disk may now be behind.
+        qWarning().nospace() << "SendOutbox: could not write " << records.size()
+                             << " unsent message(s) to disk -- they are still kept in memory";
+    }
+}
+
+void MessageListModel::restoreOutbox()
+{
+    if (m_api->user().isEmpty() || m_api->serverUrl().isEmpty()) return;   // nobody signed in
+    const QString owner = outboxOwner();
+    if (owner == m_outboxLoadedFor) return;
+
+    const QString path = talq::outboxstore::defaultPath();
+    bool otherOwner = false, unreadable = false;
+    const QVector<talq::outboxstore::Record> kept =
+        talq::outboxstore::load(path, owner, &otherOwner, &unreadable);
+    if (unreadable) {
+        // There but not readable now (locked by another program, no access): not "nothing kept".
+        // Not marked as read, so nothing is written over it, and the next list refresh tries again.
+        qWarning() << "SendOutbox: the unsent messages kept on disk could not be read -- will try again";
+        return;
+    }
+    m_outboxLoadedFor = owner;
+    m_outboxSavedBytes.clear();
+    if (otherOwner) {
+        // Normally gone already (logout deletes it); never shown to, or sent as, this account.
+        qInfo() << "SendOutbox: unsent messages of another account found on disk -- deleted, not restored";
+        talq::outboxstore::remove(path);
+    }
+
+    const qint64 now = outboxNowMs();
+    int restored = 0, givenUp = 0;
+    for (const auto &r : kept) {
+        bool known = false;
+        for (const auto &o : m_outbox)
+            if (o.referenceId == r.referenceId) { known = true; break; }
+        if (known) continue;
+        // Already in the open room's loaded history: it landed before the last run ended.
+        if (r.token == m_token) {
+            int landedId = 0;
+            for (const auto &m : m_messages)
+                if (m.id > 0 && m.referenceId == r.referenceId) { landedId = m.id; break; }
+            if (landedId > 0) {
+                qInfo().nospace() << "SendOutbox: a message kept from the last run is already on the"
+                                     " server token=" << r.token << " id=" << landedId;
+                continue;
+            }
+        }
+
+        OutboxEntry e;
+        e.token = r.token;
+        e.owner = owner;
+        e.tempId = nextOutboxTempId();
+        e.text = r.text;
+        e.referenceId = r.referenceId;
+        e.replyToId = r.replyToId;
+        e.replyTo = r.replyTo;
+        e.threadId = r.threadId;
+        e.silent = r.silent;
+        e.forward = r.forward;
+        e.sentAtSecs = r.sentAtSecs;
+        e.sentAtMs = r.sentAtMs;
+        // Kept as it was: a newer id would let a history window "prove" absence it cannot prove.
+        e.knownNewestId = r.knownNewestId;
+        e.readMarkerAtSend = r.readMarkerAtSend;
+        e.postAttempts = r.postAttempts;
+        e.permanent = r.permanent;
+        e.lastStatus = r.lastStatus;
+        // Its first attempt is UNKNOWN, whatever the file says: the process may have ended between
+        // the write and the POST, or with the POST on its way. everPosted makes the history check
+        // the only way it is sent again (SendRetryPolicy afterProbe): found = delivered, provably
+        // absent = sent again, anything else = a failed bubble with Retry, never a blind POST.
+        e.everPosted = true;
+        e.inFlight = false;
+        e.slow = false;
+        e.manual = false;
+        e.inFlightSinceMs = qMin(r.lastPostMs, now);
+        e.lastActivityMs = now;
+        // A POST that left shortly before the process ended may still be queued on the server:
+        // the first check waits as long as after a slow failure (SendRetryPolicy kSlowFailureSettleMs),
+        // counted from when it left. A clock that stepped is brought back by sanitizeNextTryMs.
+        e.nextTryMs = now;
+        if (r.lastPostMs > 0)
+            e.nextTryMs = qMax(now, r.lastPostMs + talq::sendretry::kSlowFailureSettleMs);
+        e.nextTryMs = talq::sendretry::sanitizeNextTryMs(e.nextTryMs, now);
+        // A floor no recovery hint and no Retry may pull the first check under (kickOutbox and
+        // retryMessage would otherwise check it 3 s after the restart).
+        e.settleUntilMs = e.nextTryMs;
+        m_outbox.append(e);
+        ++restored;
+        if (e.permanent) ++givenUp;
+    }
+
+    if (restored > 0) {
+        qInfo().nospace() << "SendOutbox: restored " << restored
+                          << " unsent message(s) from the last run (" << givenUp
+                          << " given up, waiting for Retry or Discard) -- each is checked against"
+                             " the room's history before anything is sent again";
+        reinsertOutboxTemps();   // the room may already be open
+    }
+    // Rewrites the file for this account: a message that could not be read back is dropped from it,
+    // and a file that held nothing usable is removed.
+    persistOutbox();
     syncOutboxTimer();
 }
 
@@ -1738,6 +1927,15 @@ void MessageListModel::refreshRowStatus(int tempId)
     }
 }
 
+// A forward to another room (or to the open room while a topic is shown) has no bubble on screen
+// when it fails: say so once, when the outbox stops trying on its own (its bubble in that room
+// still offers Retry and Discard).
+void MessageListModel::noteForwardGivenUp(const OutboxEntry &e)
+{
+    if (e.forward && (e.token != m_token || !entryVisibleInView(e)))
+        emit forwardFailedInOtherRoom(e.token);
+}
+
 void MessageListModel::syncOutboxTimer()
 {
     bool active = false;
@@ -1761,6 +1959,7 @@ bool MessageListModel::dropOutboxEntry(int tempId)
             if (it->isEmpty()) m_sendQueue.erase(it);
         }
         syncOutboxTimer();
+        persistOutbox();
         return true;
     }
     return false;
@@ -1815,6 +2014,9 @@ void MessageListModel::startAttempt(int tempId)
     qInfo().nospace() << "SendOutbox: POST token=" << token << " temp=" << tempId
                       << " attempt=" << e->postAttempts << " len=" << e->text.length();
     refreshRowStatus(tempId);
+    // On disk, marked as posted, BEFORE the request leaves: from here on a quit or a crash keeps
+    // it as "may be on the server", which only the history check can settle.
+    persistOutbox();
 
     m_api->post("apps/spreed/api/v1/chat/" + token, postBodyFor(*e),
         [this, tempId, seq, token](bool ok, const QJsonObject &data, int status) {
@@ -1886,6 +2088,7 @@ void MessageListModel::onAttemptFinished(int tempId, quint64 seq, const QString 
         qInfo().nospace() << "SendOutbox: giving up token=" << token << " temp=" << tempId
                           << " status=" << status << " attempts=" << e->postAttempts
                           << " (needs a manual retry)";
+        noteForwardGivenUp(*e);
     } else {
         e->nextTryMs = e->lastActivityMs + outcome.nextTryDelayMs;
         qInfo().nospace() << "SendOutbox: attempt failed token=" << token << " temp=" << tempId
@@ -1895,6 +2098,7 @@ void MessageListModel::onAttemptFinished(int tempId, quint64 seq, const QString 
     m_sendQueue.remove(token);    // whatever was queued behind this waits behind it
     refreshRowStatus(tempId);
     syncOutboxTimer();
+    persistOutbox();
 }
 
 void MessageListModel::deliverReal(const QString &token, int tempId, const Message &real)
@@ -2013,6 +2217,7 @@ void MessageListModel::outboxTick()
     // one hours away, and a stepped-back in-flight stamp a watchdog that never fires.
     for (auto &e : m_outbox) {
         e.nextTryMs = talq::sendretry::sanitizeNextTryMs(e.nextTryMs, now);
+        e.settleUntilMs = qMin(e.settleUntilMs, talq::sendretry::sanitizeNextTryMs(e.settleUntilMs, now));
         if (e.inFlightSinceMs > now) e.inFlightSinceMs = now;
     }
 
@@ -2039,7 +2244,12 @@ void MessageListModel::outboxTick()
         m_sendQueue.remove(e.token);
         released.append(e.tempId);
     }
-    for (int id : released) refreshRowStatus(id);
+    for (int id : released) {
+        refreshRowStatus(id);
+        if (const OutboxEntry *e = findEntry(id); e && e->permanent)
+            noteForwardGivenUp(*e);
+    }
+    if (!released.isEmpty()) persistOutbox();
 
     // One probe per room, started only by that room's OLDEST active entry: the
     // ones behind it share its fate, so a retry never overtakes an older message.
@@ -2132,8 +2342,13 @@ void MessageListModel::probeToken(const QString &token)
                               << " http=" << httpStatus << " error=" << reply->errorString()
                               << (giveUp ? " -- giving up on this room's unsent messages"
                                          : " -- will try again");
-            for (int id : touched) refreshRowStatus(id);
+            for (int id : touched) {
+                refreshRowStatus(id);
+                if (const OutboxEntry *failed = findEntry(id); giveUp && failed)
+                    noteForwardGivenUp(*failed);
+            }
             syncOutboxTimer();
+            if (giveUp && !touched.isEmpty()) persistOutbox();
             return;
         }
 
@@ -2192,7 +2407,10 @@ void MessageListModel::probeToken(const QString &token)
             qInfo().nospace() << "SendOutbox: history window does not provably cover temp=" << id
                               << " -- not re-sending automatically (could duplicate); Retry forces it";
             refreshRowStatus(id);
+            if (const OutboxEntry *failed = findEntry(id))
+                noteForwardGivenUp(*failed);
         }
+        if (!giveUp.isEmpty()) persistOutbox();
         for (const auto &d : delivered) {
             qInfo().nospace() << "SendOutbox: already on the server token=" << token
                               << " temp=" << d.first << " id=" << d.second.id << " -- not re-sending";
@@ -2212,7 +2430,8 @@ void MessageListModel::kickOutbox()
     bool any = false;
     for (auto &e : m_outbox) {
         if (e.permanent || e.inFlight) continue;
-        e.nextTryMs = talq::sendretry::kickedNextTryMs(e.nextTryMs, now, e.lastActivityMs);
+        e.nextTryMs = qMax(talq::sendretry::kickedNextTryMs(e.nextTryMs, now, e.lastActivityMs),
+                           e.settleUntilMs);
         any = true;
     }
     if (!any) return;
@@ -2241,12 +2460,14 @@ void MessageListModel::retryMessage(int tempId)
     e->lastActivityMs = outboxNowMs();
     // "Now" is for the room's whole queue: a message behind an older one that is
     // waiting out a backoff would otherwise sit until that deadline, because only
-    // the oldest active entry of a room may start a check.
+    // the oldest active entry of a room may start a check. Never under a restored
+    // message's settle time (restoreOutbox): its last POST may still be queued.
     for (auto &o : m_outbox)
-        if (o.token == e->token && !o.permanent && !o.inFlight) o.nextTryMs = 0;
+        if (o.token == e->token && !o.permanent && !o.inFlight) o.nextTryMs = o.settleUntilMs;
     qInfo().nospace() << "SendOutbox: manual retry token=" << e->token << " temp=" << tempId;
     refreshRowStatus(tempId);
     syncOutboxTimer();
+    persistOutbox();
     QTimer::singleShot(0, this, &MessageListModel::outboxTick);
 }
 
@@ -2291,7 +2512,6 @@ void MessageListModel::sendMessage(const QString &text, int replyToId, bool sile
 {
     if (text.trimmed().isEmpty() || m_token.isEmpty())
         return;
-    emit userSentTo(m_token);
 
     // #26 — in a one_to_one room with exactly one bot enabled, prepend
     // the bot's @-mention so the message reaches it without the user
@@ -2310,9 +2530,19 @@ void MessageListModel::sendMessage(const QString &text, int replyToId, bool sile
     // chat ABOUT code. The current gate triggers only when the message
     // truly already addresses the bot.
     const QString actualText = outgoingText(text, replyToId);
+    queueTextForRoom(m_token, actualText, replyToId, silent, m_threadId, false);
+}
 
-    static int tempIdCounter = -1;
-    int tempId = tempIdCounter--;
+void MessageListModel::queueTextForRoom(const QString &token, const QString &actualText,
+                                         int replyToId, bool silent, int threadId, bool forward)
+{
+    emit userSentTo(token);
+
+    // What an earlier run left unsent is read before the first write of this session, which
+    // would otherwise replace it (normally the conversation list has done this already).
+    restoreOutbox();
+
+    const int tempId = nextOutboxTempId();
 
     // 0.41.3-beta — referenceId for upstream-compatible dedup. SHA-256
     // hex of a unique tag (mirrors `prepareTemporaryMessage.ts:96-120`).
@@ -2330,20 +2560,28 @@ void MessageListModel::sendMessage(const QString &text, int replyToId, bool sile
 
     // Everything needed to send this message again, exactly as it is sent now.
     OutboxEntry entry;
-    entry.token = m_token;
+    entry.token = token;
     entry.owner = outboxOwner();
     // The newest server id this room has right now. A message the server saves
     // from this send on gets a larger one, which is what lets a later history
     // window prove it covers the send (SendRetryPolicy::probeVerdict).
-    entry.knownNewestId = newestRealId();
+    if (token == m_token)
+        entry.knownNewestId = newestRealId();
+    else if (m_conversations) {
+        Conversation room;
+        if (m_conversations->conversationForToken(token, &room))
+            entry.knownNewestId = room.lastMessageId;
+    }
     entry.tempId = tempId;
     entry.text = actualText;
     entry.referenceId = referenceId;
     entry.replyToId = replyToId > 0 ? replyToId : 0;
     entry.silent = silent;
-    entry.threadId = m_threadId > 0 ? m_threadId : 0;
+    entry.forward = forward;
+    entry.threadId = threadId > 0 ? threadId : 0;
     entry.sentAtSecs = QDateTime::currentSecsSinceEpoch();
     entry.sentAtMs = entry.lastActivityMs = outboxNowMs();
+    const bool showHere = token == m_token && entryVisibleInView(entry);
 
     // bug 4 — populate the optimistic message's reply parent from the target
     // already in the model, so the quote renders IMMEDIATELY rather than only
@@ -2384,7 +2622,7 @@ void MessageListModel::sendMessage(const QString &text, int replyToId, bool sile
     // merely in flight (the user typing quickly) does not hold this one back.
     bool behindOlder = false;
     for (const auto &o : m_outbox) {
-        if (o.token == m_token
+        if (o.token == token
             && talq::sendretry::blocksNewSend(o.inFlight, o.permanent)) {
             behindOlder = true;
             break;
@@ -2392,26 +2630,31 @@ void MessageListModel::sendMessage(const QString &text, int replyToId, bool sile
     }
 
     m_outbox.append(entry);
+    persistOutbox();   // a message queued behind an older one is on disk before its POST, too
     const Message optimistic = tempMessageFor(m_outbox.last());
 
-    // Prepend at index 0 (newest-first: new = front)
-    m_messageIds.insert(tempId);
-    beginInsertRows({}, 0, 0);
-    m_messages.prepend(optimistic);
-    endInsertRows();
+    // Prepend at index 0 (newest-first: new = front). A forward to a room that is not open (or to
+    // a topic view it does not belong in) has no row here; opening its room draws it
+    // (reinsertOutboxTemps) while it is unsent.
+    if (showHere) {
+        m_messageIds.insert(tempId);
+        beginInsertRows({}, 0, 0);
+        m_messages.prepend(optimistic);
+        endInsertRows();
 
-    emit messageSent();
-    m_latestArrivedRow = 0;      // our own temp, which is the front row
-    m_latestBatchIds.clear();    // not a received batch: latestBatchRows() is empty
-    emit newMessagesAtEnd();
+        emit messageSent();
+        m_latestArrivedRow = 0;      // our own temp, which is the front row
+        m_latestBatchIds.clear();    // not a received batch: latestBatchRows() is empty
+        emit newMessagesAtEnd();
+    }
 
     // 0.41.2-beta — diagnostic. We're chasing a "zero messages in
     // Refunds thread" field bug where one client's messages don't
     // appear under another client's topic tab. Log the threadId we're
     // actually attaching to the send so the server-side state can be
     // compared against the receiver's topic filter.
-    qInfo().nospace() << "MessageListModel: sendMessage token=" << m_token
-                      << " threadId=" << m_threadId
+    qInfo().nospace() << "MessageListModel: sendMessage token=" << token
+                      << " threadId=" << threadId
                       << " replyTo=" << replyToId
                       << " len=" << actualText.length()
                       << (behindOlder ? " (queued behind an older unsent message)" : "");
@@ -2476,6 +2719,11 @@ void MessageListModel::addReaction(int messageId, const QString &emoji)
     // Shared by both legs. The set is updated from the row's state NOW, not from the state at click
     // time: a poll can change the row while the request is in flight.
     auto done = [this, messageId, currentToken, emoji, retract](bool ok, const QJsonObject &data, int status) {
+        // A failure says so, wherever the user is by now. Not the 400/404 to a retract: that
+        // reaction is already gone, which is what the click asked for.
+        if (!ok && !(retract && (status == 400 || status == 404)))
+            emit quietFailure(retract ? tr("Could not remove the reaction %1.").arg(emoji)
+                                      : tr("Could not add the reaction %1.").arg(emoji));
         if (m_token != currentToken) return;
         auto selfAfter = [&](bool present) {
             QStringList after;
@@ -2595,6 +2843,111 @@ bool MessageListModel::absorbControlMessage(const QJsonObject &obj, const Messag
     }
     if (m.isCallJoinLeave())
         return true;
+    return false;
+}
+
+// The topics a page of server rows says were just made, by root id. The `thread_created`
+// notice is posted inside its topic: isThread is true and threadId is the root message's id
+// (not the notice's own). Its `parent` is the root, as the server has it now, when it says so.
+QHash<int, MessageListModel::TopicMade> MessageListModel::topicsCreatedIn(const QJsonArray &page)
+{
+    QHash<int, TopicMade> out;
+    for (const QJsonValue &v : page) {
+        const QJsonObject o = v.toObject();
+        if (o.value(QStringLiteral("systemMessage")).toString() != QLatin1String("thread_created"))
+            continue;
+        if (!o.value(QStringLiteral("isThread")).toBool())
+            continue;
+        const int root = o.value(QStringLiteral("threadId")).toInt();
+        if (root <= 0 || root == o.value(QStringLiteral("id")).toInt())
+            continue;
+        TopicMade made;
+        made.title = o.value(QStringLiteral("threadTitle")).toString();
+        const QJsonObject parent = o.value(QStringLiteral("parent")).toObject();
+        if (parent.value(QStringLiteral("id")).toInt() == root
+            && parent.value(QStringLiteral("isThread")).toBool()
+            && parent.value(QStringLiteral("threadId")).toInt() == root)
+            made.root = parent;
+        out.insert(root, made);
+    }
+    return out;
+}
+
+// `m`, a message held as in no topic, as the topic's root: the server's own copy when the notice
+// carried it, else what the notice says of it (in the topic, titled), written into the cached
+// JSON as well, since that is what a restart reads back.
+void MessageListModel::fileAsTopicRoot(Message &m, const TopicMade &made)
+{
+    if (!made.root.isEmpty()) {
+        const QString token = m.token;
+        m = Message::fromJson(made.root);
+        if (m.token.isEmpty())
+            m.token = token;   // a `parent` may not repeat it
+        return;
+    }
+    m.threadId = m.id;
+    m.threadTitle = made.title;
+    if (!m.rawJson.isEmpty()) {
+        m.rawJson[QStringLiteral("isThread")] = true;
+        m.rawJson[QStringLiteral("threadId")] = m.id;
+        m.rawJson[QStringLiteral("threadTitle")] = made.title;
+    }
+}
+
+bool MessageListModel::putTopicRoot(int row, const Message &now)
+{
+    // Over the cached copy (keyed by token and id), or a restart brings the old one back.
+    if (m_cache && !m_token.isEmpty())
+        m_cache->saveMessages(m_token, {now});
+    if (passesThreadFilter(now)) {
+        m_messages[row] = now;
+        emit dataChanged(index(row), index(row));
+        return false;
+    }
+    // General no longer shows it.
+    beginRemoveRows(QModelIndex(), row, row);
+    m_messages.removeAt(row);
+    endRemoveRows();
+    m_messageIds.remove(now.id);
+    return true;
+}
+
+int MessageListModel::refileTopicRoots(const QHash<int, TopicMade> &topics)
+{
+    if (topics.isEmpty())
+        return 0;
+    int filed = 0;
+    for (int row = 0; row < m_messages.size(); ++row) {
+        const Message &held = m_messages[row];
+        if (held.id <= 0 || held.threadId > 0)
+            continue;   // a pending message, or already in a topic
+        const auto t = topics.constFind(held.id);
+        if (t == topics.cend())
+            continue;
+        Message now = held;
+        fileAsTopicRoot(now, t.value());
+        ++filed;
+        if (putTopicRoot(row, now))
+            --row;
+    }
+    return filed;
+}
+
+// A page read from the server carries `fresh` already in its topic, while the row held is not:
+// the page's copy is the truth (it is real server JSON). Called before the page's own filter,
+// which would drop a topic's root from General unseen and leave the stale row for good.
+bool MessageListModel::adoptTopicRoot(const Message &fresh)
+{
+    if (fresh.id <= 0 || fresh.threadId != fresh.id || !m_messageIds.contains(fresh.id))
+        return false;
+    for (int row = 0; row < m_messages.size(); ++row) {
+        if (m_messages[row].id != fresh.id)
+            continue;
+        if (m_messages[row].threadId > 0)
+            return false;
+        putTopicRoot(row, fresh);
+        return true;
+    }
     return false;
 }
 
@@ -2917,9 +3270,22 @@ void MessageListModel::enqueueFileSends(const QVector<FileSend> &items)
     // Every file, batch and voice note goes through here, with the room it was started in.
     if (!items.isEmpty() && !items.first().token.isEmpty())
         emit userSentTo(items.first().token);
-    for (const FileSend &fs : items)
+    for (FileSend fs : items) {
+        fs.holdId = QUuid::createUuid().toString(QUuid::Id128);
+        fs.holdSinceMs = outboxNowMs();
         m_fileQueue.append(fs);
+    }
     pumpFileQueue();
+}
+
+QVector<MessageListModel::UploadGateItem> MessageListModel::uploadsForInstallGate() const
+{
+    QVector<UploadGateItem> out;
+    if (m_fileQueueRunning && !m_uploadHoldId.isEmpty())
+        out.append({m_uploadHoldId, m_uploadRoom, m_uploadHoldSinceMs});
+    for (const FileSend &fs : m_fileQueue)
+        out.append({fs.holdId, fs.token, fs.holdSinceMs});
+    return out;
 }
 
 void MessageListModel::pumpFileQueue()
@@ -2929,15 +3295,18 @@ void MessageListModel::pumpFileQueue()
         m_fileQueueRunning = true;
         m_uploadBatchIndex = fs.batchIndex;
         m_uploadBatchTotal = fs.batchTotal;
-        // The watchdog is NOT armed here: it starts with the first progress emission of a real
-        // transfer. A file that cannot even be opened reports its error (possibly a modal box) from
-        // inside startFileSend, and a timer running under that box would fire a false "stopped
-        // responding" if the user left it up.
+        m_uploadRoom = fs.token;
+        m_uploadHoldId = fs.holdId;
+        m_uploadHoldSinceMs = fs.holdSinceMs;
+        // The watchdog is NOT armed here: it starts with the first progress emission (the name
+        // check). A file that cannot even be opened ends that with the end-of-upload edge, which
+        // stops the watchdog, BEFORE it reports its error (possibly a modal box): a timer running
+        // under that box would fire a false "stopped responding" if the user left it up.
         startFileSend(fs);
-        // The engine names the transfer (m_uploadFileName) only when one really started. A file
-        // that could not even be opened ends before that and reports its own error: nothing
-        // is running, so go straight on to the next. Otherwise the end of the transfer comes as
-        // the progress edge handled in the constructor.
+        // The engine names the transfer (m_uploadFileName) when its name check starts; only a send
+        // with no room or no path ends before that: nothing is running, so go straight on to the
+        // next. Otherwise the end of the transfer comes as the progress edge handled in the
+        // constructor (a file that cannot be opened included, after its name check).
         if (m_uploadFileName.isEmpty()) {
             m_fileQueueRunning = false;
             m_fileQueueWatchdog.stop();
@@ -2946,6 +3315,9 @@ void MessageListModel::pumpFileQueue()
     if (!m_fileQueueRunning && m_fileQueue.isEmpty()) {
         m_uploadBatchIndex = 0;
         m_uploadBatchTotal = 0;
+        m_uploadRoom.clear();
+        m_uploadHoldId.clear();
+        m_uploadHoldSinceMs = 0;
         flushBatchFailures();     // a batch says what failed ONCE, when it is over
     }
 }
@@ -2985,12 +3357,26 @@ void MessageListModel::clearFileQueue()
 {
     for (const FileSend &fs : m_fileQueue) {
         if (fs.owned) QFile::remove(fs.path);     // nobody is going to send it now
-        // sendVoiceMessage noted its name when it QUEUED the send; shareUploadedFile, which
-        // consumes it, will never run for a dropped entry.
-        m_voiceMessageFiles.remove(QFileInfo(fs.path).fileName());
+        // Nothing else to forget: a queued file has no upload id yet, so nothing is noted for it
+        // in m_voiceMessageFiles or m_tempUploadSources.
     }
     m_fileQueue.clear();
     m_batchFailures.clear();
+}
+
+// Why a WebDAV step of an upload (the PUT of a file or a chunk, the MOVE that assembles a chunked
+// one) was refused, as the reason clause reportUploadFailure takes; `fallback` for anything a user
+// cannot act on (TalkRefusalPolicy.h UploadFile).
+static QString uploadRefusalReason(int status, const QString &fallback)
+{
+    switch (talq::classifyTalkRefusal(talq::TalkRequest::UploadFile, status, std::string())) {
+    case talq::TalkRefusal::FileTooLarge:
+        return MessageListModel::tr("the file is larger than the server accepts");
+    case talq::TalkRefusal::QuotaExceeded:
+        return MessageListModel::tr("your storage on the server is full");
+    default:
+        return fallback;
+    }
 }
 
 void MessageListModel::startFileSend(const FileSend &fs)
@@ -2999,6 +3385,54 @@ void MessageListModel::startFileSend(const FileSend &fs)
     const bool deleteWhenShared = fs.owned;
     if (fs.token.isEmpty() || filePath.isEmpty()) return;
     const quint64 gen = ++m_uploadGen;     // this upload is now "the one in flight"
+
+    // First the server-side name. The user's own name is kept, but one already on the server from
+    // an EARLIER send would be replaced by this upload (and the earlier message would then show
+    // this file): a WebDAV PROPFIND asks whether it is taken, and "name (2).ext", "name (3).ext"...
+    // are tried until one is free. When the server cannot say (no answer, any other status), a
+    // short random suffix makes the name unique instead (MultiFileLogic.h). The check names the
+    // transfer, so from here on every way out of startFileSend must emit the end-of-upload edge.
+    if (!fs.nameChecked) {
+        const QString namePath = filePath.startsWith(QLatin1String("file:///"))
+            ? QUrl(filePath).toLocalFile() : filePath;
+        const QString base = fs.name.isEmpty()
+            ? talq::multifile::uploadNameFor(talq::resolveJunctionsInPath(namePath)) : fs.name;
+        const QString candidate = talq::multifile::numberedName(base, fs.nameNumber);
+        m_uploadProgress = 0;
+        m_uploadFileName = candidate;
+        emit uploadProgressChanged();
+        const QString path = QStringLiteral("/remote.php/dav/files/") + m_api->user()
+            + QLatin1Char('/') + attachmentFolder() + QLatin1Char('/') + candidate;
+        QMap<QByteArray, QByteArray> checkHeaders;
+        checkHeaders.insert("Depth", "0");
+        auto *check = m_api->davRequest("PROPFIND", path, QByteArray(), checkHeaders, 30000);
+        m_currentUploadReply = check;
+        connect(check, &QNetworkReply::finished, this,
+                [this, check, next = FileSend(fs), base, candidate, gen]() mutable {
+            check->deleteLater();
+            if (gen != m_uploadGen) return;      // given up on (the watchdog has said so)
+            const int status = check->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status == 207 && next.nameNumber < 100) {        // taken: try the next number
+                ++next.nameNumber;
+                startFileSend(next);
+                return;
+            }
+            if (status == 404) {
+                next.name = candidate;                           // free
+            } else {
+                next.name = talq::multifile::suffixedName(
+                    base, QUuid::createUuid().toString(QUuid::Id128).left(8));
+                qInfo().nospace() << "Upload: could not check whether " << candidate
+                                  << " is free (HTTP " << status << ") -- uploading as " << next.name;
+            }
+            next.nameChecked = true;
+            startFileSend(next);
+        });
+        return;
+    }
+    // Bookkeeping is keyed by this upload's id (gen), which the share callback carries: two
+    // uploads of the same name can never take each other's voice flag or temp file.
+    if (fs.voice) m_voiceMessageFiles.insert(gen);
 
     // Accept both raw paths and file:// URLs
     QString localPath = filePath;
@@ -3034,20 +3468,22 @@ void MessageListModel::startFileSend(const FileSend &fs)
             file.setFileName(readPath);
             if (!file.open(QIODevice::ReadOnly)) {
                 // Named after the user's file: the copy's name means nothing to them.
+                m_uploadProgress = -1; m_uploadFileName.clear(); emit uploadProgressChanged();
                 reportUploadFailure(original, file.errorString(),
                                     "Cannot open file: " + localPath + "\n" + file.errorString());
                 QFile::remove(tempCopy);
-                forgetPendingUpload(original);   // never reaches the share
+                forgetPendingUpload(gen);   // never reaches the share
                 return;
             }
         } else {
+            m_uploadProgress = -1; m_uploadFileName.clear(); emit uploadProgressChanged();
             reportUploadFailure(original, openError,
                 "Cannot open file: " + localPath + "\n" + openError
                 + ((copyWhy.isEmpty() || copyWhy == openError)
                        ? QString()
                        : QStringLiteral("\n(") + tr("copy to a temporary file: %1").arg(copyWhy)
                              + QLatin1Char(')')));
-            forgetPendingUpload(original);   // never reaches the share
+            forgetPendingUpload(gen);   // never reaches the share
             return;
         }
     }
@@ -3056,7 +3492,7 @@ void MessageListModel::startFileSend(const FileSend &fs)
     // queue gave it one (MultiFileLogic.h -- the one sanitiser).
     QString fileName = fs.name.isEmpty() ? talq::multifile::uploadNameFor(localPath) : fs.name;
     if (!ownedTempPath.isEmpty())
-        m_tempUploadSources.insert(fileName, ownedTempPath);   // removed when its share succeeds
+        m_tempUploadSources.insert(gen, ownedTempPath);   // removed when its share succeeds
 
     const qint64 fileSize = file.size();
 
@@ -3108,7 +3544,7 @@ void MessageListModel::startFileSend(const FileSend &fs)
     connect(uploadReply, &QNetworkReply::finished, this, [this, uploadReply, fileName, token, share, gen]() {
         uploadReply->deleteLater();
         if (gen != m_uploadGen) {              // given up on (and aborted): leave the shared state alone
-            forgetPendingUpload(fileName);
+            forgetPendingUpload(gen);
             return;
         }
 
@@ -3118,16 +3554,17 @@ void MessageListModel::startFileSend(const FileSend &fs)
             m_uploadProgress = -1;
             m_uploadFileName.clear();
             emit uploadProgressChanged();
-            forgetPendingUpload(fileName);   // the share step that consumes it will never run
-            reportUploadFailure(fileName, status > 0
+            forgetPendingUpload(gen);   // the share step that consumes it will never run
+            reportUploadFailure(fileName, uploadRefusalReason(status, status > 0
                 ? tr("the server refused the upload (HTTP %1)").arg(status)
-                : tr("the upload failed"));
+                : tr("the upload failed")));
             return;
         }
 
         m_uploadProgress = 1.0;
         emit uploadProgressChanged();
-        shareUploadedFile(fileName, token, share, gen);
+        shareUploadedFile(fileName, token, share, gen,
+                          talq::multifile::davFileIdNumber(QString::fromUtf8(uploadReply->rawHeader("OC-FileId"))));
     });
 }
 
@@ -3278,10 +3715,32 @@ void MessageListModel::shareExistingFile(const QString &path, const QString &tok
     int markerBefore = 0;
     const quint64 ticket = beginOwnPost(token, &markerBefore);
     m_api->post("apps/files_sharing/api/v1/shares", body,
-        [this, token, markerBefore, ticket](bool ok, const QJsonObject &, int) {
+        [this, token, markerBefore, ticket](bool ok, const QJsonObject &, int status) {
             ownPostDone(token, ticket);
             if (!ok) {
-                emit errorOccurred(tr("Could not forward the attachment."));
+                // files_sharing sends no Talk code: the status alone (TalkRefusalPolicy.h ShareFile).
+                switch (talq::classifyTalkRefusal(talq::TalkRequest::ShareFile, status, std::string())) {
+                case talq::TalkRefusal::NoConnection:
+                    emit errorOccurred(tr("Could not forward the attachment: TalQ could not reach the server."));
+                    break;
+                case talq::TalkRefusal::CannotPostThere:
+                    emit errorOccurred(tr("Could not forward the attachment: it is no longer available to you, "
+                                          "or that conversation is gone, read-only, or you may not post in it."));
+                    break;
+                case talq::TalkRefusal::AlreadyShared:
+                    // Talk posts the file message for the existing share and only then refuses
+                    // (TalkRefusalPolicy.h ShareFile): it is most likely in the room. Show it, put
+                    // the read marker back as after a post, and never suggest forwarding it again.
+                    if (m_token == token) refreshLatest();
+                    holdBackAfterOwnPost(token, 0, markerBefore);
+                    emit errorOccurred(tr("The attachment was already shared in that conversation. "
+                                          "The server has most likely posted it there once more; "
+                                          "check the conversation before forwarding it again."));
+                    break;
+                default:
+                    emit errorOccurred(tr("Could not forward the attachment."));
+                    break;
+                }
                 return;
             }
             if (m_token == token) refreshLatest();
@@ -3291,7 +3750,7 @@ void MessageListModel::shareExistingFile(const QString &path, const QString &tok
 }
 
 void MessageListModel::shareUploadedFile(const QString &fileName, const QString &token,
-                                         const FileShareMeta &share, quint64 gen)
+                                         const FileShareMeta &share, quint64 gen, qint64 fileId)
 {
     qDebug() << "File uploaded, sharing to conversation" << token;
 
@@ -3302,7 +3761,8 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
     body["permissions"] = 1;  // read permission for recipients
     // Which app sent it (core/ClientRef.h). A share takes it as a top-level field, not in
     // talkMetaData (Chat/SystemMessage/Listener.php reads the request parameter).
-    body["referenceId"] = talq::clientref::make();
+    const QString referenceId = talq::clientref::make();
+    body["referenceId"] = referenceId;
 
     // talkMetaData carries everything about the share that is not the file
     // itself. Until 0.65.3 only the caption was sent, so attaching a file while
@@ -3310,6 +3770,9 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
     // silently, in the feature 0.65.x had just shipped. The user saw their
     // upload vanish from the topic they were looking at.
     QJsonObject metaData;
+    // The same referenceId again, for the history check before a second share (postUploadShare):
+    // the server keeps unknown keys of the object with the file message's parameters.
+    metaData["referenceId"] = referenceId;
     if (!share.caption.isEmpty())
         metaData["caption"] = share.caption;      // capability: media-caption
     // The topic is the one that was open when the user pressed Send, carried with the upload
@@ -3331,10 +3794,8 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
     // honours it for audio/mpeg or audio/wav (ChatController.php:2556), which
     // is why VoiceRecorder writes mp3 and not the opus used elsewhere.
     //
-    // Keyed by FILENAME rather than a member flag: uploads complete out of
-    // order, so a flag set at send time can be read by whichever upload
-    // happens to finish next.
-    if (m_voiceMessageFiles.remove(fileName))
+    // The upload id carries this flag through the share callback.
+    if (m_voiceMessageFiles.remove(gen))
         metaData["messageType"] = QStringLiteral("voice-message");
     if (!metaData.isEmpty())
         body["talkMetaData"] = QString::fromUtf8(QJsonDocument(metaData).toJson(QJsonDocument::Compact));
@@ -3343,14 +3804,22 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
     int markerBefore = 0;
     const quint64 ticket = beginOwnPost(token, &markerBefore);
     const int shareThread = share.threadId;
-    m_api->post("apps/files_sharing/api/v1/shares", body,
-        [this, fileName, token, gen, markerBefore, shareThread, ticket](bool ok, const QJsonObject &, int) {
+    // The newest server id known in the room before the share: what lets the history check prove
+    // that its window covers the share (as for the outbox, SendRetryPolicy::probeVerdict).
+    int knownNewestId = 0;
+    if (m_conversations) {
+        Conversation room;
+        if (m_conversations->conversationForToken(token, &room)) knownNewestId = room.lastMessageId;
+    }
+    if (token == m_token) knownNewestId = qMax(knownNewestId, newestRealId());
+    const auto finish = [this, fileName, token, gen, markerBefore, shareThread, ticket]
+        (bool ok, int status) {
             ownPostDone(token, ticket);
             if (gen != m_uploadGen) {
                 // This upload was given up on while its share was in flight; the progress state
                 // now belongs to another file. If the share went through anyway, finish the
                 // bookkeeping and show the message -- and touch nothing shared.
-                const QString temp = m_tempUploadSources.take(fileName);
+                const QString temp = m_tempUploadSources.take(gen);
                 if (ok) {
                     if (!temp.isEmpty()) QFile::remove(temp);
                     if (m_token == token) refreshLatest();
@@ -3367,7 +3836,7 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
                 // The server has the file now: a temp file TalQ made for it (a pasted image, a
                 // recorded voice note) has done its job. Only after a success -- on a failure
                 // it is the sole copy, and the startup sweep takes it a day later.
-                const QString temp = m_tempUploadSources.take(fileName);
+                const QString temp = m_tempUploadSources.take(gen);
                 if (!temp.isEmpty()) QFile::remove(temp);
                 // Refresh to pick up the server-generated file share message
                 // (file shares don't create an optimistic placeholder)
@@ -3377,10 +3846,136 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
                 // The share moved the read marker to its message.
                 holdBackAfterOwnPost(token, shareThread, markerBefore);
             } else {
-                m_tempUploadSources.remove(fileName);
-                reportUploadFailure(fileName, tr("the server refused to share it into the conversation"));
+                m_tempUploadSources.remove(gen);
+                // files_sharing sends no Talk code: the status alone (TalkRefusalPolicy.h ShareFile).
+                // The file itself is on the server by now; only its message is missing.
+                QString why;
+                switch (talq::classifyTalkRefusal(talq::TalkRequest::ShareFile, status, std::string())) {
+                case talq::TalkRefusal::NoConnection:
+                    why = tr("it was uploaded, but TalQ could not reach the server to share it into the conversation");
+                    break;
+                case talq::TalkRefusal::CannotPostThere:
+                    why = tr("the conversation is gone or read-only, or you may no longer post in it");
+                    break;
+                case talq::TalkRefusal::AlreadyShared:
+                    // Talk posts the file message for the share that already exists and only then
+                    // refuses (TalkRefusalPolicy.h ShareFile): it is most likely in the room. Show
+                    // it, put the read marker back as after a post, and never ask for a second send.
+                    if (m_token == token) refreshLatest();
+                    holdBackAfterOwnPost(token, shareThread, markerBefore);
+                    why = tr("a file with this name was already shared in that conversation; the server "
+                             "has most likely posted it there once more, so check the conversation "
+                             "before sending it again");
+                    break;
+                default:
+                    why = tr("the server refused to share it into the conversation");
+                    break;
+                }
+                reportUploadFailure(fileName, why);
             }
+        };
+    postUploadShare(body, token, referenceId, fileId, body.value(QStringLiteral("path")).toString(),
+                    knownNewestId, gen, finish);
+}
+
+// The share POST of an upload. A share that FAILED may still have posted its file message (Talk
+// stores it before it answers, and does not dedupe on referenceId), so it is never simply posted
+// again: after the settle time the room's newest 100 messages are read, and the share goes out
+// ONCE more only when that page provably covers the first attempt (SendRetryPolicy::probeVerdict)
+// and holds neither its referenceId nor the uploaded file. A refusal (403 "already shared"
+// included) is never retried, nor is a failure that hung so long the server may still be working
+// on it -- but the check still runs for it, so one that did land is reported as sent.
+void MessageListModel::postUploadShare(const QJsonObject &body, const QString &token,
+                                       const QString &referenceId, qint64 fileId,
+                                       const QString &path, int knownNewestId, quint64 gen,
+                                       const std::function<void(bool ok, int status)> &finish)
+{
+    // The share step makes no upload progress: keep the queue's stall watchdog from reading the
+    // wait for the check as a hung transfer.
+    const auto keepAlive = [this, gen]() {
+        if (gen == m_uploadGen && m_fileQueueRunning)
+            m_fileQueueWatchdog.start(kUploadStallMs);
+    };
+    const qint64 postedAtMs = QDateTime::currentMSecsSinceEpoch();
+    m_api->post("apps/files_sharing/api/v1/shares", body,
+        [this, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive, postedAtMs]
+        (bool ok, const QJsonObject &, int status) {
+        if (ok || gen != m_uploadGen
+            || talq::sendretry::classifyFailure(status) == talq::sendretry::Failure::Permanent) {
+            finish(ok, status);
+            return;
+        }
+        const bool slow = QDateTime::currentMSecsSinceEpoch() - postedAtMs >= talq::sendretry::kSlowFailureMs;
+        qInfo().nospace() << "Upload: share failed token=" << token << " http=" << status
+                          << " -- checking the room's history before "
+                          << (slow ? "deciding (no second share after a slow failure)" : "sharing again");
+        keepAlive();
+        QTimer::singleShot(int(talq::sendretry::retryDelayMs(1)), this,
+            [this, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive, status, slow]() {
+            if (gen != m_uploadGen) { finish(false, status); return; }
+            keepAlive();
+            // Same flags as the outbox's check: never move the read marker or clear notifications.
+            QUrlQuery params;
+            params.addQueryItem("lookIntoFuture", "0");
+            params.addQueryItem("markNotificationsAsRead", "0");
+            params.addQueryItem("limit", "100");
+            params.addQueryItem("setReadMarker", "0");
+            QNetworkReply *probe = m_api->getRaw("apps/spreed/api/v1/chat/" + token, params);
+            connect(probe, &QNetworkReply::finished, this,
+                [this, probe, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive,
+                 status, slow]() {
+                probe->deleteLater();
+                if (gen != m_uploadGen) { finish(false, status); return; }
+                const int http = probe->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                // As in probeToken: 304 is an empty room; anything but a clean 200 with an
+                // envelope tells nothing (a captive portal answers 200 with HTML).
+                QJsonArray page;
+                bool answered = false;
+                if (probe->error() == QNetworkReply::NoError) {
+                    if (http == 304) {
+                        answered = true;
+                    } else {
+                        const QJsonDocument doc = QJsonDocument::fromJson(probe->readAll());
+                        const QJsonObject ocs = doc.object().value(QStringLiteral("ocs")).toObject();
+                        if (!doc.isNull() && ocs.value(QStringLiteral("data")).isArray()) {
+                            page = ocs.value(QStringLiteral("data")).toArray();
+                            answered = true;
+                        }
+                    }
+                }
+                if (!answered) {
+                    qInfo().nospace() << "Upload: history check failed token=" << token << " http=" << http
+                                      << " -- not sharing again (could duplicate)";
+                    finish(false, status);
+                    return;
+                }
+                const qint64 lastGiven = probe->rawHeader("X-Chat-Last-Given").toLongLong();
+                const bool emptyHistory = http == 304 || (page.isEmpty() && lastGiven == 0);
+                const bool found = talq::multifile::sharePostedInPage(page, referenceId, fileId, path,
+                                                                      knownNewestId);
+                const auto verdict = talq::sendretry::probeVerdict(found, emptyHistory, lastGiven,
+                                                                   knownNewestId);
+                if (verdict == talq::sendretry::ProbeVerdict::Delivered) {
+                    qInfo().nospace() << "Upload: the share is already in the room token=" << token
+                                      << " -- not sharing again";
+                    finish(true, 200);
+                    return;
+                }
+                if (verdict != talq::sendretry::ProbeVerdict::Absent || slow) {
+                    qInfo().nospace() << "Upload: the share is not provably absent token=" << token
+                                      << " page=" << page.size() << " lastGiven=" << lastGiven
+                                      << " -- not sharing again (could duplicate)";
+                    finish(false, status);
+                    return;
+                }
+                qInfo().nospace() << "Upload: the share is not in the room token=" << token
+                                  << " -- sharing once more";
+                keepAlive();
+                m_api->post("apps/files_sharing/api/v1/shares", body,
+                    [finish](bool again, const QJsonObject &, int againStatus) { finish(again, againStatus); });
+            });
         });
+    });
 }
 
 // Chunked-upload state. Held alive only by the in-flight QNetworkReply callback;
@@ -3409,7 +4004,7 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
     if (!st->file.open(QIODevice::ReadOnly)) {
         const QString why = st->file.errorString();
         if (!tempCopy.isEmpty()) QFile::remove(tempCopy);
-        forgetPendingUpload(fileName);
+        forgetPendingUpload(gen);
         m_uploadProgress = -1; m_uploadFileName.clear(); emit uploadProgressChanged();
         // After the end-of-upload edge, like every other failure: a modal box raised before it
         // would hold the queue (and the watchdog, already running) behind it.
@@ -3432,11 +4027,14 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
     qDebug() << "Chunked upload:" << fileName << "(" << st->size << "bytes, "
              << st->chunkSize << "B chunks) ->" << st->uploadFolder;
 
-    // Ensure the destination parent (…/Talk) exists, then MKCOL the upload
+    // Ensure the destination parent (the attachment folder) exists, then MKCOL the upload
     // session folder, then start sending chunks. Each MKCOL accepts 201
-    // (created) or 405 (already exists). Creating Talk/ defensively avoids the
-    // 409-on-MOVE when a fresh account has never had the folder auto-created.
-    const QString destParent = "/remote.php/dav/files/" + m_api->user() + "/Talk";
+    // (created) or 405 (already exists). Creating the folder defensively avoids the
+    // 409-on-MOVE when a fresh account has never had it auto-created. The same
+    // attachmentFolder() as the destination URL above: a hard-coded "Talk" here made a
+    // folder the MOVE then did not go to. Only the last level is created; a nested folder
+    // whose parent is missing fails here (409) as the MOVE would.
+    const QString destParent = "/remote.php/dav/files/" + m_api->user() + "/" + attachmentFolder();
     auto *mkParent = m_api->davRequest("MKCOL", destParent);
     m_currentUploadReply = mkParent;
     connect(mkParent, &QNetworkReply::finished, this, [this, mkParent, st]() {
@@ -3468,7 +4066,7 @@ void MessageListModel::dropStaleChunkedUpload(const std::shared_ptr<ChunkUploadS
 {
     st->file.close();
     if (!st->tempCopy.isEmpty()) QFile::remove(st->tempCopy);
-    forgetPendingUpload(st->fileName);
+    forgetPendingUpload(st->gen);
 }
 
 void MessageListModel::failChunkedUpload(const std::shared_ptr<ChunkUploadState> &st,
@@ -3479,7 +4077,7 @@ void MessageListModel::failChunkedUpload(const std::shared_ptr<ChunkUploadState>
     if (!st->tempCopy.isEmpty()) QFile::remove(st->tempCopy);
     // A voice note that failed before the share step would otherwise leave its name in the set
     // for the rest of the session (shareUploadedFile is what consumes it).
-    forgetPendingUpload(st->fileName);
+    forgetPendingUpload(st->gen);
     m_uploadProgress = -1; m_uploadFileName.clear(); emit uploadProgressChanged();
     reportUploadFailure(st->fileName, reason);
 }
@@ -3506,13 +4104,15 @@ void MessageListModel::uploadNextChunk(std::shared_ptr<ChunkUploadState> st)
             const int status = mv->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             if (status != 201 && status != 204) {
                 qWarning() << "Chunked upload MOVE failed:" << status << mv->errorString();
-                failChunkedUpload(st, tr("the server could not assemble the uploaded file"));
+                failChunkedUpload(st, uploadRefusalReason(
+                    status, tr("the server could not assemble the uploaded file")));
                 return;
             }
             st->file.close();
             if (!st->tempCopy.isEmpty()) QFile::remove(st->tempCopy);
             m_uploadProgress = 1.0; emit uploadProgressChanged();
-            shareUploadedFile(st->fileName, st->token, st->share, st->gen);
+            shareUploadedFile(st->fileName, st->token, st->share, st->gen,
+                              talq::multifile::davFileIdNumber(QString::fromUtf8(mv->rawHeader("OC-FileId"))));
         });
         return;
     }
@@ -3542,7 +4142,7 @@ void MessageListModel::uploadNextChunk(std::shared_ptr<ChunkUploadState> st)
         const int status = put->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status != 201 && status != 204 && status != 200) {
             qWarning() << "Chunk PUT failed:" << status << put->errorString();
-            failChunkedUpload(st, tr("an upload chunk failed"));
+            failChunkedUpload(st, uploadRefusalReason(status, tr("an upload chunk failed")));
             return;
         }
         st->offset += thisLen;
@@ -3614,23 +4214,23 @@ void MessageListModel::sendVoiceMessage(const QString &filePath, const QString &
 {
     // The room and topic come from the caller, NOT from what is open now: a recording belongs to
     // where it was started (VoiceRoomPolicy.h), and the user may be on Home (no room) by the time
-    // it ends. The token is checked here because the name is only consumed by shareUploadedFile,
-    // so inserting it for an upload that bails out first would leak it.
+    // it ends. The voice flag travels with the queued send and is noted under the upload's id
+    // only when its transfer starts (startFileSend).
     if (token.isEmpty() || filePath.isEmpty() || !QFileInfo::exists(filePath))
         return;
-    m_voiceMessageFiles.insert(QFileInfo(filePath).fileName());
     FileSend fs;
     fs.path = filePath;
+    fs.voice = true;
     fs.owned = true;     // a recording is always a temp file TalQ made (MainWindow records into %TEMP%)
     fs.token = token;
     fs.share.threadId = threadId;
     enqueueFileSends({fs});
 }
 
-void MessageListModel::forgetPendingUpload(const QString &fileName)
+void MessageListModel::forgetPendingUpload(quint64 uploadId)
 {
-    m_voiceMessageFiles.remove(fileName);
-    m_tempUploadSources.remove(fileName);
+    m_voiceMessageFiles.remove(uploadId);
+    m_tempUploadSources.remove(uploadId);
 }
 
 void MessageListModel::downloadFile(int fileId, const QString &fileName,
@@ -3922,27 +4522,13 @@ void MessageListModel::fetchDavFile(const QString &davPath, int fileId,
     });
 }
 
+// A forward of text goes through the target room's send outbox, like a composer send: a
+// referenceId, kept on disk, a history check in THAT room before any second POST, bounded
+// attempts, and a failed bubble with Retry / Discard there. It goes to General (no topic, no reply).
 void MessageListModel::sendMessageToToken(const QString &targetToken, const QString &text)
 {
     if (targetToken.isEmpty() || text.trimmed().isEmpty()) return;
-    emit userSentTo(targetToken);
-
-    QJsonObject body;
-    body["message"] = text;
-    body["replyTo"] = 0;
-
-    // Where the read marker stands before the post moves it (holdBackAfterOwnPost).
-    int markerBefore = 0;
-    const quint64 ticket = beginOwnPost(targetToken, &markerBefore);
-    QString path = QStringLiteral("apps/spreed/api/v1/chat/%1").arg(targetToken);
-    m_api->post(path, body, [this, targetToken, markerBefore, ticket](bool ok, const QJsonObject &data, int) {
-        ownPostDone(targetToken, ticket);
-        // Otherwise fire and forget. The post went to General (no topic) and moved the read
-        // marker to it; the answer is the message, so its id is known.
-        if (ok)
-            holdBackAfterOwnPost(targetToken, 0, markerBefore,
-                                 data.value(QStringLiteral("id")).toInt());
-    });
+    queueTextForRoom(targetToken, text, 0, false, 0, true);
 }
 
 void MessageListModel::setConversationListModel(ConversationListModel *c)
@@ -4112,6 +4698,17 @@ void MessageListModel::setThreadListModel(ThreadListModel *t)
 {
     m_threadsModel = t;
     if (!t) return;
+    // The topic list is read from the server: a topic it holds whose root is a row
+    // held here as in no topic (the notice was missed) is filed too.
+    connect(t, &ThreadListModel::topicsListed, this,
+            [this](const QString &token, const QHash<int, QString> &titles) {
+        if (token != m_token)
+            return;
+        QHash<int, TopicMade> topics;
+        for (auto it = titles.cbegin(); it != titles.cend(); ++it)
+            topics.insert(it.key(), TopicMade{it.value(), {}});
+        refileTopicRoots(topics);
+    });
     // Its seeds and caps of seen points stand no higher than a post's floor (readFloorFor).
     QPointer<MessageListModel> self(this);
     t->setReadFloorSource([self](const QString &token) { return self ? self->readFloorFor(token) : 0; });

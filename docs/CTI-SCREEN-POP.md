@@ -315,16 +315,35 @@ You answer:
 ```json
 {"statuses": {
     "sam":  {"state": "on_shift",  "label": "On shift"},
-    "alex": {"state": "on_break",  "label": "On break"},
+    "alex": {"state": "on_break",  "label": "On break",
+             "since": 1765360800, "until": 1765362600},
+    "lee":  {"state": "out_of_office", "label": "OOO"},
     "kim":  {"state": "unknown",   "label": ""}
 }}
 ```
 
-`state` is a closed set: `on_shift`, `on_break`, `off_shift`, `unknown`. TalQ
-picks the colour and the layout from `state` and never parses `label`, so you
-can reword the display text — "Rostered", "Off duty", a translation — without
-anyone shipping a new desktop build. A state this build has never heard of
-degrades to `unknown` rather than blanking, so you can add one safely.
+`state` is a closed set: `on_shift`, `on_break`, `off_shift`,
+`out_of_office`, `unknown`. TalQ picks the colour and the layout from `state`
+and never parses `label`, so you can reword the display text — "Rostered",
+"Off duty", a translation — without anyone shipping a new desktop build. A state
+this build has never heard of degrades to `unknown` rather than blanking, so you
+can add one safely.
+
+Two parts of the answer are optional, and an answer without them behaves exactly
+as it did before they existed:
+
+- **`out_of_office`** (label `OOO`) is drawn with a light-blue marker. When a
+  colleague is both out of the office and, say, on a break, *you* decide which
+  one to send: TalQ shows the one state it receives, so rank them on your side
+  (out of office beats every other state).
+- **`since` and `until`**, on `on_break` only, are UTC unix seconds as plain
+  integers: when the break started and when it is due to end. While `until` is
+  still ahead, TalQ adds it to the words — "On break until 12:30", in the
+  viewer's local time and the system's own 12/24-hour style — and when `until`
+  has passed it drops the time again by itself. `since` is read but not shown.
+  A value that is missing, not an integer, zero or negative is ignored, so is a
+  pair where `until` is not after `since`, and both keys are ignored on any
+  other state.
 
 Rules worth knowing before you implement it:
 
@@ -338,10 +357,11 @@ Rules worth knowing before you implement it:
 - **Decide the policy yourself.** Who may see whose schedule is your call and
   must be enforced on your side. TalQ has no permission model and cannot filter
   for you.
-- **Say as little as possible.** The four states are deliberately coarse. There
-  is no field for the working window, the team, or when a break started,
-  because "not available now" is what a colleague needs and a full schedule is
-  not.
+- **Say as little as possible.** The states are deliberately coarse. There
+  is no field for the working window or the team, because "not available now"
+  is what a colleague needs and a full schedule is not. The only times are a
+  break's optional `since` and `until`; send `until` only when you are happy
+  for every colleague who can see this status to read when the break ends.
 - **At most 100 names per request.** TalQ clamps its own batches; reject
   anything larger with a 400.
 - TalQ polls at about two minutes, and asks immediately when a conversation is

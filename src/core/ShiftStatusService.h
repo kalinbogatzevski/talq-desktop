@@ -39,6 +39,12 @@ public:
     talq::ShiftState stateFor(const QString &userId) const;
     QString          labelFor(const QString &userId) const;
 
+    // `text` (the chip's words) with " until HH:MM" added while the colleague is on a break the
+    // server gave an end time for and that end is still ahead; otherwise `text` unchanged, which
+    // is all an answer without a time ever gets. The time is local, in the system's own 12/24 h
+    // style. Sync and paint-safe, like the two above.
+    QString          withBreakEnd(const QString &userId, const QString &text) const;
+
     // "These colleagues are on screen." Coalesced into the next batch; a
     // colleague who scrolls out simply stops being refreshed.
     void observe(const QStringList &userIds);
@@ -56,15 +62,20 @@ private:
     struct Entry {
         talq::ShiftState state = talq::ShiftState::Unknown;
         QString          label;
+        talq::ShiftBreakTimes breakTimes;   // UTC seconds; only ever set for OnBreak
         qint64           fetchedAtMs = 0;
     };
 
     void fetchDue();
+    void armBreakExpiry();
     void applyReply(const QByteArray &body, const QStringList &asked);
 
     QHash<QString, Entry> m_cache;      // Nextcloud user id -> entry
     QSet<QString>         m_observed;   // what the painters say is on screen
     QTimer                m_timer;
+    // Fires when the nearest shown break end passes, so "until 12:30" goes away on its own: a
+    // server that keeps answering on_break with the same end changes nothing else to repaint on.
+    QTimer                m_breakExpiry;
     QNetworkAccessManager *m_net = nullptr;
     bool                  m_inFlight = false;
 

@@ -580,11 +580,11 @@ void ChatPainter::paintJumpToBottom(QPainter *p)
 // Code-block copy chip
 // ═══════════════════════════════════════════════════════
 
-// "codecopy:<messageId>:<blockIndex>" -> key, or an invalid key. Integers only
-// on purpose: see the avatar: token's comment in hitTestAt.
-static bool parseCodeCopyToken(const QString &hit, int *messageId, int *blockIndex)
+// "<prefix><messageId>:<blockIndex>" -> key, or false. Integers only on
+// purpose: see the avatar: token's comment in hitTestAt.
+static bool parseBlockToken(const QString &hit, QLatin1String prefix,
+                            int *messageId, int *blockIndex)
 {
-    static const QLatin1String prefix("codecopy:");
     if (!hit.startsWith(prefix)) return false;
     const QStringList parts = hit.mid(prefix.size()).split(QLatin1Char(':'));
     if (parts.size() != 2) return false;
@@ -595,6 +595,18 @@ static bool parseCodeCopyToken(const QString &hit, int *messageId, int *blockInd
     *messageId = id;
     *blockIndex = idx;
     return true;
+}
+
+// "codecopy:<messageId>:<blockIndex>": a code block's copy chip.
+static bool parseCodeCopyToken(const QString &hit, int *messageId, int *blockIndex)
+{
+    return parseBlockToken(hit, QLatin1String("codecopy:"), messageId, blockIndex);
+}
+
+// "codescroll:<messageId>:<blockIndex>": a wide code block's sideways scrollbar.
+static bool parseCodeScrollToken(const QString &hit, int *messageId, int *blockIndex)
+{
+    return parseBlockToken(hit, QLatin1String("codescroll:"), messageId, blockIndex);
 }
 
 QVector<ChatPainter::CodeChip> ChatPainter::codeChipsFor(const MessageLayout &ml) const
@@ -608,17 +620,16 @@ QVector<ChatPainter::CodeChip> ChatPainter::codeChipsFor(const MessageLayout &ml
                                 ml.messageId))
         return chips;
 
-    QAbstractTextDocumentLayout *lay = ml.bodyDoc->documentLayout();
     int ordinal = 0;
     for (QTextBlock b = ml.bodyDoc->begin(); b.isValid(); b = b.next()) {
         if (!talq::isCodeBlock(b)) continue;
 
-        // blockBoundingRect excludes the block's own margins and equals the
-        // painted fill (pixel-scanned). Its x is NOT the fill's left edge once a
-        // horizontal margin exists -- the layout position is -- so take x from
-        // there; today there are none and the two agree.
-        const QRectF br = lay->blockBoundingRect(b);
-        const qreal bx = b.layout() ? b.layout()->position().x() : br.x();
+        // The painted panel (talq::codeBlockPanel): blockBoundingRect, which
+        // excludes the block's own margins and equals the fill (pixel-scanned),
+        // with x from the layout position. For a block that scrolls sideways it
+        // is the VISIBLE panel -- its bounding rect is as wide as its widest
+        // line -- so the chip stays in the gutter beside what is shown.
+        const QRectF panel = talq::codeBlockPanel(b).panel;
 
         CodeChip c;
         c.blockIndex = ordinal++;
@@ -629,8 +640,8 @@ QVector<ChatPainter::CodeChip> ChatPainter::codeChipsFor(const MessageLayout &ml
         talq::CodeChipView view;
         view.known = true;
         view.top = m_scrollY;
-        c.rect = talq::layoutCodeChip(ml.bodyRect.x() + bx, ml.bodyRect.y() + br.y(),
-                                      br.width(), br.height(), {}, view);
+        c.rect = talq::layoutCodeChip(ml.bodyRect.x() + panel.x(), ml.bodyRect.y() + panel.y(),
+                                      panel.width(), panel.height(), {}, view);
         if (c.rect.visible)
             chips.append(c);
     }
@@ -717,6 +728,158 @@ void ChatPainter::copyCodeBlock(int messageId, int blockIndex)
         update();
         return;
     }
+}
+
+// ═══════════════════════════════════════════════════════
+// Code-block sideways scroll
+// ═══════════════════════════════════════════════════════
+
+QVector<ChatPainter::CodeScroll> ChatPainter::codeScrollsFor(const MessageLayout &ml) const
+{
+    QVector<CodeScroll> out;
+    // This runs for every painted row and every hit-test, and almost no message
+    // has a <pre>: a string test first, before any walk of the document.
+    if (!ml.bodyDoc || ml.bodyRect.isNull() || ml.isSystem
+        || !ml.bodyHtml.contains(QLatin1String("<pre")))
+        return out;
+
+    int ordinal = 0;
+    for (QTextBlock b = ml.bodyDoc->begin(); b.isValid(); b = b.next()) {
+        if (!talq::isCodeBlock(b)) continue;
+        // Every code block counts towards the ordinal, wrapped or not, so the
+        // key is the copy chip's (message id, block index).
+        const int index = ordinal++;
+        if (!b.blockFormat().nonBreakableLines()) continue;
+        const talq::CodePanel cp = talq::codeBlockPanel(b);
+        if (!cp.scrolls) continue;
+
+        CodeScroll s;
+        s.blockIndex = index;
+        s.blockPosition = b.position();
+        s.panel = cp.panel.translated(ml.bodyRect.topLeft());
+        s.maxOffset = talq::codeScrollMax(cp.contentWidth, cp.panel.width());
+        s.offset = talq::clampCodeScroll(
+            m_codeScrollX.value(qMakePair(ml.messageId, index), 0.0), s.maxOffset);
+        s.bar = talq::layoutCodeScrollBar(s.panel.x(), s.panel.y(), s.panel.width(),
+                                          s.panel.height(), cp.contentWidth, s.offset);
+        out.append(s);
+    }
+    return out;
+}
+
+bool ChatPainter::codeScrollAt(const MessageLayout &ml, const QPointF &canvasPos,
+                               CodeScroll *out) const
+{
+    for (const CodeScroll &s : codeScrollsFor(ml)) {
+        // The panel and the strip under it that holds its scrollbar.
+        if (s.panel.adjusted(0, 0, 0, talq::kCodeScrollStrip).contains(canvasPos)) {
+            if (out) *out = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChatPainter::findCodeScroll(int messageId, int blockIndex, CodeScroll *out) const
+{
+    for (const MessageLayout &ml : m_layouts) {
+        if (ml.messageId != messageId) continue;
+        for (const CodeScroll &s : codeScrollsFor(ml)) {
+            if (s.blockIndex == blockIndex) {
+                *out = s;
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+void ChatPainter::setCodeScroll(int messageId, const CodeScroll &s, qreal offset)
+{
+    const qreal v = talq::clampCodeScroll(offset, s.maxOffset);
+    if (qAbs(v - s.offset) < 0.01)
+        return;
+    const QPair<int, int> key = qMakePair(messageId, s.blockIndex);
+    if (v <= 0.0)
+        m_codeScrollX.remove(key);
+    else
+        m_codeScrollX.insert(key, v);
+    update();
+    // The code moved under a pointer that did not: a link in it may have come
+    // under, or gone from under, the pointer (a no-op mid-drag).
+    refreshHoverFromCursor();
+}
+
+// A left press on a code block's scrollbar (x in widget = canvas coordinates:
+// the chat never scrolls sideways itself). On the thumb it holds the thumb where
+// it landed; on the bare track it first jumps the thumb's middle to the pointer.
+void ChatPainter::beginCodeBarDrag(int messageId, int blockIndex, qreal x)
+{
+    CodeScroll s;
+    if (!findCodeScroll(messageId, blockIndex, &s))
+        return;
+    m_codeBarDrag = CodeChipKey{messageId, blockIndex};
+    m_codeBarGrab = talq::codeScrollGrabOffset(s.bar, x);
+    if (!talq::codeScrollThumbHit(s.bar, x))
+        setCodeScroll(messageId, s,
+                      talq::codeScrollOffsetForThumb(s.bar, x - m_codeBarGrab, s.maxOffset));
+    update();
+}
+
+// Over a code block that is scrolled sideways, the text under a point is
+// `offset` further along its lines than the point is. Beside the panel (the copy
+// chip's gutter) the lines go on, hidden: a caret is held at the panel's edge,
+// so a drag past it selects up to what is visible, and anything that would be
+// CLICKED there (a link) is no hit at all.
+bool ChatPainter::bodyDocPoint(const MessageLayout &ml, const QPointF &canvasPos,
+                               bool clampToPanel, QPointF *docPos) const
+{
+    QPointF local(canvasPos.x() - ml.bodyRect.x(), canvasPos.y() - ml.bodyRect.y());
+    for (const CodeScroll &s : codeScrollsFor(ml)) {
+        if (canvasPos.y() < s.panel.top() || canvasPos.y() > s.panel.bottom()
+            || canvasPos.x() < s.panel.left())
+            continue;
+        qreal x = canvasPos.x();
+        if (x > s.panel.right()) {
+            if (!clampToPanel)
+                return false;
+            x = s.panel.right();
+        }
+        local.setX(x - ml.bodyRect.x() + s.offset);
+        break;
+    }
+    *docPos = local;
+    return true;
+}
+
+void ChatPainter::paintCodeScrollBars(QPainter *p, const MessageLayout &ml,
+                                      const QVector<CodeScroll> &scrolls, qreal offsetY)
+{
+    if (scrolls.isEmpty())
+        return;
+    p->save();
+    p->setRenderHint(QPainter::Antialiasing, true);
+    p->setPen(Qt::NoPen);
+    for (const CodeScroll &s : scrolls) {
+        const talq::CodeScrollBar &b = s.bar;
+        if (!b.visible) continue;
+        const CodeChipKey key{ml.messageId, s.blockIndex};
+        const bool active = (key == m_codeBarHover) || (key == m_codeBarDrag);
+        const qreal r = b.h / 2.0;
+        // The chat's own scrollbar recipe (textMuted at a low alpha). Always
+        // drawn while the block overflows: the faint track says the line goes
+        // on, the thumb how far along the view is.
+        QColor track = m_theme.textMuted;
+        track.setAlphaF(0.12f);
+        p->setBrush(track);
+        p->drawRoundedRect(QRectF(b.x, b.y + offsetY, b.w, b.h), r, r);
+        QColor thumb = m_theme.textMuted;
+        thumb.setAlphaF(active ? 0.6f : 0.35f);
+        p->setBrush(thumb);
+        p->drawRoundedRect(QRectF(b.thumbX, b.y + offsetY, b.thumbW, b.h), r, r);
+    }
+    p->restore();
 }
 
 void ChatPainter::enterSelectionMode(int firstMessageId)
@@ -868,6 +1031,18 @@ QString ChatPainter::hitTestAt(qreal x, qreal y)
             return QStringLiteral("codecopy:%1:%2").arg(ml.messageId).arg(chip.blockIndex);
     }
 
+    // A wide code block's sideways scrollbar, in the strip under its panel. A
+    // control drawn over the message like the chip, and claimed in
+    // mousePressEvent the same way. Any message row, an unsent one included (its
+    // block scrolls like any other); not in whole-message selection, where a
+    // click selects the row.
+    if (!m_selectionMode) {
+        for (const CodeScroll &s : codeScrollsFor(ml)) {
+            if (talq::codeScrollBarHit(s.bar, canvasPos.x(), canvasPos.y()))
+                return QStringLiteral("codescroll:%1:%2").arg(ml.messageId).arg(s.blockIndex);
+        }
+    }
+
     // Task-list box in an own, still editable message: tick / untick it.
     // Integers only (message id, the renderer's box number, the state seen).
     {
@@ -989,6 +1164,26 @@ void ChatPainter::setHoveredPos(qreal x, qreal y)
         m_chipHover = chipKey;
         update();
     }
+
+    // Which code block's scrollbar, if any, is under the pointer: it is drawn
+    // stronger. Taken from the row under the pointer itself, not the hovered
+    // index above, which is -1 on an unsent row whose block still scrolls.
+    CodeChipKey barKey;
+    if (!m_selectionMode && !onJump) {
+        const int row = layoutIndexAtY(canvasPos.y());
+        if (row >= 0 && row < m_layouts.size()) {
+            for (const CodeScroll &s : codeScrollsFor(m_layouts[row])) {
+                if (talq::codeScrollBarHit(s.bar, canvasPos.x(), canvasPos.y())) {
+                    barKey = CodeChipKey{m_layouts[row].messageId, s.blockIndex};
+                    break;
+                }
+            }
+        }
+    }
+    if (!(barKey == m_codeBarHover)) {
+        m_codeBarHover = barKey;
+        update();
+    }
 }
 
 // The pointer has left the widget: nothing is hovered.
@@ -1007,6 +1202,7 @@ void ChatPainter::clearHover()
         changed = true;
     }
     if (m_chipHover.valid()) { m_chipHover = {}; changed = true; }
+    if (m_codeBarHover.valid()) { m_codeBarHover = {}; changed = true; }
     if (changed) update();
 }
 
@@ -1017,7 +1213,7 @@ void ChatPainter::clearHover()
 void ChatPainter::refreshHoverFromCursor()
 {
     if (m_dragging || m_draggingScrollbar || m_jumpPressed || m_chipPressed.valid()
-        || !underMouse())
+        || m_codeBarDrag.valid() || !underMouse())
         return;
     updateHoverAt(mapFromGlobal(QCursor::pos()));
 }
@@ -1038,7 +1234,9 @@ void ChatPainter::updateHoverAt(const QPointF &pos)
 
     // IBeam cursor over body text, pointing hand over links
     const QString hit = hitTestAt(pos.x(), pos.y());
-    if (!hit.isEmpty())
+    if (hit.startsWith(QLatin1String("codescroll:")))
+        setCursor(Qt::ArrowCursor);   // a scrollbar, not a link
+    else if (!hit.isEmpty())
         setCursor(Qt::PointingHandCursor);
     else if (isOnBodyText(canvasPos, idx))
         setCursor(Qt::IBeamCursor);
@@ -1253,6 +1451,14 @@ void ChatPainter::rebuildAllLayouts()
 
         y += ml.totalHeight;
         m_layouts.append(ml);
+    }
+
+    // A code block's sideways offset is kept only while its message is here.
+    for (auto it = m_codeScrollX.begin(); it != m_codeScrollX.end();) {
+        if (!liveIds.contains(it.key().first))
+            it = m_codeScrollX.erase(it);
+        else
+            ++it;
     }
 
     // Trim cache: drop entries for messages that are no longer in the model.
@@ -1531,6 +1737,25 @@ bool ChatPainter::event(QEvent *e)
 
 void ChatPainter::wheelEvent(QWheelEvent *event)
 {
+    // Sideways -- a horizontal wheel, a tilt, or Shift + the wheel -- over a code
+    // block that scrolls: move that block, and nothing else. At either end of the
+    // line the event is still taken, so Shift + wheel never scrolls the chat
+    // under a pointer that is on a wide block. Anywhere else everything is as it
+    // was: only the vertical delta scrolls the chat.
+    const qreal sideways = talq::codeScrollWheelStep(
+        event->angleDelta().x(), event->angleDelta().y(),
+        event->modifiers().testFlag(Qt::ShiftModifier));
+    if (sideways != 0.0) {
+        const QPointF canvasPos(event->position().x(), event->position().y() + m_scrollY);
+        const int idx = layoutIndexAtY(canvasPos.y());
+        CodeScroll s;
+        if (idx >= 0 && idx < m_layouts.size() && codeScrollAt(m_layouts[idx], canvasPos, &s)) {
+            setCodeScroll(m_layouts[idx].messageId, s, s.offset + sideways);
+            event->accept();
+            return;
+        }
+    }
+
     qreal delta = event->angleDelta().y();
     // Standard scroll: 120 units = ~3 lines, we use ~40px per 120 units
     qreal scroll = -delta / 120.0 * 40.0;
@@ -1563,6 +1788,7 @@ void ChatPainter::mousePressEvent(QMouseEvent *event)
     // returned before m_dragging was cleared and lost that click's action.
     m_chipPressed = {};
     m_jumpPressed = false;
+    m_codeBarDrag = {};
     const QString claimHit = hitTestAt(event->position().x(), event->position().y());
     if (claimHit == QLatin1String("jumpbottom")) {
         m_jumpPressed = (event->button() == Qt::LeftButton);
@@ -1588,6 +1814,22 @@ void ChatPainter::mousePressEvent(QMouseEvent *event)
             // content). Right is left alone: it is still the context menu.
             if (event->button() == Qt::LeftButton)
                 m_chipPressed = CodeChipKey{chipMsg, chipBlock};
+            m_focusGuard.giveBack();
+            event->accept();
+            return;
+        }
+    }
+
+    // A wide code block's scrollbar: claimed the same way, for the same reasons
+    // (a press there would anchor a text selection or start a whole-message
+    // drag). Left grabs it; a middle / side button only hands focus back; right
+    // is still the message's context menu.
+    {
+        int barMsg = 0, barBlock = -1;
+        if (parseCodeScrollToken(claimHit, &barMsg, &barBlock)
+            && event->button() != Qt::RightButton) {
+            if (event->button() == Qt::LeftButton)
+                beginCodeBarDrag(barMsg, barBlock, event->position().x());
             m_focusGuard.giveBack();
             event->accept();
             return;
@@ -1680,6 +1922,23 @@ void ChatPainter::mouseMoveEvent(QMouseEvent *event)
         setScrollY((newThumbY / (viewH - thumbH)) * maxScroll);
         event->accept();
         return;
+    }
+
+    // A code block's scrollbar held by the left button: the thumb follows the
+    // pointer. A release that never reached us (the button let go outside the
+    // window) ends the drag at the first move without the button.
+    if (m_codeBarDrag.valid()) {
+        if (event->buttons() & Qt::LeftButton) {
+            CodeScroll s;
+            if (findCodeScroll(m_codeBarDrag.messageId, m_codeBarDrag.blockIndex, &s))
+                setCodeScroll(m_codeBarDrag.messageId, s,
+                              talq::codeScrollOffsetForThumb(
+                                  s.bar, event->position().x() - m_codeBarGrab, s.maxOffset));
+            event->accept();
+            return;
+        }
+        m_codeBarDrag = {};
+        update();
     }
 
     if (m_dragging) {
@@ -1821,6 +2080,17 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
             m_jumpClickPos = event->position();
             scrollToBottom();
         }
+        event->accept();
+        return;
+    }
+
+    // Pair of the code scrollbar claim in mousePressEvent: the drag ends where it
+    // is; there is nothing to fire.
+    if (m_codeBarDrag.valid()) {
+        m_codeBarDrag = {};
+        m_dragging = false;
+        update();
+        refreshHoverFromCursor();
         event->accept();
         return;
     }
@@ -2056,6 +2326,19 @@ void ChatPainter::mouseDoubleClickEvent(QMouseEvent *event)
             return;
         }
     }
+    // And for a code block's scrollbar: the second click of a fast double-click
+    // arrives here, and would otherwise select the word nearest the bar.
+    {
+        int barMsg = 0, barBlock = -1;
+        if (event->button() == Qt::LeftButton
+            && parseCodeScrollToken(dblHit, &barMsg, &barBlock)) {
+            m_focusGuard.beginPress();
+            beginCodeBarDrag(barMsg, barBlock, event->position().x());
+            m_focusGuard.giveBack();
+            event->accept();
+            return;
+        }
+    }
 
     if (event->button() != Qt::LeftButton || m_selectionMode) {
         QWidget::mouseDoubleClickEvent(event);
@@ -2160,7 +2443,12 @@ QString ChatPainter::hitTestLink(const MessageLayout &ml, const QPointF &canvasP
         || bodyLocal.x() > ml.bodyRect.width() || bodyLocal.y() > ml.bodyRect.height())
         return {};
 
-    return ml.bodyDoc->documentLayout()->anchorAt(bodyLocal);
+    // In the document's own coordinates: a code block scrolled sideways shows
+    // its text `offset` along, and a link hidden beside its panel is no hit.
+    QPointF docPos;
+    if (!bodyDocPoint(ml, canvasPos, false, &docPos))
+        return {};
+    return ml.bodyDoc->documentLayout()->anchorAt(docPos);
 }
 
 // Reaction pill geometry inputs — single source for BOTH paintReactions and
@@ -2314,7 +2602,11 @@ int ChatPainter::hitTestBodyCursor(const MessageLayout &ml, const QPointF &canva
     if (bodyLocal.x() < 0 || bodyLocal.y() < 0
         || bodyLocal.x() > ml.bodyRect.width() || bodyLocal.y() > ml.bodyRect.height())
         return -1;
-    return ml.bodyDoc->documentLayout()->hitTest(bodyLocal, Qt::FuzzyHit);
+    // A caret in a code block scrolled sideways: the offset added, and held at
+    // the panel's edge beside it, so selecting works on what is shown.
+    QPointF docPos;
+    bodyDocPoint(ml, canvasPos, true, &docPos);
+    return ml.bodyDoc->documentLayout()->hitTest(docPos, Qt::FuzzyHit);
 }
 
 bool ChatPainter::taskBoxAt(const MessageLayout &ml, const QPointF &canvasPos,
@@ -2342,8 +2634,11 @@ bool ChatPainter::taskBoxAt(const MessageLayout &ml, const QPointF &canvasPos,
     if (bodyLocal.x() < 0 || bodyLocal.y() < 0
         || bodyLocal.x() > ml.bodyRect.width() || bodyLocal.y() > ml.bodyRect.height())
         return false;
+    QPointF docPos;
+    if (!bodyDocPoint(ml, canvasPos, false, &docPos))
+        return false;
     // ExactHit: the character UNDER the point, not the nearest caret position.
-    const int pos = ml.bodyDoc->documentLayout()->hitTest(bodyLocal, Qt::ExactHit);
+    const int pos = ml.bodyDoc->documentLayout()->hitTest(docPos, Qt::ExactHit);
     if (pos < 0) return false;
     const QTextBlock b = ml.bodyDoc->findBlock(pos);
     // Only a block the renderer numbered is a task item; its box is the first
@@ -2727,48 +3022,8 @@ void ChatPainter::paintOwnMessage(QPainter *p, const MessageLayout &ml, qreal of
     // Poll card (see paintPollCard for why it is not interactive here)
     paintPollCard(p, ml, offsetY);
 
-    // Body text
-    if (ml.bodyDoc) {
-        p->save();
-        QRectF bodyR = ml.bodyRect.translated(0, offsetY);
-        p->translate(bodyR.topLeft());
-        QAbstractTextDocumentLayout::PaintContext ctx;
-        ctx.palette.setColor(QPalette::Text, m_theme.textPrimary);
-        ctx.clip = QRectF(0, 0, bodyR.width(), bodyR.height());
-
-        // Text selection highlight
-        if (m_textSelection.hasSelection()) {
-            auto range = m_textSelection.normalized();
-            int layoutIdx = &ml - m_layouts.constData();
-            if (layoutIdx >= range.startIdx && layoutIdx <= range.endIdx) {
-                QTextCursor cursor(ml.bodyDoc.get());
-                if (layoutIdx == range.startIdx && layoutIdx == range.endIdx) {
-                    cursor.setPosition(range.startPos);
-                    cursor.setPosition(range.endPos, QTextCursor::KeepAnchor);
-                } else if (layoutIdx == range.startIdx) {
-                    cursor.setPosition(range.startPos);
-                    cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
-                } else if (layoutIdx == range.endIdx) {
-                    cursor.setPosition(0);
-                    cursor.setPosition(range.endPos, QTextCursor::KeepAnchor);
-                } else {
-                    cursor.setPosition(0);
-                    cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
-                }
-                QAbstractTextDocumentLayout::Selection sel;
-                sel.cursor = cursor;
-                QTextCharFormat fmt;
-                fmt.setBackground(QColor(m_theme.accent.red(), m_theme.accent.green(),
-                                         m_theme.accent.blue(), 77));
-                sel.format = fmt;
-                ctx.selections.append(sel);
-            }
-        }
-
-        ml.bodyDoc->documentLayout()->draw(p, ctx);
-        p->restore();
-    }
-    paintMessageEmojis(p, ml, offsetY);
+    // Body text, its selection highlight, its emoji (paintMessageBody)
+    paintMessageBody(p, ml, offsetY);
 
     // Reactions
     if (!ml.reactions.isEmpty() && !ml.reactBarRect.isNull())
@@ -2913,48 +3168,8 @@ void ChatPainter::paintOtherMessage(QPainter *p, const MessageLayout &ml, qreal 
     // Poll card (see paintPollCard for why it is not interactive here)
     paintPollCard(p, ml, offsetY);
 
-    // Body text
-    if (ml.bodyDoc) {
-        p->save();
-        QRectF bodyR = ml.bodyRect.translated(0, offsetY);
-        p->translate(bodyR.topLeft());
-        QAbstractTextDocumentLayout::PaintContext ctx;
-        ctx.palette.setColor(QPalette::Text, m_theme.textPrimary);
-        ctx.clip = QRectF(0, 0, bodyR.width(), bodyR.height());
-
-        // Text selection highlight
-        if (m_textSelection.hasSelection()) {
-            auto range = m_textSelection.normalized();
-            int layoutIdx = &ml - m_layouts.constData();
-            if (layoutIdx >= range.startIdx && layoutIdx <= range.endIdx) {
-                QTextCursor cursor(ml.bodyDoc.get());
-                if (layoutIdx == range.startIdx && layoutIdx == range.endIdx) {
-                    cursor.setPosition(range.startPos);
-                    cursor.setPosition(range.endPos, QTextCursor::KeepAnchor);
-                } else if (layoutIdx == range.startIdx) {
-                    cursor.setPosition(range.startPos);
-                    cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
-                } else if (layoutIdx == range.endIdx) {
-                    cursor.setPosition(0);
-                    cursor.setPosition(range.endPos, QTextCursor::KeepAnchor);
-                } else {
-                    cursor.setPosition(0);
-                    cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
-                }
-                QAbstractTextDocumentLayout::Selection sel;
-                sel.cursor = cursor;
-                QTextCharFormat fmt;
-                fmt.setBackground(QColor(m_theme.accent.red(), m_theme.accent.green(),
-                                         m_theme.accent.blue(), 77));
-                sel.format = fmt;
-                ctx.selections.append(sel);
-            }
-        }
-
-        ml.bodyDoc->documentLayout()->draw(p, ctx);
-        p->restore();
-    }
-    paintMessageEmojis(p, ml, offsetY);
+    // Body text, its selection highlight, its emoji (paintMessageBody)
+    paintMessageBody(p, ml, offsetY);
 
     // Reactions
     if (!ml.reactions.isEmpty() && !ml.reactBarRect.isNull())
@@ -2972,6 +3187,106 @@ void ChatPainter::paintOtherMessage(QPainter *p, const MessageLayout &ml, qreal 
             : ml.timeString;
         p->drawText(tr, Qt::AlignRight | Qt::AlignVCenter, timeLabel);
     }
+}
+
+// ─── Message body ──────────────────────────────────
+// The body document, the text selection over it, its emoji and the scrollbars
+// of its wide code blocks. Both message painters call this: they used to carry
+// the body paint twice, verbatim.
+
+void ChatPainter::paintMessageBody(QPainter *p, const MessageLayout &ml, qreal offsetY)
+{
+    if (!ml.bodyDoc)
+        return;
+
+    const QVector<CodeScroll> scrolls = codeScrollsFor(ml);
+
+    p->save();
+    QRectF bodyR = ml.bodyRect.translated(0, offsetY);
+    p->translate(bodyR.topLeft());
+    QAbstractTextDocumentLayout::PaintContext ctx;
+    ctx.palette.setColor(QPalette::Text, m_theme.textPrimary);
+    ctx.clip = QRectF(0, 0, bodyR.width(), bodyR.height());
+
+    // Text selection highlight
+    if (m_textSelection.hasSelection()) {
+        auto range = m_textSelection.normalized();
+        int layoutIdx = &ml - m_layouts.constData();
+        if (layoutIdx >= range.startIdx && layoutIdx <= range.endIdx) {
+            QTextCursor cursor(ml.bodyDoc.get());
+            if (layoutIdx == range.startIdx && layoutIdx == range.endIdx) {
+                cursor.setPosition(range.startPos);
+                cursor.setPosition(range.endPos, QTextCursor::KeepAnchor);
+            } else if (layoutIdx == range.startIdx) {
+                cursor.setPosition(range.startPos);
+                cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+            } else if (layoutIdx == range.endIdx) {
+                cursor.setPosition(0);
+                cursor.setPosition(range.endPos, QTextCursor::KeepAnchor);
+            } else {
+                cursor.setPosition(0);
+                cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+            }
+            QAbstractTextDocumentLayout::Selection sel;
+            sel.cursor = cursor;
+            QTextCharFormat fmt;
+            fmt.setBackground(QColor(m_theme.accent.red(), m_theme.accent.green(),
+                                     m_theme.accent.blue(), 77));
+            sel.format = fmt;
+            ctx.selections.append(sel);
+        }
+    }
+
+    QAbstractTextDocumentLayout *lay = ml.bodyDoc->documentLayout();
+    if (scrolls.isEmpty()) {
+        lay->draw(p, ctx);
+    } else {
+        // A code block wider than its panel is ONE document with the rest of
+        // the message, laid out unwrapped, so it is drawn in two passes. ctx.clip
+        // only culls blocks (and only vertically); it is the painter's clip that
+        // keeps a line inside its panel.
+        //
+        // 1. The whole body except, for each wide block, the band from its
+        //    panel's left edge to the body's right edge: its unshifted lines run
+        //    on through the copy chip's gutter, which must stay clear.
+        const QPointF origin = ml.bodyRect.topLeft();
+        {
+            QPainterPath keep;
+            keep.setFillRule(Qt::OddEvenFill);
+            keep.addRect(QRectF(0, 0, bodyR.width(), bodyR.height()));
+            for (const CodeScroll &s : scrolls) {
+                const QRectF panel = s.panel.translated(-origin);
+                keep.addRect(QRectF(panel.left(), panel.top(),
+                                    bodyR.width() - panel.left(), panel.height()));
+            }
+            p->save();
+            p->setClipPath(keep, Qt::IntersectClip);
+            lay->draw(p, ctx);
+            p->restore();
+        }
+        // 2. Each wide block in its panel, moved left by its offset. The panel is
+        //    filled first with the block's own brush: Qt's fill for an unwrapped
+        //    block ends at its widest line, which scrolled all the way left (the
+        //    end pad) stops short of the panel's right edge. In document
+        //    coordinates the visible part is [offset, offset + width], which is
+        //    the cull rect, so only this block is drawn and its selection
+        //    highlight is cut to what shows.
+        for (const CodeScroll &s : scrolls) {
+            const QRectF panel = s.panel.translated(-origin);
+            p->save();
+            p->setClipRect(panel, Qt::IntersectClip);
+            p->fillRect(panel, ml.bodyDoc->findBlock(s.blockPosition).blockFormat().background());
+            p->translate(-s.offset, 0);
+            QAbstractTextDocumentLayout::PaintContext shifted = ctx;
+            shifted.clip = panel.translated(s.offset, 0);
+            lay->draw(p, shifted);
+            p->restore();
+        }
+    }
+    p->restore();
+
+    paintMessageEmojis(p, ml, offsetY);
+    paintCodeScrollBars(p, ml, scrolls, offsetY);
 }
 
 // ─── Image timestamp overlay (edge-to-edge image bubbles) ─────
@@ -3947,6 +4262,9 @@ void ChatPainter::paintMessageEmojis(QPainter *p, const MessageLayout &ml, qreal
     const qreal bodyLeft = ml.bodyRect.left();
     const qreal bodyTop  = ml.bodyRect.top() + offsetY;
     const QFontMetricsF fm(ml.bodyDoc->defaultFont());
+    // An emoji in a code block scrolled sideways moves with its line and is cut
+    // at the panel like the text under it.
+    const QVector<CodeScroll> scrolls = codeScrollsFor(ml);
 
     for (const auto &r : ml.emojiRuns) {
         QTextBlock block = ml.bodyDoc->findBlock(r.docPosition);
@@ -3966,6 +4284,24 @@ void ChatPainter::paintMessageEmojis(QPainter *p, const MessageLayout &ml, qreal
         qreal w = fm.horizontalAdvance(r.codepoints);
         if (w <= 0) w = h * 1.1;
 
-        drawEmoji(p, r.codepoints, QRectF(x, y, w, h));
+        const CodeScroll *scrolled = nullptr;
+        for (const CodeScroll &s : scrolls) {
+            if (s.blockPosition == block.position()) {
+                scrolled = &s;
+                break;
+            }
+        }
+        if (!scrolled) {
+            drawEmoji(p, r.codepoints, QRectF(x, y, w, h));
+            continue;
+        }
+        const QRectF er(x - scrolled->offset, y, w, h);
+        const QRectF visible = scrolled->panel.translated(0, offsetY);
+        if (!visible.intersects(er))
+            continue;
+        p->save();
+        p->setClipRect(visible, Qt::IntersectClip);
+        drawEmoji(p, r.codepoints, er);
+        p->restore();
     }
 }

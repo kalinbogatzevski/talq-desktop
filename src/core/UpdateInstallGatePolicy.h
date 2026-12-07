@@ -212,14 +212,58 @@ inline void dropDraftsForUnlistedRooms(QHash<QString, QString> &drafts,
 }
 
 // ---------------------------------------------------------------------------
+// Ceilings on what holds an automatic install
+// ---------------------------------------------------------------------------
+
+// Unsent work holds an automatic install, but not for ever: a draft or a message
+// left in a room nobody opens again held every update until the next logout.
+// Each item may hold it for at most its ceiling, counted from when THAT item
+// started holding (a new item starts a new count):
+//   - a message in the send outbox, a given-up one included: two hours. Outbox
+//     messages are on disk (OutboxStore.h) and come back after the restart.
+//   - typed text (the open box, a draft in another room): NO ceiling. Drafts are
+//     kept in memory only, so an install would lose them.
+//   - a file upload, queued or in flight: two hours from when it was queued, so
+//     one in progress normally finishes first.
+//   - a voice recording: thirty minutes from when it started.
+// A file staged in the composer has no ceiling. When a ceiling lets an item go,
+// the caller logs it once (checkHoldCeiling, holdReleasedLine).
+enum class HoldKind { Text, OutboxMessage, Upload, VoiceRecording };
+
+constexpr qint64 kTextOrUploadHoldMs = 2LL * 60 * 60 * 1000;
+constexpr qint64 kVoiceHoldMs = 30LL * 60 * 1000;
+
+// 0 = no ceiling.
+inline qint64 holdCeilingMs(HoldKind kind)
+{
+    switch (kind) {
+    case HoldKind::Text:           return 0;
+    case HoldKind::VoiceRecording: return kVoiceHoldMs;
+    default:                       return kTextOrUploadHoldMs;
+    }
+}
+
+// Whether an item that began holding at sinceMs still may at nowMs. An unknown
+// start (0) holds: the caller tracks every item, so that is never a real age.
+// A ceiling of 0 is none.
+inline bool holdWithinCeiling(qint64 sinceMs, qint64 nowMs, qint64 ceilingMs)
+{
+    return ceilingMs <= 0 || sinceMs <= 0 || nowMs - sinceMs < ceilingMs;
+}
+
+// ---------------------------------------------------------------------------
 // The send outbox
 // ---------------------------------------------------------------------------
 
 // One message in the send outbox (MessageListModel, SendRetryPolicy.h): composer
-// text that was sent and that the server has not confirmed. It lives in memory
-// only, so a restart throws it away.
+// text or a forward that was sent and that the server has not confirmed. It is kept on disk
+// (OutboxStore.h) and taken up again after a restart, but a restart in the middle
+// of an attempt leaves its outcome unknown: it then comes back only through the
+// history check, and as a failed bubble when that cannot prove it absent. So it
+// still holds the automatic install until its two-hour ceiling.
 struct OutboxMessage {
     QString roomToken;
+    int     tempId = 0;
     qint64  sentAtMs = 0;       // client clock
     bool    givenUp = false;    // marked permanent: a refusal that is never retried on its own
                                 // (401/403/404/412/413), the attempt budget spent, or a history
@@ -243,15 +287,19 @@ struct OutboxMessage {
 // reason dropDraftsForUnlistedRooms drops such a room's draft. The list is
 // replaced only by a successful refresh, so a room missing from it is really
 // gone. The entry itself is left alone, and holds again if the room comes back.
-inline bool outboxMessageHoldsInstall(const OutboxMessage &m)
+//
+// With nowMs, the two-hour ceiling applies as well, counted from when it was
+// sent (sentAtMs); without it, only the rule above.
+inline bool outboxMessageHoldsInstall(const OutboxMessage &m, qint64 nowMs = 0)
 {
-    return !m.givenUp || m.roomListed;
+    return (!m.givenUp || m.roomListed)
+        && (nowMs == 0 || holdWithinCeiling(m.sentAtMs, nowMs, holdCeilingMs(HoldKind::OutboxMessage)));
 }
 
-inline bool outboxHoldsInstall(const QVector<OutboxMessage> &outbox)
+inline bool outboxHoldsInstall(const QVector<OutboxMessage> &outbox, qint64 nowMs = 0)
 {
     for (const OutboxMessage &m : outbox)
-        if (outboxMessageHoldsInstall(m))
+        if (outboxMessageHoldsInstall(m, nowMs))
             return true;
     return false;
 }
@@ -373,8 +421,8 @@ struct InstallGateInputs {
     bool   callActive = false;           // a call or a screen share is running
     qint64 msSinceLastCall = -1;         // -1: no call this session
     bool   unsentText = false;           // the composer, a draft in any conversation, or a sent
-                                         // message the server has not confirmed yet (in memory
-                                         // only), a given-up one included (outboxHoldsInstall)
+                                         // message the server has not confirmed yet (kept on
+                                         // disk), a given-up one included (outboxHoldsInstall)
     bool   attachmentStaged = false;     // a file waiting in the composer to be sent
     bool   voiceRecording = false;       // a voice message is being recorded
     bool   uploadInProgress = false;     // a file uploading or queued behind it. Uploads run one at
@@ -489,7 +537,7 @@ inline QString describeOutboxHold(const QVector<OutboxMessage> &outbox, qint64 n
 {
     QStringList parts;
     for (const OutboxMessage &m : outbox) {
-        if (!outboxMessageHoldsInstall(m))
+        if (!outboxMessageHoldsInstall(m, nowMs))
             continue;
         QString state = m.givenUp ? QStringLiteral("given up, waiting for Retry or Discard")
                       : m.inFlight ? QStringLiteral("sending")
@@ -503,6 +551,96 @@ inline QString describeOutboxHold(const QVector<OutboxMessage> &outbox, qint64 n
         return QString();
     return QStringLiteral("%1 unsent message(s) in the send outbox: %2")
         .arg(QString::number(parts.size()), namedList(parts, QStringLiteral("; "), 3));
+}
+
+// Since when each thing inside a closed gate has held the install, for "for N min" on the hold
+// line where the thing itself keeps no time (a draft, a staged file, the file uploading now).
+// `current` names what holds right now, one key per thing; a key not seen before starts at
+// nowMs, one no longer there is forgotten (it starts again if it comes back). Called on every
+// countdown tick, so the time is right to the tick even though the line is only written on a
+// change or the heartbeat. A thing that keeps its own start (an outbox message's send time, when
+// an upload was queued, when a recording began) gives it in `knownStartMs`, which wins over the
+// first tick that saw it: the install may only have become pending long after it began.
+inline void trackHoldItems(QHash<QString, qint64> &since, const QStringList &current, qint64 nowMs,
+                           const QHash<QString, qint64> &knownStartMs = {})
+{
+    for (auto it = since.begin(); it != since.end();) {
+        if (current.contains(it.key()))
+            ++it;
+        else
+            it = since.erase(it);
+    }
+    for (const QString &key : current) {
+        const qint64 known = knownStartMs.value(key, 0);
+        if (known > 0)
+            since.insert(key, qMin(known, nowMs));
+        else if (!since.contains(key))
+            since.insert(key, nowMs);
+    }
+}
+
+// How long `key` has held the install (trackHoldItems); -1 when it is not tracked.
+inline qint64 heldForMs(const QHash<QString, qint64> &since, const QString &key, qint64 nowMs)
+{
+    const auto it = since.constFind(key);
+    return it == since.cend() ? -1 : qMax<qint64>(0, nowMs - it.value());
+}
+
+// The ceiling of one holding item (see "Ceilings" above), tracked under `key` in `since`
+// (trackHoldItems). `released` remembers the items a ceiling has let go, so each is announced
+// ONCE: `announce` is true only on the first check that finds it past its ceiling.
+struct HoldCeilingCheck {
+    bool   holds = true;
+    bool   announce = false;
+    qint64 heldMs = 0;      // how long it has held
+};
+
+inline HoldCeilingCheck checkHoldCeiling(const QHash<QString, qint64> &since, QSet<QString> &released,
+                                         const QString &key, HoldKind kind, qint64 nowMs)
+{
+    HoldCeilingCheck c;
+    const qint64 start = since.value(key, 0);
+    c.heldMs = start > 0 ? qMax<qint64>(0, nowMs - start) : 0;
+    c.holds = holdWithinCeiling(start, nowMs, holdCeilingMs(kind));
+    if (!c.holds && !released.contains(key)) {
+        released.insert(key);
+        c.announce = true;
+    }
+    return c;
+}
+
+// An item that no longer holds at all (sent, discarded, finished) is forgotten, so the same key
+// coming back is a new item: a new count, and a new line when its ceiling lets it go.
+inline void forgetReleasedHolds(QSet<QString> &released, const QStringList &current)
+{
+    for (auto it = released.begin(); it != released.end();) {
+        if (current.contains(*it))
+            ++it;
+        else
+            it = released.erase(it);
+    }
+}
+
+inline QString holdKindName(HoldKind kind)
+{
+    switch (kind) {
+    case HoldKind::Text:           return QStringLiteral("unsent text");
+    case HoldKind::OutboxMessage:  return QStringLiteral("unsent message in the send outbox");
+    case HoldKind::Upload:         return QStringLiteral("file upload");
+    case HoldKind::VoiceRecording: return QStringLiteral("voice recording");
+    }
+    return QString();
+}
+
+// The line for an item a ceiling let go: "Update: hold released after 120 min: file upload, room
+// abc". An empty room leaves the room out (the update log is never given room tokens).
+inline QString holdReleasedLine(HoldKind kind, qint64 heldMs, const QString &room)
+{
+    QString line = QStringLiteral("Update: hold released after %1 min: %2")
+                       .arg(QString::number(heldMs / 60000), holdKindName(kind));
+    if (!room.isEmpty())
+        line += QStringLiteral(", room ") + room;
+    return line;
 }
 
 // What is staged in the composer. A pasted image shows its bar while it is still
@@ -519,15 +657,21 @@ inline QString describeStagedAttachment(const QString &firstPath, int moreFiles,
     return s;
 }
 
-// The file uploading now, how far it is, and what waits behind it.
+// The file uploading now, how far it is, where it goes and for how long (room empty and
+// fileForMs < 0 when not known), and what waits behind it.
 inline QString describeUploadHold(const QString &fileName, double progress,
-                                  int batchIndex, int batchTotal, int queued)
+                                  int batchIndex, int batchTotal, int queued,
+                                  qint64 fileForMs = -1, const QString &room = QString())
 {
     QStringList parts;
     if (!fileName.isEmpty()) {
         // One arg() call: a chained one would also replace a "%2" inside the file's name.
         QString s = QStringLiteral("uploading %1 (%2%)")
                         .arg(fileName, QString::number(int(qBound(0.0, progress, 1.0) * 100)));
+        if (!room.isEmpty())
+            s += QStringLiteral(" to room %1").arg(room);
+        if (fileForMs >= 0)
+            s += QStringLiteral(" for %1").arg(holdAgeText(fileForMs));
         if (batchTotal > 1)
             s += QStringLiteral(", file %1 of %2").arg(batchIndex).arg(batchTotal);
         parts.append(s);

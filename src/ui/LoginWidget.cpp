@@ -15,20 +15,6 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     : QWidget(parent)
     , m_auth(auth)
 {
-#ifdef TALQ_BRANDED
-#include "brand_identity.inc"   // private: TALQ_BRAND_* identity
-    m_isBranded = true;
-    m_brandServer = TALQ_BRAND_SERVER_STR;
-    m_brandName = TALQ_BRAND_APP_NAME;
-    const char *const kLogoResource = TALQ_BRAND_LOGO_RESOURCE;
-#else
-    m_isBranded = false;
-    m_brandName = "TalQ";
-    const char *const kLogoResource = ":/logo.png";
-#endif
-    // Resolved at compile time, not with a ternary: a ternary would put the brand's
-    // asset path into the generic binary too.
-
     auto *outerLayout = new QVBoxLayout(this);
     outerLayout->setAlignment(Qt::AlignCenter);
 
@@ -39,7 +25,7 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     layout->setSpacing(8);
 
     m_logoLabel = new QLabel(centerWidget);
-    m_logoLabel->setPixmap(QPixmap(QString::fromLatin1(kLogoResource))
+    m_logoLabel->setPixmap(QPixmap(QStringLiteral(":/logo.png"))
                                .scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     m_logoLabel->setAlignment(Qt::AlignCenter);
     layout->addWidget(m_logoLabel);
@@ -49,10 +35,10 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_subLogoLabel->setPixmap(QPixmap(QStringLiteral(":/logo.png"))
                                   .scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     m_subLogoLabel->setAlignment(Qt::AlignCenter);
-    m_subLogoLabel->setVisible(m_isBranded);
+    m_subLogoLabel->setVisible(false);
     layout->addWidget(m_subLogoLabel);
 
-    m_nameLabel = new QLabel(m_brandName, centerWidget);
+    m_nameLabel = new QLabel(QStringLiteral("TalQ"), centerWidget);
     m_nameLabel->setAlignment(Qt::AlignCenter);
     QFont nameFont;
     nameFont.setPixelSize(28);
@@ -71,13 +57,10 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_serverCaption = new QLabel(tr("Server address"), centerWidget);
     QFont sf; sf.setPixelSize(11); sf.setWeight(QFont::DemiBold);
     m_serverCaption->setFont(sf);
-    m_serverCaption->setVisible(!m_isBranded);
     layout->addWidget(m_serverCaption);
 
     m_serverInput = new QLineEdit(centerWidget);
-    m_serverInput->setText(m_isBranded ? m_brandServer : "");
     m_serverInput->setPlaceholderText(tr("https://cloud.example.com"));
-    m_serverInput->setVisible(!m_isBranded);
     QFont inputFont; inputFont.setPixelSize(14);
     m_serverInput->setFont(inputFont);
     m_serverInput->setMinimumHeight(36);
@@ -116,7 +99,6 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_orgButton = new QPushButton(centerWidget);
     m_orgButton->setFlat(true);
     m_orgButton->setCursor(Qt::PointingHandCursor);
-    m_orgButton->setVisible(!m_isBranded);
     layout->addWidget(m_orgButton, 0, Qt::AlignCenter);
 
     layout->addSpacing(24);
@@ -166,8 +148,6 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
 
 QString LoginWidget::loginServer() const
 {
-    if (m_isBranded)
-        return m_brandServer;
     if (Organisation *org = Organisation::instance(); org && org->isActive())
         return org->server();
     return m_serverInput->text().trimmed();
@@ -175,8 +155,6 @@ QString LoginWidget::loginServer() const
 
 void LoginWidget::applyLook()
 {
-    if (m_isBranded)
-        return;
     Organisation *org = Organisation::instance();
     const bool active = org && org->isActive();
     const QPixmap logo = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
@@ -204,7 +182,7 @@ void LoginWidget::updateState()
 {
     bool waiting = m_auth->isWaitingForBrowser();
     m_connectBtn->setText(waiting ? tr("Cancel") : tr("Connect"));
-    m_serverInput->setEnabled(!waiting && !m_isBranded);
+    m_serverInput->setEnabled(!waiting);
     m_orgButton->setEnabled(!waiting);
 
     if (!m_auth->statusMessage().isEmpty() && !waiting) {

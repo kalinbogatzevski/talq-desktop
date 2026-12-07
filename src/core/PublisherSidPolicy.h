@@ -55,9 +55,24 @@ public:
     bool accept(const Str &sid)
     {
         if (sid == Str()) return true;                    // no sid on the message: apply
+        // A publisher the server is known to have closed (kill): whatever still
+        // arrives for it is stale, proof or not.
+        if (std::find(m_killed.begin(), m_killed.end(), sid) != m_killed.end()) return false;
         if (sid == m_current) { m_echoed = true; return true; }
         if (!m_echoed) return true;                       // server not proven to tag by our sid
         return std::find(m_retired.begin(), m_retired.end(), sid) == m_retired.end();
+    }
+
+    // The publisher with `sid` was dropped AND the server has closed it (our session
+    // left the room, or the signaling session was reset: #130's early publisher).
+    // Unlike a replaced sid, nothing can legitimately arrive for it any more, so a
+    // late answer or candidate is refused even before the new sid is echoed.
+    void kill(const Str &sid)
+    {
+        if (sid == Str()) return;
+        if (std::find(m_killed.begin(), m_killed.end(), sid) != m_killed.end()) return;
+        m_killed.push_back(sid);
+        while (int(m_killed.size()) > m_maxKept) m_killed.erase(m_killed.begin());
     }
 
     // Per-call state: forget everything (the pipeline is gone / a new call starts).
@@ -66,6 +81,7 @@ public:
         m_current = Str();
         m_echoed = false;
         m_retired.clear();
+        m_killed.clear();
     }
 
     const Str &current() const { return m_current; }
@@ -86,6 +102,7 @@ private:
     Str  m_current = Str();
     bool m_echoed = false;
     List m_retired;
+    List m_killed;   // closed on the server: always stale (kill)
 };
 
 } // namespace talq

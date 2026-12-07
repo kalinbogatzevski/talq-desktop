@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.0.14 "ONE" — STABLE (2026-12-07)
+
+### New
+* **Opening a chat takes you to its unread topic.** When the only unread messages in a chat are in its topics,
+  clicking the chat in the list opens the topic with the oldest of them instead of General. It stays in General
+  when General has something new too, when that topic is muted, or when you have already picked a tab.
+* **Wide code blocks scroll sideways.** A code block wider than its message (a table, ping or traceroute output,
+  box drawing) keeps its columns and scrolls horizontally: tilt the wheel, use Shift + wheel over it, or drag the
+  thin bar under it. Short code and ordinary text look as before.
+* **Away when you step away.** Locking the PC, the screensaver starting or a remote session disconnecting sets you
+  to Away, and you are Online again when you come back. Nothing changes during a call, and a status you chose
+  yourself is left alone.
+* **Break times and out of office.** Where the organisation's staff system provides them, a colleague's break shows
+  when it ends ("On break until 12:30"), and someone out of office shows a light-blue "OOO" with a dimmed picture.
+* **Poll drafts.** Moderators can post a poll from one of the conversation's saved poll drafts ("Poll drafts…" in
+  the attach menu).
+
+### Changed
+* **Calls start sooner when you answer.** Your sound and picture start while the call is still being joined,
+  instead of after it, so the caller hears and sees you sooner.
+* **Someone who goes silent is asked for again.** When a participant's microphone is on but their sound stops
+  arriving, TalQ asks for their stream again by itself, with growing pauses, so a call no longer stays silent one
+  way after the other side changed network.
+* **Unsent messages survive a restart.** A message that could not be sent is kept, also across a restart, and the
+  chat is checked before it is sent again, so nothing is posted twice. Forwarded messages are handled the same way.
+* **Uploads never replace an earlier file** of the same name on the server, and a file share that failed is shared
+  again only when the chat shows it is missing.
+* **Automatic updates wait at most 2 hours** for an unsent message or an upload, and 30 minutes for a voice
+  recording. Text you are typing still holds the update for as long as it takes.
+
+### Fixed
+* **A shared screen that does not change** keeps reaching the others; it could stay blank for someone who joined late
+  or turned their phone.
+* **A new topic's first message** leaves General as soon as the topic appears.
+* **Quitting** no longer waits several seconds when TalQ is in the tray or a call window is open.
+* **A group call** in a conversation created moments before no longer ends for you when the first person who joined
+  leaves while others stay.
+
 ## v1.0.13 "ONE" — STABLE (2026-12-07)
 
 ### Fixed

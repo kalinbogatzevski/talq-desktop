@@ -27,6 +27,7 @@
 #include <QTime>
 #include <QtConcurrent>
 #include <QElapsedTimer>
+#include <QPointer>
 #include <csignal>
 #include <cstdlib>
 #include <exception>
@@ -39,10 +40,6 @@
 #include <dbghelp.h>
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "dbghelp.lib")
-#ifdef TALQ_BRANDED
-#include "brand_identity.inc"   // private branding store: TALQ_BRAND_* identity
-#include "core/OrgHandoff.h"     // handoff record the unified app reads
-#endif
 #include "core/CrashDumpFlags.h"
 #endif
 
@@ -656,23 +653,16 @@ int main(int argc, char *argv[])
         }
         return 0;
     }
-#ifdef TALQ_BRANDED
-    app.setApplicationName(TALQ_BRAND_APP_NAME);
-    app.setOrganizationName(TALQ_BRAND_ORG_NAME);
-#else
     app.setApplicationName("TalQ");
     app.setOrganizationName(talq::profile::organizationName());
-#endif
     app.setWindowIcon(QIcon(":/logo.png"));
 
     // Organisation mode: read before the splash so the first frame shows the organisation.
     Organisation organisation(new QNetworkAccessManager(&app));
-#ifndef TALQ_BRANDED
     organisation.loadAtStart();
     organisation.adoptFromHandoff();
-    // A branded install's settings and data, copied in before any service reads them.
+    // An earlier per-organisation install's settings and data, copied in before any service reads them.
     talq::takeover::runAtStart(organisation);
-#endif
 
     // 0.48.0 -- one-time: force auto-install of updates ON for ALL existing
     // users (including anyone who had explicitly disabled it), so the whole
@@ -762,11 +752,7 @@ int main(int argc, char *argv[])
     // window is ready — not on a fixed timer.
     QSplashScreen *splashKeep = nullptr;
     {
-#ifdef TALQ_BRANDED
-        QPixmap logoPix(TALQ_BRAND_LOGO_RESOURCE);
-#else
         QPixmap logoPix = organisation.logo();
-#endif
         // Create a dark splash canvas
         QPixmap splashCanvas(380, 280);
         splashCanvas.fill(QColor("#121210"));
@@ -784,11 +770,7 @@ int main(int argc, char *argv[])
         nameFont.setWeight(QFont::DemiBold);
         p.setFont(nameFont);
         p.setPen(QColor("#e4e0da"));
-#ifdef TALQ_BRANDED
-        p.drawText(QRect(0, 170, 380, 30), Qt::AlignCenter, app.applicationName());
-#else
         p.drawText(QRect(0, 170, 380, 30), Qt::AlignCenter, talq::appDisplayName());
-#endif
 
         // Version
         QFont verFont;
@@ -958,13 +940,6 @@ int main(int argc, char *argv[])
         }
         window.openConversation(QString());
     });
-
-#ifdef TALQ_BRANDED
-    // The handoff record for the unified TalQ app (core/OrgHandoff.h): the
-    // organisation code and where this install keeps everything. Kept off the
-    // startup path; it is a few registry reads and one small file.
-    QTimer::singleShot(5000, &app, [] { talq::orghandoff::writeRecord(); });
-#endif
 
     // Custom notification popup
     // Notification stack — multiple toasts stack at the bottom-right,
@@ -1310,7 +1285,8 @@ int main(int argc, char *argv[])
                                      message, false);
     });
     QObject::connect(&callManager, &CallManager::busyAutoReply, &api,
-                     [&api, &callManager, &messages](const QString &token, const QString &text) {
+                     [&api, &callManager, &messages, &conversations, &window]
+                     (const QString &token, const QString &text) {
         // The reply moves the read marker of the caller's room to it, past whatever is not
         // seen yet in its topics: it goes back below that, as after any own post.
         int markerBefore = 0;
@@ -1319,10 +1295,23 @@ int main(int argc, char *argv[])
         // still ringing us recognises it (locale-independent) and plays the busy
         // tone; non-TalQ callers just see the text.
         api.sendChatMessage(token, text, &callManager,
-                            [&messages, token, ticket, markerBefore](bool ok, int messageId, const QString &) {
+                            [&messages, &conversations, win = QPointer<MainWindow>(&window),
+                             token, ticket, markerBefore]
+                            (bool ok, int messageId, const QString &) {
                                 messages.ownPostDone(token, ticket);
-                                if (ok)
+                                if (ok) {
                                     messages.holdBackAfterOwnPost(token, 0, markerBefore, messageId);
+                                    return;
+                                }
+                                // Not retried (a late busy reply is worse than none), but never
+                                // silent: the caller was told nothing. Quiet, never a sound; the
+                                // in-window toast when the notification is not shown (Do Not
+                                // Disturb, notifications off), as MainWindow does.
+                                QString room = conversations.displayNameForToken(token);
+                                if (room.isEmpty()) room = token;
+                                if (win)
+                                    win->quietNotice(QObject::tr("Busy reply not sent"),
+                                        QObject::tr("The automatic busy reply to %1 could not be sent.").arg(room));
                             },
                             QString() /*threadTitle*/, QStringLiteral("talq/busy"));
     });
@@ -1589,6 +1578,7 @@ int main(int argc, char *argv[])
     // watchdog at its trigger, arm it here so a wedged teardown still can't
     // keep the process alive. (Idempotent — a no-op if already armed.)
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, []() {
+        talq::g_aboutToQuitSeen.store(true);
         qInfo() << "[SHUTDOWN] aboutToQuit — entering teardown";
         talq::armShutdownWatchdog(6);
     });

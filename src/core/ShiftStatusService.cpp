@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -42,6 +43,12 @@ ShiftStatusService::ShiftStatusService(QObject *parent)
 {
     m_timer.setInterval(kPollMs);
     connect(&m_timer, &QTimer::timeout, this, &ShiftStatusService::fetchDue);
+
+    m_breakExpiry.setSingleShot(true);
+    connect(&m_breakExpiry, &QTimer::timeout, this, [this]() {
+        emit statusesChanged();   // the painters re-ask withBreakEnd(), which now says nothing
+        armBreakExpiry();
+    });
 }
 
 void ShiftStatusService::start()
@@ -70,6 +77,40 @@ QString ShiftStatusService::labelFor(const QString &userId) const
 {
     const auto it = m_cache.constFind(userId);
     return it == m_cache.constEnd() ? QString() : it->label;
+}
+
+QString ShiftStatusService::withBreakEnd(const QString &userId, const QString &text) const
+{
+    const auto it = m_cache.constFind(userId);
+    if (it == m_cache.constEnd())
+        return text;
+    const qint64 until = talq::shiftBreakUntilToShow(
+        it->state, it->breakTimes, QDateTime::currentSecsSinceEpoch());
+    if (until <= 0)
+        return text;
+    // QDateTime::fromSecsSinceEpoch is in local time; ShortFormat is the system's own style for
+    // a clock time ("14:30" or "2:30 PM").
+    const QString clock = QLocale::system().toString(
+        QDateTime::fromSecsSinceEpoch(until).time(), QLocale::ShortFormat);
+    return tr("%1 until %2").arg(text, clock);
+}
+
+void ShiftStatusService::armBreakExpiry()
+{
+    m_breakExpiry.stop();
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    qint64 next = 0;
+    for (auto it = m_cache.constBegin(); it != m_cache.constEnd(); ++it) {
+        const qint64 until = talq::shiftBreakUntilToShow(it->state, it->breakTimes, now);
+        if (until > 0 && (next == 0 || until < next))
+            next = until;
+    }
+    if (next == 0)
+        return;
+    // One second past the end, so the repaint finds it strictly in the past. Capped so a far-off
+    // time never overflows a timer's int; the next answer or expiry re-arms it anyway.
+    const qint64 ms = qMin<qint64>((next - now) * 1000 + 1000, 24LL * 3600 * 1000);
+    m_breakExpiry.start(static_cast<int>(ms));
 }
 
 void ShiftStatusService::observe(const QStringList &userIds)
@@ -197,13 +238,23 @@ void ShiftStatusService::applyReply(const QByteArray &body, const QStringList &a
             o.value(QStringLiteral("state")).toString().toStdString());
         entry.label = QString::fromStdString(talq::sanitizeShiftLabel(
             o.value(QStringLiteral("label")).toString().toStdString()));
+        // Optional break times: absent, mistyped or on any other state they are 0 and ignored.
+        const QJsonValue since = o.value(QStringLiteral("since"));
+        const QJsonValue until = o.value(QStringLiteral("until"));
+        entry.breakTimes = talq::shiftBreakTimesFor(
+            entry.state,
+            talq::shiftTimeFromWire(since.isDouble(), since.toDouble()),
+            talq::shiftTimeFromWire(until.isDouble(), until.toDouble()));
 
         const auto it = m_cache.constFind(id);
-        if (it == m_cache.constEnd() || it->state != entry.state || it->label != entry.label)
+        if (it == m_cache.constEnd() || it->state != entry.state || it->label != entry.label
+            || it->breakTimes.since != entry.breakTimes.since
+            || it->breakTimes.until != entry.breakTimes.until)
             changed = true;
         m_cache.insert(id, entry);
     }
 
+    armBreakExpiry();
     if (changed)
         emit statusesChanged();
 }

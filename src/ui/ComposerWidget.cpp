@@ -1,4 +1,5 @@
 #include "ComposerWidget.h"
+#include "core/RoomParticipant.h"
 #include "core/MessageLengthPolicy.h"
 #include "core/MultiFileLogic.h"
 #include "core/UpdateInstallGatePolicy.h"
@@ -314,14 +315,21 @@ ComposerWidget::ComposerWidget(QWidget *parent)
         // may have one — so offering it and failing afterwards would let
         // someone write a whole poll before being told it was never possible.
         QAction *newPoll = nullptr;
+        QAction *pollDrafts = nullptr;
         if (m_pollsAvailable && m_conversationType != 1) {
             menu.addSeparator();
             newPoll = menu.addAction(QStringLiteral("\U0001F4CA  ") + tr("Poll…"));
+            if (m_pollDraftsAvailable &&
+                (m_participantType == RoomParticipant::Owner
+                 || m_participantType == RoomParticipant::Moderator
+                 || m_participantType == RoomParticipant::GuestModerator))
+                pollDrafts = menu.addAction(tr("Poll drafts…"));
         }
 
         QPoint pos = m_attachBtn->mapToGlobal(QPoint(0, -menu.sizeHint().height()));
         QAction *picked = menu.exec(pos);
         if (picked && picked == newPoll) { emit createPollRequested(); return; }
+        if (picked && picked == pollDrafts) { emit pollDraftsRequested(); return; }
         if (picked == fromDevice) {
             const QStringList files = QFileDialog::getOpenFileNames(this, tr("Send files"));
             if (!files.isEmpty())

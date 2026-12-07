@@ -807,10 +807,16 @@ void ConversationInfoDialog::populateParticipants(const QVector<RoomParticipant>
             const talq::ShiftState st = m_shiftStatus->stateFor(p.userId);
             if (talq::shiftMarksExceptionInList(st)) {
                 QString word = m_shiftStatus->labelFor(p.userId);
-                if (word.isEmpty())
-                    word = (st == talq::ShiftState::OnBreak) ? tr("On break") : tr("Outside hours");
+                if (word.isEmpty()) {
+                    switch (st) {
+                    case talq::ShiftState::OnBreak:     word = tr("On break");      break;
+                    case talq::ShiftState::OutOfOffice: word = tr("OOO");           break;
+                    default:                            word = tr("Outside hours"); break;
+                    }
+                }
+                word = m_shiftStatus->withBreakEnd(p.userId, word);
                 shiftSuffix = QStringLiteral("  \u00B7  ") + word;
-                dimRow = (st == talq::ShiftState::OffShift);
+                dimRow = (st == talq::ShiftState::OffShift || st == talq::ShiftState::OutOfOffice);
             }
         }
 

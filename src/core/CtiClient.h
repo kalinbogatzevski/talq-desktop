@@ -4,9 +4,8 @@
 //
 // TalQ knows nothing about the phone system behind this. It receives
 // technology-neutral events -- ring, end -- so a site running something other
-// than Asterisk writes its own daemon and this class is unchanged. That is
-// also why there is no TALQ_BRAND ifdef anywhere near it: the server URL is a
-// setting, so the open-source build has the feature too.
+// than Asterisk writes its own daemon and this class is unchanged. The server URL is a
+// setting, so every build has the feature.
 
 #include <QElapsedTimer>
 #include <QObject>

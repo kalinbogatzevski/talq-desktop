@@ -1,6 +1,7 @@
 #include "ThreadListModel.h"
 #include "models/ConversationListModel.h"
 #include "core/TopicLevelStore.h"
+#include "core/TopicOpenPolicy.h"
 #include <QGuiApplication>
 #include <QJsonObject>
 #include <QUrlQuery>
@@ -200,6 +201,13 @@ void ThreadListModel::setConversationToken(const QString &token)
     m_lastScanNewestId = 0;
     m_seenLowered = false;
     m_extraTopics.clear();
+    // General's floor as it stands now, before the General view marks anything seen: what the
+    // first scan judges General's unread against (topicToOpenNow). Unknown without a room marker.
+    {
+        const int read = (m_conversations && !m_token.isEmpty()) ? roomReadFloor() : 0;
+        m_generalFloorAtOpen = read > 0 ? qMax(read, m_topicSeen.value(0, 0)) : -1;
+        m_generalUnreadAtOpen = -1;
+    }
 
     // Blank the list immediately — without this, the previous room's topics
     // stay visible (and also gate out the cache path, which bails when
@@ -731,6 +739,7 @@ void ThreadListModel::scanThreadsFromMessages()
         if (!success) {
             m_loading = false;
             emit loadingChanged();
+            emit topicsScanned(capturedToken, false);
             return;
         }
 
@@ -760,10 +769,18 @@ void ThreadListModel::scanThreadsFromMessages()
         const QString me = m_api->user();
         QHash<int, ThreadAccumulator> threadMap;
         int scanNewestId = 0;
+        // The oldest message the window holds: a read floor at or above it means everything unread
+        // past that floor is in the window.
+        int windowOldestId = INT_MAX;
+        // Someone else's message in General past General's floor at the switch.
+        bool generalUnread = false;
 
         for (const QJsonValue &val : data) {
             const QJsonObject msg = val.toObject();
             scanNewestId = qMax(scanNewestId, msg["id"].toInt());
+            const int msgId = msg["id"].toInt();
+            if (msgId > 0)
+                windowOldestId = qMin(windowOldestId, msgId);
 
             // A message belongs to a thread if EITHER:
             //   (a) it carries isThread:true (the API tags replies inside
@@ -776,8 +793,18 @@ void ThreadListModel::scanThreadsFromMessages()
             // refresh(): the seed message was filtered out here.
             const bool isThreadFlag      = msg["isThread"].toBool();
             const QString threadTitleStr = msg["threadTitle"].toString();
-            if (!isThreadFlag && threadTitleStr.isEmpty())
+            if (!isThreadFlag && threadTitleStr.isEmpty()) {
+                // A General message. Anything but a system line or a deleted one counts here, more
+                // than Talk counts as unread: General looking unread only keeps the room where it
+                // opens, which is the safe side (TopicOpenPolicy.h).
+                const QString type = msg["messageType"].toString();
+                if (m_generalFloorAtOpen > 0 && msgId > m_generalFloorAtOpen
+                    && type != QLatin1String("system") && type != QLatin1String("comment_deleted")
+                    && !(msg["actorType"].toString() == QLatin1String("users")
+                         && msg["actorId"].toString() == me))
+                    generalUnread = true;
                 continue;
+            }
 
             const int threadRootId = msg["threadId"].toInt();
             if (threadRootId == 0)
@@ -871,6 +898,15 @@ void ThreadListModel::scanThreadsFromMessages()
             threadMap.insert(it.key(), acc);
         }
 
+        // General as it was at the switch: unread seen, or none for sure once the window reaches
+        // its floor; otherwise it cannot be told (a long backlog, no room marker).
+        if (generalUnread)
+            m_generalUnreadAtOpen = 1;
+        else if (m_generalFloorAtOpen > 0 && windowOldestId <= m_generalFloorAtOpen)
+            m_generalUnreadAtOpen = 0;
+        else
+            m_generalUnreadAtOpen = -1;
+
         // Build ThreadInfo list
         QVector<ThreadInfo> threads;
         threads.reserve(threadMap.size());
@@ -924,6 +960,24 @@ void ThreadListModel::scanThreadsFromMessages()
             // flicker constant.)
             info.unreadCount = isOpen ? 0 : unread;
             info.unreadCountKnown = floor >= 0 && !acc.fromServerOnly;
+            // Where its unread begins, for the order of topicToOpenNow: the oldest unread message
+            // when the window reaches the topic's floor; otherwise (a topic only the server listed,
+            // or a floor older than the window) it may begin anywhere after the floor, so the floor
+            // + 1 stands for it. Only an order: no message is looked up by it.
+            int firstUnread = 0;
+            bool firstUnreadEstimated = false;
+            if (floor >= 0 && unread > 0) {
+                if (acc.fromServerOnly || floor < windowOldestId) {
+                    firstUnread = floor + 1;
+                    firstUnreadEstimated = true;
+                } else {
+                    for (int mid : acc.othersIds)
+                        if (mid > floor && (firstUnread == 0 || mid < firstUnread))
+                            firstUnread = mid;
+                }
+            }
+            info.firstUnreadId = isOpen ? 0 : firstUnread;
+            info.firstUnreadEstimated = !isOpen && firstUnreadEstimated;
 
             // Deterministic color from title hash
             uint hash = qHash(info.title);
@@ -970,6 +1024,15 @@ void ThreadListModel::scanThreadsFromMessages()
         emit loadingChanged();
         emit countChanged();
 
+        // The message model files a topic's root it still holds as in no topic
+        // (see MessageListModel::refileTopicRoots).
+        if (m_threads.size() > 1) {
+            QHash<int, QString> roots;
+            for (int i = 1; i < m_threads.size(); ++i)
+                roots.insert(m_threads[i].threadId, m_threads[i].title);
+            emit topicsListed(capturedToken, roots);
+        }
+
         // Persist to SQLite (skip "All Messages" at index 0)
         if (m_cache && m_threads.size() > 1) {
             QVector<QJsonObject> toSave;
@@ -990,5 +1053,25 @@ void ThreadListModel::scanThreadsFromMessages()
 
         if (hadTopics != (m_threads.size() > 1))
             emit hasTopicsChanged();
+        emit topicsScanned(capturedToken, true);
     });
+}
+
+int ThreadListModel::topicToOpenNow() const
+{
+    std::vector<talq::topicopen::Topic> topics;
+    topics.reserve(static_cast<size_t>(m_threads.size()));
+    for (const ThreadInfo &t : m_threads) {
+        if (t.isAllMessages || t.threadId <= 0)
+            continue;
+        talq::topicopen::Topic topic;
+        topic.threadId = t.threadId;
+        topic.firstUnreadId = t.firstUnreadId;
+        topic.estimated = t.firstUnreadEstimated;
+        // The remembered level, not the list entry's (see notificationLevelForThread).
+        topic.level = notificationLevelForThread(t.threadId);
+        topics.push_back(topic);
+    }
+    // General unknown counts as unread: the room then stays where it opens.
+    return talq::topicopen::topicToOpen(m_generalUnreadAtOpen != 0, topics);
 }

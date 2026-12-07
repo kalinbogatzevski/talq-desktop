@@ -88,6 +88,8 @@ public:
     // Polls: available on the server (`talk-polls`), and the type of the open
     // conversation — 1 is one-to-one, where the server refuses polls outright.
     void setPollsAvailable(bool v) { m_pollsAvailable = v; }
+    void setPollDraftsAvailable(bool v) { m_pollDraftsAvailable = v; }
+    void setParticipantType(int t) { m_participantType = t; }
     void setConversationType(int t) { m_conversationType = t; }
     // Scheduled messages: available on the server (`scheduled-messages`, Talk 23). Off (the
     // default, failing closed like polls) leaves "Send later" and "Manage scheduled…" out of the
@@ -202,6 +204,7 @@ signals:
     void voiceRecordCancelled();
     // The user picked "Poll…" from the attach menu; the window owns the dialog.
     void createPollRequested();
+    void pollDraftsRequested();
 
 private slots:
     void sendAction();
@@ -250,8 +253,10 @@ private:
     int  m_inputVPad = 8;
 
     bool m_pollsAvailable = false;
+    bool m_pollDraftsAvailable = false;
     bool m_schedulingAvailable = false;
     int  m_conversationType = 0;
+    int  m_participantType = 0;
     QTextEdit *m_input = nullptr;
     TalqIconButton *m_sendBtn = nullptr;
     TalqIconButton *m_attachBtn = nullptr;

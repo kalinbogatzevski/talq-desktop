@@ -2010,11 +2010,15 @@ void ApiClient::fetchPollDrafts(const QString &token, ArrayCallback callback)
              callback);
 }
 
-void ApiClient::publishPollDraft(const QString &token, int pollId, Callback callback)
+void ApiClient::publishPollDraft(const QString &token, const QJsonObject &draft,
+                                 int threadId, Callback callback)
 {
-    post(QStringLiteral("apps/spreed/api/v1/poll/") + token
-             + QStringLiteral("/draft/") + QString::number(pollId),
-         QJsonObject{}, callback);
+    QStringList options;
+    for (const QJsonValue &option : draft.value(QStringLiteral("options")).toArray())
+        options.append(option.toString());
+    createPoll(token, draft.value(QStringLiteral("question")).toString(), options,
+               draft.value(QStringLiteral("resultMode")).toInt(),
+               draft.value(QStringLiteral("maxVotes")).toInt(), threadId, callback);
 }
 
 void ApiClient::summarizeChat(const QString &token, int fromMessageId, Callback callback)

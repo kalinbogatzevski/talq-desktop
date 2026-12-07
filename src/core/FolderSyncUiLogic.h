@@ -253,8 +253,8 @@ enum class EnabledKeyWrite { Nothing, WriteFalse, WriteTrue };
 // When the key is written (D28): false when the user turns the switch off (BEFORE disable()), true
 // only when enableFinished(true) says the server is proved, false again when enableFinished(false)
 // reverts the switch. NEVER on attach, detach, a toggle-ON (the probe has not passed yet) or any
-// state change: the key is shared by the generic and the branded build on one PC, and one build's
-// attach-time probe must never flip the other's switch (D17, D28).
+// state change: the key is shared by every install of TalQ on one PC, and one install's
+// attach-time probe must never flip another's switch (D17, D28).
 inline EnabledKeyWrite enabledKeyWriteFor(FolderSyncSwitchEvent event)
 {
     switch (event) {

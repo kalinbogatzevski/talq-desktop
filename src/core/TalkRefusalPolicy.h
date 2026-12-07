@@ -19,6 +19,23 @@
 // Verified against spreed v25.0.7: ChatController (editMessage, deleteMessage, pinMessage,
 // editScheduledMessage, deleteScheduleMessage, setReminder), PollController (createPoll, votePoll,
 // closePoll), PollService::votePoll, Poll::setQuestion/setOptions, InjectionMiddleware.
+//
+// Files are not Talk's routes but Nextcloud's, and carry no Talk code, only a status (and a
+// server-translated meta.message, which ApiClient's callback does not pass on):
+//   - ShareFile, a share into a conversation (files_sharing shareType 10: the share step of an upload,
+//     a forwarded attachment). Talk's RoomShareProvider::create (read in spreed v24.0.4 and main)
+//     answers 404 "Conversation not found" for a conversation that is gone, read-only, on another
+//     server, one the user is not in, or one without chat permission -- one text covers them all --
+//     and 403 "Path is already shared with this conversation" -- but only AFTER it has dispatched
+//     BeforeDuplicateShareSentEvent, whose listener (Chat/SystemMessage/Listener) posts the file
+//     message for the existing share. So a 403 most likely means the message IS in the room: the
+//     callers must never ask for the file to be sent again, and they refresh the room. Not read here
+//     (Nextcloud server's own ShareAPIController / share manager): a file that is gone or may not be
+//     re-shared answers 404 as well, and other share exceptions are said to become 403, which is
+//     why the 403 is worded as "most likely".
+//   - UploadFile, a WebDAV PUT (a whole file or a chunk) or the MOVE that assembles a chunked one:
+//     413 is a body over a limit (the server's or a proxy's), 507 the user's quota (RFC 4918
+//     Insufficient Storage, which Nextcloud answers for quota).
 
 #include <string>
 
@@ -34,6 +51,8 @@ enum class TalkRequest {
     VotePoll,          // POST   poll/{token}/{id}
     ClosePoll,         // DELETE poll/{token}/{id}
     SetReminder,       // POST   chat/{token}/{id}/reminder
+    ShareFile,         // POST   files_sharing shares, shareType 10 (upload's share step, forward)
+    UploadFile,        // WebDAV PUT of a file or a chunk, MOVE of a chunked upload
 };
 
 enum class TalkRefusal {
@@ -58,6 +77,10 @@ enum class TalkRefusal {
     QuestionTooLong,      // over 32000 bytes; the composer already refuses an empty one (400 question)
     AnswersTooLong,       // over 60000 bytes as JSON; the composer already requires two (400 options: create)
     TooManyRequests,      // a rate limit (429: reminder; 60 an hour, or the server's brute-force throttle)
+    CannotPostThere,      // the conversation is gone, read-only, or the user may not post in it (404: share)
+    AlreadyShared,        // already shared there: Talk posted it AGAIN, then refused (403: share)
+    FileTooLarge,         // the file is over a size limit (413: upload)
+    QuotaExceeded,        // the user's storage is full (507: upload)
 };
 
 inline TalkRefusal classifyTalkRefusal(TalkRequest request, int status, const std::string &error)
@@ -114,6 +137,15 @@ inline TalkRefusal classifyTalkRefusal(TalkRequest request, int status, const st
     case TalkRequest::SetReminder:
         if (status == 404 && error == "message") return TalkRefusal::MessageGone;
         if (status == 429) return TalkRefusal::TooManyRequests;
+        break;
+    case TalkRequest::ShareFile:
+        // By status only: files_sharing sends no Talk code (`error` is ignored).
+        if (status == 404) return TalkRefusal::CannotPostThere;
+        if (status == 403) return TalkRefusal::AlreadyShared;
+        break;
+    case TalkRequest::UploadFile:
+        if (status == 413) return TalkRefusal::FileTooLarge;
+        if (status == 507) return TalkRefusal::QuotaExceeded;
         break;
     }
     return TalkRefusal::Unknown;

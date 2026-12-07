@@ -1,24 +1,11 @@
 #pragma once
 
-// Compile-time HPB (signaling server) pool for automatic nearest-server selection.
+// HPB (signaling server) candidates beyond the one the user's own Nextcloud hands out.
 //
-// Brand-aware, mirroring TalQUpdates in AppSettings.h:
-//   - Branded build: the real regional pool lives in the PRIVATE branding store,
-//     which CMake places on the include path only for a branded build. The client
-//     augments the Nextcloud-assigned server with these and picks the nearest.
-//   - Generic / open-source build: NO external pool. The client only ever uses the
-//     server(s) the user's own Nextcloud hands out — it must never phone home to
-//     any third-party infrastructure. kPool is empty (just the terminator). With an
-//     organisation, its brand file's "hpb" pool is added (organisationPool below).
-namespace TalQHpb {
-#ifdef TALQ_BRANDED
-    #include "brand_hpb_pool.inc"          // defines: static const char *const kPool[]
-#else
-    static const char *const kPool[] = { nullptr };
-#endif
-}
+// The generic build has NO built-in pool: the client only ever uses the server(s) the user's own
+// Nextcloud hands out, and never phones home to any third-party infrastructure. With an
+// organisation, its brand file's "hpb" pool is added (organisationPool below).
 
-#ifndef TALQ_BRANDED
 #include "core/AppSettings.h"
 #include "core/org/BrandPayload.h"
 
@@ -39,4 +26,3 @@ inline QStringList organisationPool(const QString &accountServer)
     return p->hpb;
 }
 } // namespace TalQHpb
-#endif

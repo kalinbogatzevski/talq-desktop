@@ -3,6 +3,7 @@
 #include "CallPipWidget.h"
 #include "SharePickerDialog.h"
 #include "ui/WindowOnScreen.h"
+#include "core/ShutdownWatchdog.h"
 
 #include <QVBoxLayout>
 #include <QCloseEvent>
@@ -307,6 +308,16 @@ void CallWindow::closeEvent(QCloseEvent *e)
     // dock, not hanging up: it keeps a thumbnail, a mute chip and a hang-up
     // button on screen, so the call cannot run unnoticed and ending it stays
     // one click away. Hang-up is now explicit-only.
+    //
+    // Not when the app is quitting: an ignored close cancels qApp->quit() (Qt asks
+    // every window to close first), so Quit during a call would never reach
+    // aboutToQuit. The watchdog is armed at every quit request; the call is left
+    // by the aboutToQuit beacon.
+    if (talq::g_shutdownWatchdogArmed.load(std::memory_order_relaxed)) {
+        qInfo() << "[SHUTDOWN] call window: closing for the requested quit";
+        e->accept();
+        return;
+    }
     if (m_call->state() != CallManager::Idle) {
         e->ignore();          // we are docking, not closing — keep the window alive
         if (!m_pipDocked) enterPipDock();

@@ -4,6 +4,7 @@
 #include "core/ConversationKind.h"
 #include "core/SignalingClient.h"
 #include "core/ShiftStatusService.h"
+#include "painter/ShiftColor.h"
 #include "core/TooltipText.h"
 #include "painter/VectorIcons.h"
 #include <QFile>
@@ -670,7 +671,8 @@ void HeaderPainter::paintEvent(QPaintEvent *)
     // Row assignment is the substance of the fix: the name row answers "who is
     // this and are they working", the status row answers "are they reachable",
     // and nothing crosses between them.
-    QString shiftText;
+    QString shiftText;        // what is shown: the words, with "until HH:MM" when a break has an end
+    QString shiftTextShort;   // the words alone: what is tried when the longer text leaves the name too little
     QColor  shiftColor = m_theme.online;
     if (m_conversationType == 1 && m_shiftStatus
         && !m_conversationUserId.isEmpty()) {
@@ -684,14 +686,13 @@ void HeaderPainter::paintEvent(QPaintEvent *)
                 case talq::ShiftState::OnShift:  shiftText = tr("Working");  break;
                 case talq::ShiftState::OnBreak:  shiftText = tr("On break");  break;
                 case talq::ShiftState::OffShift: shiftText = tr("Outside hours"); break;
+                case talq::ShiftState::OutOfOffice: shiftText = tr("OOO"); break;
                 case talq::ShiftState::Unknown:  break;
                 }
             }
-            switch (st) {
-            case talq::ShiftState::OnBreak:  shiftColor = m_theme.amber;     break;
-            case talq::ShiftState::OffShift: shiftColor = m_theme.textMuted; break;
-            default:                         shiftColor = m_theme.online;    break;
-            }
+            shiftTextShort = shiftText;
+            shiftText = m_shiftStatus->withBreakEnd(m_conversationUserId, shiftText);
+            shiftColor = shiftStateColor(m_theme, st);
             // Deliberately does NOT set hasSubtitle: the pill lives on the
             // name row, so a shift state alone must not manufacture an empty
             // status row under the name.
@@ -708,15 +709,22 @@ void HeaderPainter::paintEvent(QPaintEvent *)
     const qreal pillMark = qMax<qreal>(7.0, pillH * 0.34);   // rounded square
     // Left inset the marker is centred in, mirroring ShiftChipLabel's kDiscZone.
     const qreal pillLead = pillMark + 12.0;
-    const qreal pillW    = shiftText.isEmpty()
-                             ? 0.0
-                             : pillLead + pillFM.horizontalAdvance(shiftText) + 11.0;
+    auto pillWidthFor = [&](const QString &t) {
+        return t.isEmpty() ? 0.0 : pillLead + pillFM.horizontalAdvance(t) + 11.0;
+    };
     const qreal pillGap  = 10.0;
 
     // The NAME wins. A pill that squeezed the name down to a stub would trade
     // the question people actually open a chat to answer for a secondary one,
-    // so below this floor the pill is simply not drawn.
+    // so below this floor the pill is simply not drawn. A break's "until
+    // HH:MM" is the first thing to go: the shorter words are tried before the
+    // pill is dropped altogether.
     static constexpr qreal kMinTitleW = 72.0;
+    qreal pillW = pillWidthFor(shiftText);
+    if (pillW > 0.0 && (textW - pillW - pillGap) < kMinTitleW && shiftTextShort != shiftText) {
+        shiftText = shiftTextShort;
+        pillW = pillWidthFor(shiftText);
+    }
     const bool drawPill = pillW > 0.0 && (textW - pillW - pillGap) >= kMinTitleW;
     const qreal titleW  = drawPill ? textW - pillW - pillGap : textW;
 

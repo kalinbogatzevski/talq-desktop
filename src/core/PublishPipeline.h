@@ -11,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QHash>
 #include <QMutex>
 #include <QTimer>
@@ -25,6 +26,8 @@
 #include "SoloStreamPolicy.h"
 #include "FrameHandoff.h"
 #include "FarRefStallPolicy.h"
+#include "FarRefSilencePolicy.h"
+#include "AudioDeviceLog.h"
 #include "AecDelayEstimator.h"
 #include "AecLeadPolicy.h"
 
@@ -138,6 +141,10 @@ public:
     {
         return m_farRefWatchdog.isActive() ? m_farRefPolicy.messageAgeMs(m_farRefDrainedMs) : -1;
     }
+    // The peak level (dBFS) of a peer whose sound is PLAYED (never one whose playback is
+    // muted), for the "reference silent while received audio plays" check
+    // (FarRefSilencePolicy.h). Main thread; a no-op while the reference watchdog is not armed.
+    void        noteReceivedAudioPeak(double peakDb);
     // Has the camera delivered at least one real frame since the last enable?
     // Diagnostics: "camera on (intent) but firstFrame=0" after a few seconds is
     // the silent mfvideosrc-failure signature (the "her camera stopped" symptom).
@@ -569,6 +576,20 @@ private:
     bool            m_farRefRetargetPending = false;
     void armFarRefWatchdog();
     void onFarRefWatchdogTick();
+    // A reference that ARRIVES but stays at digital silence while received audio plays
+    // (the output moved to an endpoint the loopback does not capture): diagnosis only, a
+    // rate-limited warning. Fed in pollBus and noteReceivedAudioPeak, judged on the
+    // watchdog tick, reset whenever the reference is (re-)opened. Main thread.
+    talq::FarRefSilencePolicy m_farRefSilence;
+    // "[AUDDEV]" lines (AudioDeviceLog.h): the default endpoints and what the microphone
+    // and the reference read back, when the publisher is built and when Windows changes a
+    // default endpoint (debounced: Windows reports one change once per role). The query
+    // and the read-backs run on GStreamer's pool thread, never here: a wasapi2 element
+    // holds its lock through a device set, and the audio service is slow mid-change.
+    std::unique_ptr<talq::DefaultAudioDeviceWatch> m_audDevWatch;
+    QTimer      m_audDevDebounce;
+    QStringList m_audDevChanges;
+    void logAudioDevicesAsync(const QString &why);
     // deviceSwitch: issued for a user's output-device change rather than by the stall
     // watchdog, so it is not counted as a recovery attempt in m_farRefReopens.
     void reopenFarRefSource(bool deviceSwitch = false);

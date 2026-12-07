@@ -10,10 +10,14 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
+#include <QStyle>
 #include <QVBoxLayout>
+#include <algorithm>
 
 // Which reason Talk's refusal of a vote or a close is (TalkRefusalPolicy.h); its code is never shown.
 static talq::TalkRefusal refusalOf(talq::TalkRequest request, const QJsonObject &data, int status)
@@ -364,4 +368,85 @@ void PollComposerDialog::setDraftsAvailable(bool v)
 int PollComposerDialog::maxVotes() const
 {
     return (m_multiChoice && m_multiChoice->isChecked()) ? 0 : 1;
+}
+
+PollDraftsDialog::PollDraftsDialog(ApiClient *api, const QString &token, int threadId,
+                                   QWidget *parent)
+    : QDialog(parent), m_api(api), m_token(token), m_threadId(threadId)
+{
+    setWindowTitle(tr("Poll drafts"));
+    setMinimumSize(420, 300);
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(20, 18, 20, 16);
+    root->setSpacing(10);
+
+    m_list = new QListWidget(this);
+    root->addWidget(m_list);
+    m_status = new QLabel(tr("Loading…"), this);
+    m_status->setWordWrap(true);
+    m_status->setProperty("role", "secondary");
+    root->addWidget(m_status);
+
+    auto *buttons = new QDialogButtonBox(this);
+    m_post = buttons->addButton(tr("Post"), QDialogButtonBox::AcceptRole);
+    m_post->setProperty("variant", "primary");
+    m_post->setEnabled(false);
+    buttons->addButton(QDialogButtonBox::Close);
+    root->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_list, &QListWidget::currentRowChanged, this,
+            [this](int row) { m_post->setEnabled(row >= 0); });
+    connect(m_post, &QPushButton::clicked, this, [this]() {
+        auto *item = m_list->currentItem();
+        if (!item) return;
+        m_post->setEnabled(false);
+        m_status->setText(tr("Posting…"));
+        const QJsonObject draft = item->data(Qt::UserRole).toJsonObject();
+        QPointer<PollDraftsDialog> guard(this);
+        m_api->publishPollDraft(m_token, draft, m_threadId,
+            [guard](bool ok, const QJsonObject &data, int status) {
+                if (!guard) return;
+                auto *self = guard.data();
+                if (ok) { self->accept(); return; }
+                const auto refusal = refusalOf(talq::TalkRequest::CreatePoll, data, status);
+                self->m_status->setProperty("role", "danger");
+                switch (refusal) {
+                case talq::TalkRefusal::NoConnection:
+                    self->m_status->setText(self->tr("Could not reach the server.")); break;
+                case talq::TalkRefusal::NotAGroup:
+                    self->m_status->setText(self->tr("Polls can only be posted in group conversations.")); break;
+                default:
+                    self->m_status->setText(self->tr("The poll could not be posted.")); break;
+                }
+                self->m_status->style()->unpolish(self->m_status);
+                self->m_status->style()->polish(self->m_status);
+                self->m_post->setEnabled(self->m_list->currentItem() != nullptr);
+            });
+    });
+
+    QPointer<PollDraftsDialog> guard(this);
+    m_api->fetchPollDrafts(m_token, [guard](bool ok, const QJsonArray &drafts, int status) {
+        if (!guard) return;
+        auto *self = guard.data();
+        if (!ok) {
+            self->m_status->setText(status == 403 ? self->tr("Only moderators can view poll drafts.")
+                                                  : self->tr("Could not load poll drafts."));
+            return;
+        }
+        QList<QJsonObject> sorted;
+        for (const QJsonValue &value : drafts) sorted.append(value.toObject());
+        std::sort(sorted.begin(), sorted.end(), [](const QJsonObject &a, const QJsonObject &b) {
+            return a.value(QStringLiteral("id")).toVariant().toLongLong()
+                 > b.value(QStringLiteral("id")).toVariant().toLongLong();
+        });
+        for (const QJsonObject &draft : sorted) {
+            QStringList options;
+            for (const QJsonValue &option : draft.value(QStringLiteral("options")).toArray())
+                options.append(option.toString());
+            auto *item = new QListWidgetItem(draft.value(QStringLiteral("question")).toString()
+                                              + QLatin1Char('\n') + options.join(QStringLiteral(" · ")), self->m_list);
+            item->setData(Qt::UserRole, draft);
+        }
+        self->m_status->setText(sorted.isEmpty() ? self->tr("No poll drafts in this conversation.") : QString());
+    });
 }

@@ -33,6 +33,12 @@ struct Palette {
     // light as the teal count (1.3:1): there the two differ by hue AND by ink, light on the teal,
     // dark on the grey.
     const char *mutedFill;
+    // The "out of office" light blue (outOfOffice): a shift-status colour painted as a marker, an
+    // outline AND as text (the call screen's chip line), so it clears 4.5:1 on every ground like
+    // online/amber. Hue ~200 on all four. The three dark themes share one value (6.4:1 or better
+    // on every ground); Paper takes a deeper blue of the same hue, since no light blue reaches 4.5:1
+    // on cream (4.7:1 on its worst ground).
+    const char *outOfOffice;
 };
 // Ported verbatim from the approved mockup (mockups/talq-redesign.html).
 // AA sweep 2026-08-18. PRODUCT.md commits to WCAG AA "across every theme" and
@@ -65,19 +71,19 @@ const Palette kEmber{
     "#f6f1e8","#b4ab9c","#a1988b",
     "#1ac2af","#18312d","#f3a948","#ec8a64","#5fce72","#0e1817", 13,
     "#14b8a6","#62a3d1","#16110d",
-    "#6e675e"};
+    "#6e675e","#7cc8f2"};
 const Palette kWarm{
     "#241d15","#1f1812","#2c2318","#382c1d","#3f311e","#2e2418","#43372a",
     "#f7f1e6","#bcae99","#a99e8b",
     "#1ecdb6","#17332d","#f6ad3e","#f08a62","#61d36f","#0e1817", 18,
     "#14b8a6","#62a3d1","#17120c",
-    "#70695d"};
+    "#70695d","#7cc8f2"};
 const Palette kVivid{
     "#271d12","#211810","#312517","#3d2e1b","#46341d","#342711","#4b3a23",
     "#fcf5e7","#c8b89a","#afa38a",
     "#21e3c8","#133630","#ffb84a","#ff9163","#66dd76","#06201c", 28,
     "#14b8a6","#62a3d1","#19120a",
-    "#746c60"};
+    "#746c60","#7cc8f2"};
 // Paper's three are re-derived, not inherited: measured against BOTH bubble
 // fills this theme actually paints (bgSurface #fffdf5 for a peer's bubble,
 // bgMessageOwn #d7ece6 for your own), the dark values scored 2.02-2.85:1 and
@@ -98,7 +104,7 @@ const Palette kPaper{
     "#1a1613","#5f5a52","#666055",
     "#0d9488","#d7ece6","#855615","#9e462d","#296d33","#fffdf5", 14,
     "#0c6a5f","#1d5f8a","#ece2cd",
-    "#9f988c"};
+    "#9f988c","#17669a"};
 
 const Palette &paletteFor(PainterTheme::Theme t) {
     switch (t) {
@@ -188,6 +194,7 @@ PainterTheme::PainterTheme(Theme t, qreal fontScale)
     controlInk  = QColor(p.tealInk);
     amber       = QColor(p.amber);
     online      = QColor(p.green);
+    outOfOffice = QColor(p.outOfOffice);
     success     = QColor(p.green);
     danger      = QColor(p.clay);
 
@@ -380,6 +387,12 @@ QString PainterTheme::richTextStyleSheet() const
     // wrap mode is already WrapAtWordBoundaryOrAnywhere, measured on Qt 6.10.1.
     // Do NOT "fix" it with setDefaultTextOption(WordWrap): that mode is a
     // regression here, the long token overflows again.
+    //
+    // Since then a code block at the TOP level of a message is laid out
+    // unwrapped again, per block, by talq::layOutCodeUnwrapped (BodyDoc.h), and
+    // the chat clips and scrolls it sideways (CodeScrollLogic.h): wrapping tore
+    // column-aligned output apart. This rule still wraps the code in quotes and
+    // lists. Do not swap it for white-space:pre, which would unwrap those too.
     //
     // `margin-right` on pre reserves the strip the copy chip sits in (see
     // CodeCopyLogic.h for why it is a gutter and not an overlay). Qt ignores CSS

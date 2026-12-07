@@ -2,6 +2,8 @@
 #include "core/VideoFrameProvider.h"
 #include "core/LeakStats.h"
 #include "core/TurnList.h"
+#include "core/AudioDeviceLog.h"
+#include "core/AudioSinkDiscont.h"
 #include <QDateTime>
 #include <QDebug>
 #include <QPointer>
@@ -188,6 +190,50 @@ void applyAudioOutput(SubscribeWebrtcSrc::AudioOutputCell &cell, GstElement *sin
     // NULL for the system default, explicitly: leaving the property alone would keep
     // whatever endpoint the sink was on.
     g_object_set(sink, "device", id.isEmpty() ? nullptr : id.constData(), nullptr);
+
+    // [AUDDEV] (diagnosis only): read back what the sink now holds, here where the set ran,
+    // never on the Qt thread (the element keeps its lock through a live switch). NULL = the
+    // default was requested. These reads are cheap; the endpoint-name lookup (COM, the audio
+    // service) and the log line run on GStreamer's pool thread, so the sink's start is not
+    // held up by them.
+    gchar *dev = nullptr;
+    g_object_get(sink, "device", &dev, nullptr);
+    gint64 bufferUs = -1, latencyUs = -1;
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "buffer-time")
+        && g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "latency-time"))
+        g_object_get(sink, "buffer-time", &bufferUs, "latency-time", &latencyUs, nullptr);
+    struct BoundCtx {
+        QByteArray tag, id, factory;
+        gint64 bufferUs, latencyUs;
+    };
+    auto *bound = new BoundCtx{ {}, (dev && *dev) ? QByteArray(dev) : QByteArray(), {}, bufferUs, latencyUs };
+    g_free(dev);
+    if (GstElementFactory *f = gst_element_get_factory(sink))
+        bound->factory = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f));
+    {
+        std::lock_guard<std::mutex> lk(cell.wantedMx);
+        bound->tag = cell.tag;
+    }
+    {
+        std::lock_guard<std::mutex> lk(cell.boundMx);
+        cell.boundShown = bound->id.isEmpty() ? QByteArrayLiteral("<default>") : bound->id;
+        cell.bufferTimeUs = bufferUs;
+        cell.latencyTimeUs = latencyUs;
+    }
+    gst_element_call_async(sink,
+        [](GstElement *, gpointer user) {
+            const BoundCtx &b = *static_cast<BoundCtx *>(user);
+            // For "<default>": the default render endpoint's name as of now.
+            const QString name = talq::audioEndpointFriendlyName(b.id, /*render=*/true);
+            QString shown = b.id.isEmpty() ? QStringLiteral("<default>") : QString::fromUtf8(b.id);
+            if (!name.isEmpty())
+                shown += b.id.isEmpty() ? QStringLiteral(" (now \"%1\")").arg(name) : QStringLiteral(" \"%1\"").arg(name);
+            qInfo().noquote().nospace() << "[AUDDEV] playback " << QString::fromUtf8(b.tag) << ": "
+                                        << QString::fromUtf8(b.factory) << " device=" << shown
+                                        << " buffer-time=" << b.bufferUs << "us latency-time=" << b.latencyUs << "us"
+                                        << " resyncWatch=" << (talq::audioSinkDiscontWatchActive() ? "on" : "off");
+        },
+        bound, [](gpointer user) { delete static_cast<BoundCtx *>(user); });
 }
 
 bool isWasapi2Sink(GstElement *e)
@@ -283,8 +329,37 @@ bool isWasapi2Sink(GstElement *e)
 // comes out one frame per buffer, so there the flag itself opens the keyframe. If none of
 // this ever matches (another depayloader, another framing), no keyframe is ever noted and
 // the cost is 3 extra requests per stream, after which only the loss path above asks.
+//
+// The sender's own keyframes. The follow-up above is right for a sender with none, and costs
+// a sender that has them up to 3 extra IDRs per loss episode: a desktop camera at 15 fps with a
+// 2 s GOP brings its next keyframe in a moment anyway, and every extra one is bigger than a
+// delta frame on an uplink that is already losing packets. So the cell learns whether the
+// sender sends them: every keyframe that comes out of the depayloader (whole or damaged) is
+// timed, and a gap between two keyframes with NO request of ours sent inside it is a clean gap.
+// Two clean gaps in a row that agree within 25% are the sender's period (a gap that holds a
+// request starts the run over: that keyframe may be its answer, not the sender's rhythm). Once
+// known, the tick holds its follow-up until one period (plus the same 25%, for jitter) has
+// passed since the last keyframe, whole or not, because the next periodic one is due then. It
+// asks as before after that, so a sender that stopped sending them costs one period, not the
+// repair. One odd gap never ends a learned period; two agreeing clean gaps replace it.
+// The loss path (onDepayEvent) is not held, and a keyframe another viewer of the same sender
+// asked for looks like the sender's own here; two of them agreeing within 25% is unlikely.
 constexpr qint64 kLossQuietUs = 1 * G_USEC_PER_SEC;   // no loss event for this long: the loss has stopped
 constexpr int kTickTries = 3;                         // tick requests per missing keyframe
+constexpr int kKeyPeriodTolerancePct = 25;            // two gaps "agree", and a period is "up" this much late
+
+bool keyGapsAgree(qint64 a, qint64 b)
+{
+    const qint64 hi = qMax(a, b);
+    return hi > 0 && (hi - qMin(a, b)) * 100 <= hi * kKeyPeriodTolerancePct;
+}
+
+// The learned period for the [RXKEY] lines.
+QByteArray keyPeriodText(qint64 periodUs)
+{
+    return periodUs > 0 ? ", sender keyframe period " + QByteArray::number(periodUs / 1000) + " ms"
+                        : QByteArray(", sender keyframe period unknown");
+}
 
 using LossPliCellPtr = std::shared_ptr<SubscribeWebrtcSrc::LossPliCell>;
 
@@ -318,8 +393,10 @@ GstPadProbeReturn onDepayEvent(GstPad *pad, GstPadProbeInfo *info, gpointer user
     quint64 n = 0;                                   // this request's number, taken under the lock
     int nextGapMs = 0;                               // stays 0 when the request is held back
     bool pausing = false;                            // this event started a pause: log it once
+    qint64 periodUs = 0;                             // the sender's learned keyframe period, for the log
     {
         std::lock_guard<std::mutex> lk(cell.mx);
+        periodUs = cell.periodUs;
         if (cell.lastLossUs != 0 && nowUs - cell.lastLossUs >= 10 * G_USEC_PER_SEC)
             cell.gapMs = 1500;                       // 10 s without loss: start over
         cell.lastLossUs = nowUs;                     // every event, so the 10 s reset is honest
@@ -359,7 +436,8 @@ GstPadProbeReturn onDepayEvent(GstPad *pad, GstPadProbeInfo *info, gpointer user
         cell.skipped.fetch_add(1, std::memory_order_relaxed);
         if (pausing)
             qInfo().nospace() << "[RXKEY] " << cell.tag.constData()
-                              << ": loss continuous, keyframe requests paused until the loss stops";
+                              << ": loss continuous, keyframe requests paused until the loss stops"
+                              << keyPeriodText(periodUs).constData();
         return GST_PAD_PROBE_OK;
     }
     // FALSE: the request never reached rtpsession, or rtpsession could not use it (unknown
@@ -374,7 +452,8 @@ GstPadProbeReturn onDepayEvent(GstPad *pad, GstPadProbeInfo *info, gpointer user
     qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": lost packet" << seqText.constData()
                       << " -> keyframe request #" << n
                       << (taken ? "" : " REFUSED upstream (nothing sent)")
-                      << ", next one no sooner than " << nextGapMs << " ms";
+                      << ", next one no sooner than " << nextGapMs << " ms"
+                      << keyPeriodText(periodUs).constData();
     return GST_PAD_PROBE_OK;
 }
 
@@ -411,51 +490,100 @@ int h264IdrStart(GstBuffer *buf)
     return -1;
 }
 
+// Times a keyframe that began at openUs (whole or damaged) against the one before it, for the
+// sender's own period (see "The sender's own keyframes"). Under cell.mx. Returns what to log
+// once the lock is released (no [RXKEY] prefix), or nothing.
+QByteArray noteKeyframeTiming(SubscribeWebrtcSrc::LossPliCell &cell, qint64 openUs)
+{
+    const qint64 prevUs = cell.lastKeyAnyUs;
+    cell.lastKeyAnyUs = openUs;
+    if (prevUs == 0 || openUs <= prevUs)
+        return {};
+    const qint64 gapUs = openUs - prevUs;
+    if (cell.lastReqUs > prevUs) {                   // a request of ours went out inside it: it may be the answer
+        cell.cleanGapUs = 0;
+        return {};
+    }
+    const qint64 lastCleanUs = cell.cleanGapUs;
+    cell.cleanGapUs = gapUs;
+    // Never unlearned by one odd gap: a request of another viewer of the same sender, or the
+    // answer to one of ours right behind a periodic keyframe, makes a short one, and the hold
+    // is most needed exactly while loss goes on. Two clean gaps in a row that agree replace it;
+    // a sender that stopped costs the tick at most one period (requestKeyframeIfStillNeeded).
+    if (lastCleanUs == 0 || !keyGapsAgree(lastCleanUs, gapUs))
+        return {};
+    const bool changed = cell.periodUs == 0 || !keyGapsAgree(cell.periodUs, gapUs);
+    cell.periodUs = gapUs;
+    if (!changed)
+        return {};
+    return ": the sender sends keyframes on its own, one every " + QByteArray::number(gapUs / 1000)
+           + " ms (clean gaps " + QByteArray::number(lastCleanUs / 1000) + " and "
+           + QByteArray::number(gapUs / 1000) + " ms); the follow-up now waits for the next one";
+}
+
+// The keyframe open at openUs is complete: the first delta buffer after it came, or another
+// keyframe began. It repaired the picture unless a loss fell inside it (onDepayEvent) or it
+// began below its first slice. Streaming thread; takes the cell's lock once per keyframe.
+void closeKeyframe(SubscribeWebrtcSrc::LossPliCell &cell, qint64 openUs)
+{
+    cell.keyOpenUs.store(0, std::memory_order_relaxed);
+    const bool damaged = cell.keyHit.exchange(false, std::memory_order_relaxed);
+    QByteArray learned;
+    qint64 awaitedUs = 0, periodUs = 0;
+    quint64 awaitedN = 0;
+    {
+        std::lock_guard<std::mutex> lk(cell.mx);
+        learned = noteKeyframeTiming(cell, openUs);
+        periodUs = cell.periodUs;
+        awaitedUs = cell.awaitUs;
+        awaitedN = cell.awaitN;
+        if (!damaged) {
+            cell.lastKeyUs = openUs;
+            cell.awaitUs = 0;
+            cell.tickTries = 0;                      // the next missing keyframe gets its own 3 tries
+        }
+    }
+    if (!learned.isEmpty())
+        qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << learned.constData();
+    if (damaged) {
+        // Not a repair. Said only while a request waits for its answer, so it stays rare.
+        if (awaitedUs != 0)
+            qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": a keyframe came after request #"
+                              << awaitedN << " but is damaged (a packet of it was lost, or it began below"
+                              << " its first slice); still waiting" << keyPeriodText(periodUs).constData();
+        return;
+    }
+    if (awaitedUs != 0)
+        qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": keyframe arrived "
+                          << qMax<qint64>(0, (openUs - awaitedUs) / 1000) << " ms after request #" << awaitedN
+                          << keyPeriodText(periodUs).constData();
+}
+
 // One buffer out of a video depayloader. Streaming thread. Lock-free for the usual delta
-// buffer; takes the cell's lock once per whole keyframe. See "Following a request up".
+// buffer; takes the cell's lock once per keyframe. See "Following a request up".
 void noteDepayBuffer(SubscribeWebrtcSrc::LossPliCell &cell, bool h264, GstBuffer *buf)
 {
     if (!buf)
         return;
     if (GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_DELTA_UNIT)) {
         const qint64 openUs = cell.keyOpenUs.load(std::memory_order_relaxed);
-        if (openUs == 0)
-            return;
-        // The first delta buffer after a keyframe: the keyframe is complete. It repaired the
-        // picture unless a loss fell inside it (onDepayEvent) or it began below its first slice.
-        cell.keyOpenUs.store(0, std::memory_order_relaxed);
-        if (cell.keyHit.exchange(false, std::memory_order_relaxed)) {
-            // Not a repair. Said only while a request waits for its answer, so it stays rare.
-            quint64 waitingN = 0;
-            {
-                std::lock_guard<std::mutex> lk(cell.mx);
-                waitingN = cell.awaitUs != 0 ? cell.awaitN : 0;
-            }
-            if (waitingN != 0)
-                qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": a keyframe came after request #"
-                                  << waitingN << " but is damaged (a packet of it was lost, or it began below"
-                                  << " its first slice); still waiting";
-            return;
-        }
-        qint64 awaitedUs = 0;
-        quint64 awaitedN = 0;
-        {
-            std::lock_guard<std::mutex> lk(cell.mx);
-            cell.lastKeyUs = openUs;
-            awaitedUs = cell.awaitUs;
-            awaitedN = cell.awaitN;
-            cell.awaitUs = 0;
-            cell.tickTries = 0;                      // the next missing keyframe gets its own 3 tries
-        }
-        if (awaitedUs != 0)
-            qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": keyframe arrived "
-                              << qMax<qint64>(0, (openUs - awaitedUs) / 1000) << " ms after request #" << awaitedN;
+        if (openUs != 0)
+            closeKeyframe(cell, openUs);             // the first delta buffer after a keyframe
         return;
     }
     // Not a delta buffer. For H.264 that is also SPS or PPS alone, which repair nothing.
     const int idr = h264 ? h264IdrStart(buf) : 1;
-    if (idr < 0 || cell.keyOpenUs.load(std::memory_order_relaxed) != 0)
-        return;                                      // no picture data, or a later slice of the open keyframe
+    if (idr < 0)
+        return;                                      // no picture data
+    const qint64 openUs = cell.keyOpenUs.load(std::memory_order_relaxed);
+    if (openUs != 0) {
+        if (idr != 1)
+            return;                                  // a later slice of the open keyframe
+        // A new picture at its top while one is open: the sender sent two keyframes with no
+        // delta frame between them (a requested one right after a periodic one). The open one
+        // is closed first, or it would swallow this one and the keyframe could not be seen.
+        closeKeyframe(cell, openUs);
+    }
     cell.keyHit.store(idr == 0, std::memory_order_relaxed);
     cell.keyOpenUs.store(g_get_monotonic_time(), std::memory_order_relaxed);
 }
@@ -502,6 +630,8 @@ void requestKeyframeIfStillNeeded(SubscribeWebrtcSrc::LossPliCell &cell)
     qint64 waitedMs = 0;
     int tryNo = 0, gapMs = 0;
     bool due = false;
+    qint64 periodUs = 0, heldMs = 0;                 // the learned keyframe period; how long the follow-up is held back
+    bool heldNow = false;                            // this tick held it back for the first time in this loss: log it
     {
         std::lock_guard<std::mutex> lk(cell.mx);
         gapMs = qMax(cell.gapMs, floorMs);
@@ -513,6 +643,20 @@ void requestKeyframeIfStillNeeded(SubscribeWebrtcSrc::LossPliCell &cell)
               && nowUs - cell.lastLossUs >= quietUs
               && (cell.lastReqUs == 0 || nowUs - cell.lastReqUs >= gapUs)   // floor and back-off
               && cell.tickTries < kTickTries;
+        periodUs = cell.periodUs;
+        // A sender that sends keyframes on its own: its next one is due a period after the last
+        // WHOLE one, so there is nothing to ask for until then. Counted from a whole keyframe, not
+        // a damaged one: a run of damaged periodic keyframes would otherwise hold the request
+        // back for good while nothing repairs the picture.
+        if (due && periodUs != 0 && cell.lastKeyUs != 0) {
+            const qint64 dueUs = cell.lastKeyUs + periodUs + periodUs * kKeyPeriodTolerancePct / 100;
+            if (nowUs < dueUs) {
+                due = false;
+                heldMs = (dueUs - nowUs) / 1000;
+                heldNow = cell.heldLossUs != cell.lastLossUs;   // said once per loss, the tick runs every 2 s
+                cell.heldLossUs = cell.lastLossUs;
+            }
+        }
         if (due) {
             tryNo = ++cell.tickTries;
             askedN = cell.awaitUs != 0 ? cell.awaitN : 0;
@@ -538,6 +682,10 @@ void requestKeyframeIfStillNeeded(SubscribeWebrtcSrc::LossPliCell &cell)
     }
     if (!due) {
         gst_object_unref(pad);
+        if (heldNow)
+            qInfo().nospace() << "[RXKEY] " << cell.tag.constData()
+                              << ": no whole keyframe since the last loss; not asking, the sender's own next one is due in "
+                              << heldMs << " ms" << keyPeriodText(periodUs).constData();
         return;
     }
     // Outside the lock: the event runs through webrtcbin on this thread.
@@ -553,7 +701,8 @@ void requestKeyframeIfStillNeeded(SubscribeWebrtcSrc::LossPliCell &cell)
     qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << why.constData()
                       << " -> keyframe request #" << n << ", try " << tryNo << " of " << kTickTries
                       << (taken ? "" : " REFUSED upstream (nothing sent)")
-                      << ", next one no sooner than " << gapMs << " ms";
+                      << ", next one no sooner than " << gapMs << " ms"
+                      << keyPeriodText(periodUs).constData();
 }
 
 // TALQ_TEST_KEYREQ_S=<n>, a diagnosis aid (unset: nothing happens). Every n seconds the 2 s
@@ -680,6 +829,7 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
     {
         std::lock_guard<std::mutex> lk(m_audioOutput->wantedMx);
         m_audioOutput->wanted = audioOutputDeviceId.toUtf8();
+        m_audioOutput->tag = m_remoteSessionId.left(8).toUtf8();
     }
 
     // Load the plugin (NOT instantiate) so the interface GType exists
@@ -887,6 +1037,7 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
                         self->m_rxAudWinStartUs = aNowUs;
                         self->m_rxAudMsgs       = 0;
                         self->m_rxAudPeakDb     = -120.0;
+                        self->reportPlaybackDiscont();   // [AUDSINK]: on this 5 s cadence
                     }
                 }
                 if (arr) g_value_array_free(arr);
@@ -1104,6 +1255,8 @@ void SubscribeWebrtcSrc::onInboundStatsReady(GstPromise *promise, gpointer userD
 
     const GstStructure *reply = gst_promise_get_reply(promise);
     quint64 sumLost = 0, sumRecv = 0;
+    quint64 sumAudioRecv = 0;   // the no-sound re-ask: audio streams only
+    bool kindSeen = false;      // some inbound-rtp entry said whether it is audio or video
     double maxJitterSec = 0.0;
     bool foundLost = false, foundRecv = false;
     bool sawInboundRtp = false;
@@ -1144,6 +1297,14 @@ void SubscribeWebrtcSrc::onInboundStatsReady(GstPromise *promise, gpointer userD
             quint64 lost = 0, recv = 0;
             if (getStatCounter(s, "packets-lost", lost)) { sumLost += lost; foundLost = true; }
             if (getStatCounter(s, "packets-received", recv)) { sumRecv += recv; foundRecv = true; }
+            // Which stream this entry is: GStreamer 1.28's gstwebrtcstats.c sets "kind"
+            // ("audio" / "video") from the transceiver of the pad it reports, and leaves
+            // it out when that is unknown. An audio stream that never delivered a packet
+            // has no pad and so no entry: with a kind on the others, that reads as 0.
+            if (const gchar *kind = gst_structure_get_string(s, "kind")) {
+                kindSeen = true;
+                if (g_strcmp0(kind, "audio") == 0) sumAudioRecv += recv;
+            }
             double jitterSec = 0.0;
             if (getStatSeconds(s, "jitter", jitterSec) && jitterSec > maxJitterSec)
                 maxJitterSec = jitterSec;
@@ -1156,6 +1317,22 @@ void SubscribeWebrtcSrc::onInboundStatsReady(GstPromise *promise, gpointer userD
         cell->packetsReceived.store(sumRecv, std::memory_order_relaxed);
         cell->jitterUs.store(quint64(qMax(0.0, maxJitterSec) * 1e6), std::memory_order_relaxed);
         cell->valid.store(true, std::memory_order_relaxed);
+        cell->audioPacketsReceived.store(sumAudioRecv, std::memory_order_relaxed);
+        cell->audioKindKnown.store(kindSeen, std::memory_order_relaxed);
+        cell->replies.fetch_add(1, std::memory_order_release);   // last: see rxStatsReplies()
+        // Say once whether the audio split works on this GStreamer: a stats field that is
+        // not there must not make the no-sound re-ask a silent no-op.
+        if (!kindSeen) {
+            static std::atomic<bool> warnedKind{false};
+            if (!warnedKind.exchange(true))
+                qWarning() << "SubscribeWebrtcSrc: inbound-rtp stats carry no \"kind\" --"
+                              " the no-sound re-ask cannot tell audio from video and stays off";
+        } else if (sumAudioRecv > 0) {
+            static std::atomic<bool> loggedAudio{false};
+            if (!loggedAudio.exchange(true))
+                qInfo() << "SubscribeWebrtcSrc: inbound-rtp kind=audio read, packets-received"
+                        << sumAudioRecv << "-- the no-sound re-ask is measuring";
+        }
     } else if (sawInboundRtp) {
         // An inbound-rtp object exists but its packets-lost/packets-received
         // could not be read: a stat-shape mismatch on this libgstwebrtc would
@@ -1340,6 +1517,102 @@ void SubscribeWebrtcSrc::logReceiveStats()
     // which prints no video line; moving on every tick would drop it from every (+delta).
     if (printedVideo)
         m_lossPliLogged = plis;
+}
+
+// Read-only twin of the walk above for the [AUDSINK] line: the first audio jitterbuffer's
+// latency and its lost / late totals as they are now. Leaves m_jbPrev alone, so the
+// [RXSTATS] deltas are not disturbed.
+bool SubscribeWebrtcSrc::audioJitterSnapshot(guint &latencyMs, quint64 &lost, quint64 &late) const
+{
+    if (!m_webrtcbin || m_shuttingDown.load() || !GST_IS_BIN(m_webrtcbin)) return false;
+    GstIterator *it = gst_bin_iterate_recurse(GST_BIN(m_webrtcbin));
+    if (!it) return false;
+    bool found = false;
+    GValue v = G_VALUE_INIT;
+    bool done = false;
+    while (!done && !found) {
+        switch (gst_iterator_next(it, &v)) {
+        case GST_ITERATOR_OK: {
+            GstElement *el = GST_ELEMENT(g_value_get_object(&v));
+            GstElementFactory *f = el ? gst_element_get_factory(el) : nullptr;
+            if (f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)), "rtpjitterbuffer") == 0) {
+                int clockRate = 0;
+                QByteArray media, encoding;
+                rtpKindBehind(el, clockRate, media, encoding);
+                if (media == "audio" || encoding.toUpper() == "OPUS" || clockRate == 48000) {
+                    GstStructure *st = nullptr;
+                    g_object_get(el, "stats", &st, nullptr);
+                    guint64 l = 0, lt = 0;
+                    if (st) {
+                        gst_structure_get_uint64(st, "num-lost", &l);
+                        gst_structure_get_uint64(st, "num-late", &lt);
+                        gst_structure_free(st);
+                    }
+                    guint lat = 0;
+                    g_object_get(el, "latency", &lat, nullptr);
+                    latencyMs = lat;
+                    lost = l;
+                    late = lt;
+                    found = true;
+                }
+            }
+            g_value_reset(&v);
+            break;
+        }
+        case GST_ITERATOR_RESYNC:
+            gst_iterator_resync(it);
+            break;
+        default:
+            done = true;
+            break;
+        }
+    }
+    g_value_unset(&v);
+    gst_iterator_free(it);
+    return found;
+}
+
+// [AUDSINK]: the playback sinks' "Unexpected discontinuity ... resyncing" warnings since the
+// last line, each one an audible skip in this peer's sound. Counted by the log function on
+// the sinks (AudioSinkDiscont.h); reported with the endpoint and buffering the sink read
+// back at its last device set and the receive jitterbuffer as it is now, so a field log can
+// tell a sink/endpoint problem (the counts move, the jitterbuffer is clean) from network
+// loss arriving late. Main thread, on the bus watch's 5 s RX audio window: at most one line
+// per 5 s. Nothing is printed while there is nothing new.
+void SubscribeWebrtcSrc::reportPlaybackDiscont()
+{
+    quint64 total = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_videoSinkMutex);
+        for (GstElement *s : m_audioSinks) total += talq::audioSinkDiscontCount(s);
+    }
+    if (total <= m_discontLogged) return;
+    const quint64 delta = total - m_discontLogged;
+    const qint64 nowUs = g_get_monotonic_time();
+    const qint64 sinceMs = m_discontLoggedUs > 0 ? (nowUs - m_discontLoggedUs) / 1000 : -1;
+    m_discontLogged = total;
+    m_discontLoggedUs = nowUs;
+    QByteArray shown;
+    qint64 bufferUs = -1, latencyUs = -1;
+    {
+        std::lock_guard<std::mutex> lk(m_audioOutput->boundMx);
+        shown = m_audioOutput->boundShown;
+        bufferUs = m_audioOutput->bufferTimeUs;
+        latencyUs = m_audioOutput->latencyTimeUs;
+    }
+    guint jbLatencyMs = 0;
+    quint64 lost = 0, late = 0;
+    const bool haveJb = audioJitterSnapshot(jbLatencyMs, lost, late);
+    QDebug line = qWarning().noquote().nospace();
+    line << "[AUDSINK] " << m_remoteSessionId.left(8) << ": playback resynced " << delta << " time(s) "
+         << (sinceMs >= 0 ? QStringLiteral("in the last %1 s").arg(sinceMs / 1000) : QStringLiteral("so far"))
+         << " (total " << total << "; audible skips) -- as last set: render device="
+         << (shown.isEmpty() ? QStringLiteral("?") : QString::fromUtf8(shown))
+         << " buffer-time=" << bufferUs << "us latency-time=" << latencyUs << "us";
+    if (haveJb)
+        line << "; rx jitterbuffer now: jbLatencyMs=" << jbLatencyMs << " jbLost=" << lost << " jbLate=" << late;
+    else
+        line << "; rx jitterbuffer n/a";
 }
 
 void SubscribeWebrtcSrc::cleanup()
@@ -1892,6 +2165,8 @@ void SubscribeWebrtcSrc::onPadAdded(GstElement *, GstPad *pad, gpointer ud)
         GstElement *conv = gst_element_factory_make("audioconvert", nullptr);
         GstElement *res  = gst_element_factory_make("audioresample", nullptr);
         GstElement *sink = gst_element_factory_make("wasapi2sink", nullptr);
+        // Counts this sink's resync warnings ([AUDSINK], reportPlaybackDiscont); diagnosis only.
+        if (sink) talq::attachAudioSinkDiscontCounter(sink);
         if (!sink) sink = gst_element_factory_make("autoaudiosink", nullptr);
         if (!conv || !res || !sink) {
             if (conv) gst_object_unref(conv); if (res) gst_object_unref(res);
