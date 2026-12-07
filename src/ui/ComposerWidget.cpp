@@ -884,8 +884,27 @@ void ComposerWidget::showPendingFiles(const QStringList &paths)
                          .arg(talq::multifile::kMaxFiles));
     m_pendingNote = notes.join(QStringLiteral(", "));
     refreshPendingName();
-    applyPlaceholder(m_pendingMore.isEmpty() ? tr("Add a caption\u2026")
-                                             : tr("Add a caption (it goes with the first file)\u2026"));
+    applyStagedCaptionHint();
+}
+
+void ComposerWidget::applyStagedCaptionHint()
+{
+    if (m_pendingFilePath.isEmpty())
+        return;                                   // nothing staged: the box is not a caption
+    // Which file the caption goes with is the model's rule (MultiFileLogic.h captionIndexFor): the last
+    // of a batch that arrives as an album (2 to 10 pictures and videos, not a reply), the first of
+    // anything else. MainWindow sends the batch as a reply exactly while the reply bar is up, so the
+    // bar decides.
+    QStringList staged;
+    staged.append(m_pendingFilePath);
+    staged.append(m_pendingMore);
+    const bool replying = m_replyBar && !m_replyBar->isHidden();
+    if (m_pendingMore.isEmpty())
+        applyPlaceholder(tr("Add a caption\u2026"));
+    else if (talq::multifile::captionIndexForPaths(staged, replying) > 0)
+        applyPlaceholder(tr("Add a caption (it goes with the last file)\u2026"));
+    else
+        applyPlaceholder(tr("Add a caption (it goes with the first file)\u2026"));
 }
 
 bool ComposerWidget::showPendingEncoding()
@@ -930,7 +949,8 @@ void ComposerWidget::confirmSendFile(bool silent)
     qDebug() << "confirmSendFile: path=" << m_pendingFilePath << "files=" << all.size()
              << "caption=" << caption;
     // The model now owns an owned temp file: it removes it once the share succeeds. The caption
-    // goes with the first file; the files go one after another. Through MainWindow, which adds the
+    // goes with the first file, or the last of a batch that arrives as an album (2 to 10 pictures and
+    // videos, not a reply: MultiFileLogic.h captionIndexFor); the files go one after another. Through MainWindow, which adds the
     // reply this answers (it owns the reply context, as for sendMessage) and takes the reply bar
     // down; `silent` goes on every file.
     emit sendFilesRequested(all, caption, m_pendingFileOwned, silent);
@@ -967,12 +987,14 @@ void ComposerWidget::showReplyBar(const QString &author, const QString &preview)
     m_replyLabel->setTextFormat(Qt::RichText);
     m_replyBar->show();
     updateLengthIndicator();   // a reply is sent without the bot's @-mention in front
+    applyStagedCaptionHint();  // a reply is never an album: the caption of a staged batch moves to the first file
 }
 
 void ComposerWidget::hideReplyBar()
 {
     m_replyBar->hide();
     updateLengthIndicator();
+    applyStagedCaptionHint();  // no reply any more: a staged batch of photos may be an album again
     emit replyBarCancelled();
 }
 

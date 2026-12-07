@@ -39,6 +39,15 @@ public:
     QString server() const;        // the organisation's fixed server, "" when none
     QString welcome() const;
 
+    // "entries" (#185): the organisation's other ways in to its server (doors). Every door
+    // receives the app password, so only the doors the user has accepted are used
+    // (talq::org::acceptedEntries). usableEntries() feeds the gate (OrgEntries.h);
+    // entriesToAccept() is what a prompt shows; acceptEntries(shown) records the user's
+    // tap on exactly the doors shown, and only those the active file still lists.
+    QStringList usableEntries() const;
+    QStringList entriesToAccept() const;
+    bool acceptEntries(const QStringList &shown);
+
     // Code entry: ends with candidateReady() or lookUpFailed(); nothing applies before useCandidate().
     void lookUp(const QString &typedCode, const QString &mirrorServer = QString());
     void cancelLookUp();
@@ -59,13 +68,27 @@ signals:
     void lookUpFailed(const QString &message);
 
 private:
-    struct Held { talq::org::OpenedBrand brand; talq::org::DerivedKeys keys; QString sourceUrl; QString etag; };
+    // acceptedEntries: the doors of brand the user has accepted, in the file's order, kept in
+    // state.json ("entriesAccepted"). Never a door the file does not list.
+    // withdrawnEntries: doors brand lists that a newer file, held for a server or ERP change,
+    // no longer does (spec 5.15 rule 3), kept in state.json ("entriesWithdrawn") until a newer
+    // file is applied. Such a door is neither used nor offered for a tap: the held file is
+    // the organisation's newest word, even though brand stays in force.
+    struct Held {
+        talq::org::OpenedBrand brand;
+        talq::org::DerivedKeys keys;
+        QString sourceUrl;
+        QString etag;
+        QStringList acceptedEntries;
+        QStringList withdrawnEntries;
+    };
     enum class Outcome { Ok, NotFound, NotModified, NoConnection, Bad };
 
     QStringList sourcesFor(const talq::org::DerivedKeys &keys, const QString &mirrorServer) const;
     void fetchAll(const talq::org::DerivedKeys &keys, const QStringList &urls, const QString &etagFor,
                   const QString &etag, bool forRefresh);
     void finishLookUp(Outcome outcome);
+    bool takeCandidate(bool typed);
     void finishRefresh(Outcome outcome, std::optional<Held> fresh);
     bool store(const Held &held);
     void scheduleNextRefresh();

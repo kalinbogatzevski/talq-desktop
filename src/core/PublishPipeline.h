@@ -27,6 +27,7 @@
 #include "FrameHandoff.h"
 #include "FarRefStallPolicy.h"
 #include "FarRefSilencePolicy.h"
+#include "WebrtcStatsLogic.h"
 #include "AudioDeviceLog.h"
 #include "AecDelayEstimator.h"
 #include "AecLeadPolicy.h"
@@ -107,12 +108,26 @@ public:
 
     void enableCamera(int deviceIndex, bool hd1080 = true);
     void disableCamera();
+    // #130 part 2 -- a publisher built while an incoming call rang has used up the
+    // 5 s of black video start() begins with before anything was sent. Re-open the
+    // dummy for another 5 s when its offer is about to go out, so an audio-only
+    // answer puts on the wire what a publisher built at Answer does. A no-op while
+    // the camera is on.
+    void restartDummyGrace();
 
     // AEC: when set true BEFORE start(), the capture-leg webrtcdsp runs with
     // echo-cancel=true probe="talq-aec-probe". CallManager only enables this
     // once the SharedFarEndBus probe is already PLAYING (see docs/aec-design.md);
     // calling it has no effect after start().
     void setEchoCancellation(bool on) { m_aecEnabled = on; }
+
+    // #130 part 2 -- a ring pre-build may open only the microphone CallManager looked at
+    // (never a Bluetooth headset while the call only rings: RingPrebuildPolicy.h). When set
+    // BEFORE start(), a microphone that does not open fails the build instead of falling
+    // back to the system default (tier 1, never looked at) or the silent source, and a
+    // TALQ_MIC=comms capture that does not start fails it instead of taking the normal
+    // path. A build at Answer keeps every fallback. No effect after start().
+    void setNoMicFallback(bool on) { m_noMicFallback = on; }
 
     // 0.51.x AEC single-pipeline fix. The publisher pipeline (which holds
     // webrtcdsp) now also hosts the playout tail: per-peer appsrc → audiomixer →
@@ -430,6 +445,10 @@ private:
     // the pipeline if a late reply races teardown. Closes the get-stats UAF.
     std::shared_ptr<std::atomic<quint64>> m_outboundPacketsSent{
         std::make_shared<std::atomic<quint64>>(0)};
+    std::shared_ptr<talq::webrtcStats::Shared> m_netq{std::make_shared<talq::webrtcStats::Shared>()};
+    talq::webrtcStats::Report m_netqPrevious; // Qt thread, one sample per [NETQ] interval
+    QElapsedTimer m_netqElapsed;
+    std::array<quint64, 3> m_netqWirePrevious{};
     // 0.51.x encode-load probe. The encoder sink→src pad probes write encode
     // busy-time into this SHARED cell (they capture a shared_ptr, never `this`,
     // so a late buffer racing teardown can't UAF — same discipline as the
@@ -442,6 +461,22 @@ private:
         std::atomic<long long> encQueueOut{0};             // 1.0.7: buffers out of it (encQueueFlow())
     };
     std::shared_ptr<EncodeLoadCell> m_encodeLoad{std::make_shared<EncodeLoadCell>()};
+    // Pad probes own copies of this cell; camera rebuild and teardown can free pads later.
+    struct VidqCell {
+        std::array<std::atomic<quint64>, 13> counts{};
+        std::array<std::atomic<bool>, 13> installed{};
+        std::array<std::atomic<quint64>, 3> wireTotals{}; // full-call RTP bytes for [NETQ]
+        std::atomic<quint64> overruns{0};
+    };
+    struct VidqProbeCtx { std::shared_ptr<VidqCell> cell; int point; bool cameraCaps; bool firstBufferSeen = false; };
+    std::shared_ptr<VidqCell> m_vidq{std::make_shared<VidqCell>()};
+    QTimer m_vidqTimer;
+    QElapsedTimer m_vidqInterval;
+    int m_vidqSeconds = 0;
+    void addVidqProbe(GstElement *element, const char *padName, int point, bool cameraCaps = false);
+    void logVidq();
+    static GstPadProbeReturn onVidqProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user);
+    static void onVidqOverrun(GstElement *, gpointer user);
     long long m_encodeLoadLastReadNs = 0;   // wall time of the last encodeUsage() read
     long long m_sendFpsLastReadNs = 0;      // wall time of the last sendFps() read
     long long m_encQueueFlowLastReadNs = 0; // wall time of the last encQueueFlow() read
@@ -505,6 +540,8 @@ private:
     // PERFECTLY behaving canceller. That would have read as success measured on
     // nothing.
     bool m_osAecActive = false;
+    // setNoMicFallback(): a ring pre-build opens the judged microphone or fails.
+    bool m_noMicFallback = false;
 
     // Direct AEC3 engine (TALQ_AEC_ENGINE=aec3), replacing webrtcdsp's echo-cancel
     // with an AudioProcessing instance we drive ourselves. Held here rather than in
@@ -602,8 +639,10 @@ private:
     // touched by the streaming thread only.
     struct PreDspCell {
         std::atomic<double>  rmsDb{-100.0};   // RMS of the last complete 100 ms window, dBFS
+        std::atomic<double>  peakDb{-100.0};  // peak in that same window
         std::atomic<qint64>  windows{0};      // complete windows so far (0 = tap never ran)
         double               sumSq = 0.0;     // streaming thread only
+        double               peak = 0.0;      // streaming thread only
         quint32              n = 0;           // streaming thread only
     };
     std::shared_ptr<PreDspCell> m_preDsp{std::make_shared<PreDspCell>()};

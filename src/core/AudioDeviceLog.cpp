@@ -61,6 +61,19 @@ QString deviceId(IMMDevice *dev)
     return out;
 }
 
+// A Bluetooth bus: BTHENUM (A2DP), BTHHFENUM (Hands-Free), and the LE Audio enumerators,
+// which also start with BTH. The log's bt= flag reads only this, so it says 0 for a
+// headset behind Bluetooth audio offload (bus INTELAUDIO); describeCaptureEndpoint adds
+// the container, which shows that case.
+bool isBluetoothBus(const QString &bus)
+{
+    return bus.startsWith(QLatin1String("BTH"), Qt::CaseInsensitive);
+}
+
+// The PC's own container id: every device that is part of the computer, so built-in
+// microphones and the jacks of its audio adapter (devpkey.h, DEVPKEY_Device_InLocalMachineContainer).
+const GUID kPcContainerId = { 0x00000000, 0x0000, 0x0000, { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } };
+
 QString friendlyName(IMMDevice *dev)
 {
     IPropertyStore *props = nullptr;
@@ -93,7 +106,7 @@ QString describeEndpoint(IMMDevice *dev)
         }
         client->Release();
     }
-    const bool bt = bus.startsWith(QLatin1String("BTH"), Qt::CaseInsensitive);
+    const bool bt = isBluetoothBus(bus);
     // One multi-argument arg(): a device name containing "%2" cannot capture a later value.
     return QStringLiteral("\"%1\" ch=%2 rate=%3 bus=%4 bt=%5")
         .arg(name.isEmpty() ? QStringLiteral("?") : name, QString::number(channels), QString::number(rate),
@@ -211,6 +224,50 @@ QString audioEndpointFriendlyName(const QByteArray &endpointId, bool render)
     return name;
 }
 
+CaptureEndpointInfo describeCaptureEndpoint(const QByteArray &endpointId, bool comms)
+{
+    CaptureEndpointInfo info;
+    ComScope com(COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *en = createEnumerator();
+    if (!en) return info;
+    // The mic picker lists GStreamer's "Default Audio Capture Device" like any other
+    // device. Its id is StringFromIID(DEVINTERFACE_AUDIO_CAPTURE), and wasapi2 compares it
+    // case-insensitively (gstwasapi2util.cpp, is_equal_device_id in gstwasapi2rbuf.cpp).
+    const QString id = QString::fromUtf8(endpointId);
+    const bool defaultEndpoint = id.isEmpty()
+        || id.compare(QLatin1String("{2EEF81BE-33FA-4800-9670-1CD474972C3F}"), Qt::CaseInsensitive) == 0;
+    IMMDevice *dev = nullptr;
+    HRESULT hr;
+    if (defaultEndpoint)
+        hr = en->GetDefaultAudioEndpoint(eCapture, (comms && id.isEmpty()) ? eCommunications : eConsole, &dev);
+    else
+        hr = en->GetDevice(reinterpret_cast<LPCWSTR>(id.utf16()), &dev);
+    en->Release();
+    if (FAILED(hr) || !dev) return info;
+    DWORD state = 0;
+    info.found = SUCCEEDED(dev->GetState(&state)) && state == DEVICE_STATE_ACTIVE;
+    IPropertyStore *props = nullptr;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+        info.name = stringProperty(props, PKEY_Device_FriendlyName);
+        info.bus  = stringProperty(props, PKEY_Device_EnumeratorName);
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(props->GetValue(PKEY_Device_ContainerId, &v)) && v.vt == VT_CLSID && v.puuid) {
+            info.containerKnown = true;
+            info.pcContainer = IsEqualGUID(*v.puuid, kPcContainerId);
+            wchar_t buf[40] = {};
+            if (StringFromGUID2(*v.puuid, buf, 40) > 0)
+                info.container = QString::fromWCharArray(buf);
+        }
+        PropVariantClear(&v);
+        props->Release();
+    }
+    dev->Release();
+    info.bluetoothBus = isBluetoothBus(info.bus);
+    info.usbBus = info.bus.compare(QLatin1String("USB"), Qt::CaseInsensitive) == 0;
+    return info;
+}
+
 struct DefaultAudioDeviceWatch::Impl {
     HRESULT comHr = E_FAIL;
     IMMDeviceEnumerator *enumerator = nullptr;
@@ -267,6 +324,7 @@ namespace talq {
 
 QString describeDefaultAudioEndpoints() { return QStringLiteral("n/a"); }
 QString audioEndpointFriendlyName(const QByteArray &, bool) { return {}; }
+CaptureEndpointInfo describeCaptureEndpoint(const QByteArray &, bool) { return {}; }   // unidentified
 
 struct DefaultAudioDeviceWatch::Impl {};
 DefaultAudioDeviceWatch::DefaultAudioDeviceWatch() = default;

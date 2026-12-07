@@ -300,6 +300,10 @@ private:
     QStringList m_pendingMore;
     QString m_pendingNote;
     void refreshPendingName();
+    // The caption box's hint for what is staged: which file the caption goes with (the last of a
+    // batch that arrives as an album, else the first). Again whenever the reply bar comes or goes,
+    // because a reply is never an album.
+    void applyStagedCaptionHint();
     // m_pendingFilePath is a temp file TalQ created (showPendingOwnedFile), so the composer may
     // delete it. False for everything the user chose: file dialog, drop, pasted Explorer URL.
     bool m_pendingFileOwned = false;

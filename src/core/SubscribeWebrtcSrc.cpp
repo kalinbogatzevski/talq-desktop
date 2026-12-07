@@ -788,6 +788,61 @@ void onDeepElementAdded(GstBin *, GstBin *, GstElement *el, gpointer user)
                       << kTickTries << " times while no whole keyframe follows"
                       << (src ? ")" : "; NO src pad, so keyframes are not seen)");
 }
+
+// ── Retransmission requests only where the sender can answer (#172) ──────
+// rtpbin "new-jitterbuffer", on the streaming thread that saw the stream's first packet.
+// webrtcbin's own handler for it (jitter_buffer_set_retransmission, connected when webrtcbin
+// made its rtpbin, so it runs before this one) has just copied the transceiver's do-nack into
+// do-retransmission, and webrtcsrc sets do-nack on every transceiver, audio included. A stream
+// whose m-section offered no NACK is switched off here (SubscriberNackPolicy.h says why: Janus
+// answers no audio NACK, and by its source an audio NACK first in an RTCP compound would make
+// it skip the video NACK beside it). The value is read back and one line per stream is logged.
+using NackCellPtr = std::shared_ptr<SubscribeWebrtcSrc::NackCell>;
+void deleteNackCellClosure(gpointer p, GClosure *) { delete static_cast<NackCellPtr *>(p); }
+
+void onNewJitterbuffer(GstElement *, GstElement *jb, guint session, guint ssrc, gpointer user)
+{
+    const NackCellPtr &cell = *static_cast<NackCellPtr *>(user);
+    if (!jb || cell->stopped.load(std::memory_order_relaxed))
+        return;
+    if (!g_object_class_find_property(G_OBJECT_GET_CLASS(jb), "do-retransmission"))
+        return;
+    std::string kind;
+    talq::NackVerdict verdict;
+    {
+        std::lock_guard<std::mutex> lk(cell->mx);
+        verdict = talq::nackVerdictFor(cell->offer, ssrc, &kind);
+    }
+    gboolean before = FALSE;
+    g_object_get(jb, "do-retransmission", &before, nullptr);
+    const char *what = "not in the offer, left as webrtcbin set it";
+    if (verdict == talq::NackVerdict::Keep) {
+        what = "NACK offered, left as webrtcbin set it";
+    } else if (verdict == talq::NackVerdict::Off && cell->keepAll) {
+        what = "no NACK offered, but TALQ_NACK_ALL is set: left as webrtcbin set it";
+    } else if (verdict == talq::NackVerdict::Off) {
+        if (before)
+            g_object_set(jb, "do-retransmission", FALSE, nullptr);
+        what = "no NACK offered, the sender cannot resend: retransmission requests off";
+    }
+    gboolean after = FALSE;
+    g_object_get(jb, "do-retransmission", &after, nullptr);
+    qInfo().nospace() << "SubscribeWebrtcSrc[" << cell->tag.constData() << "]: jitterbuffer for ssrc "
+                      << ssrc << " (" << (kind.empty() ? "?" : kind.c_str()) << ", session " << session
+                      << "): " << what << "; do-retransmission " << (before ? 1 : 0) << " -> "
+                      << (after ? 1 : 0);
+}
+
+// A guint property, read only when the element has it with that type: g_object_get into a
+// variable of another size writes past it. False when it is missing or of another type.
+bool readUintProp(GstElement *el, const char *prop, guint &out)
+{
+    GParamSpec *ps = g_object_class_find_property(G_OBJECT_GET_CLASS(el), prop);
+    if (!ps || G_PARAM_SPEC_VALUE_TYPE(ps) != G_TYPE_UINT)
+        return false;
+    g_object_get(el, prop, &out, nullptr);
+    return true;
+}
 } // namespace
 
 void SubscribeWebrtcSrc::setRemotePeerCount(int remotePeers)
@@ -826,6 +881,9 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
                                const QList<TurnServer> &turnServers,
                                const QString &audioOutputDeviceId)
 {
+    m_netq = std::make_shared<talq::webrtcStats::Shared>();
+    m_netqPrevious = {};
+    m_netqElapsed.invalidate();
     {
         std::lock_guard<std::mutex> lk(m_audioOutput->wantedMx);
         m_audioOutput->wanted = audioOutputDeviceId.toUtf8();
@@ -916,6 +974,13 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
     m_lossPli = std::make_shared<LossPliCell>();
     m_lossPli->tag = m_remoteSessionId.left(8).toUtf8();
     m_lossPliLogged = 0;
+    // Retransmission requests (#172, onNewJitterbuffer): a fresh cell per pipeline too. A
+    // number, like TALQ_NO_LOSS_PLI: TALQ_NACK_ALL=1 switches no stream off (the old behaviour).
+    m_nack = std::make_shared<NackCell>();
+    m_nack->tag = m_lossPli->tag;
+    m_nack->keepAll = qEnvironmentVariableIntValue("TALQ_NACK_ALL") != 0;
+    m_rtxRecvReq = m_rtxRecvPkts = m_rtxRecvAssoc = 0;
+    m_rtxRecvMissingLogged = false;
     // A number, like TALQ_RX_STATS_MS: only a non-zero value switches it off, so a tester who
     // writes TALQ_NO_LOSS_PLI=0 to mean "leave it on" gets that.
     m_lossPliOn = qEnvironmentVariableIntValue("TALQ_NO_LOSS_PLI") == 0;
@@ -1190,6 +1255,7 @@ namespace {
 // PublishPipeline's PubStatsCtx exactly (see PublishPipeline.cpp).
 struct SubStatsCtx {
     std::shared_ptr<SubscribeWebrtcSrc::InboundStatsCell> cell;
+    std::shared_ptr<talq::webrtcStats::Shared> netq;
 };
 void subStatsCtxFree(gpointer p) { delete static_cast<SubStatsCtx *>(p); }
 
@@ -1238,7 +1304,7 @@ void SubscribeWebrtcSrc::pollInboundRtp()
     // GStreamer thread and writes the shared cell that CallManager's
     // SignalQualityPolicy reads on the next 2 s tick. Exactly mirrors
     // PublishPipeline::pollOutboundRtp() (see the safety comment there).
-    auto *ctx = new SubStatsCtx{ m_inboundStats };
+    auto *ctx = new SubStatsCtx{ m_inboundStats, m_netq };
     GstPromise *promise =
         gst_promise_new_with_change_func(onInboundStatsReady, ctx, subStatsCtxFree);
     g_signal_emit_by_name(m_webrtcbin, "get-stats", nullptr, promise);
@@ -1254,6 +1320,11 @@ void SubscribeWebrtcSrc::onInboundStatsReady(GstPromise *promise, gpointer userD
     std::shared_ptr<InboundStatsCell> cell = ctx->cell;
 
     const GstStructure *reply = gst_promise_get_reply(promise);
+    if (reply) {
+        auto report = talq::webrtcStats::parse(reply);
+        std::lock_guard<std::mutex> lock(ctx->netq->mx);
+        ctx->netq->report = report;
+    }
     quint64 sumLost = 0, sumRecv = 0;
     quint64 sumAudioRecv = 0;   // the no-sound re-ask: audio streams only
     bool kindSeen = false;      // some inbound-rtp entry said whether it is audio or video
@@ -1268,10 +1339,13 @@ void SubscribeWebrtcSrc::onInboundStatsReady(GstPromise *promise, gpointer userD
         // one-time dump of the raw reply makes a stat-shape mismatch loud
         // instead of a silently-inert glyph.
         if (const char *dbg = std::getenv("TALQ_DEBUG_STATS"); dbg && *dbg == '1') {
-            static std::atomic<bool> dumped{false};
-            if (!dumped.exchange(true)) {
+            // The first reply and one ~16 s in (the 8th poll), once media flows: the
+            // first comes before any packet and shows the field names only.
+            static std::atomic<int> replies{0};
+            if (const int nth = ++replies; nth == 1 || nth == 8) {
                 gchar *s = gst_structure_to_string(reply);
-                qDebug() << "SubscribeWebrtcSrc: inbound-rtp get-stats reply =" << s;
+                qDebug().noquote() << "SubscribeWebrtcSrc: get-stats reply #" + QString::number(nth) + " ="
+                                   << s;
                 g_free(s);
             }
         }
@@ -1408,6 +1482,32 @@ void SubscribeWebrtcSrc::logReceiveStats()
 {
     if (!m_webrtcbin || m_shuttingDown.load() || !GST_IS_BIN(m_webrtcbin)) return;
 
+    talq::webrtcStats::Report now;
+    { std::lock_guard<std::mutex> lock(m_netq->mx); now = m_netq->report; }
+    const qint64 elapsed = m_netqElapsed.isValid() ? m_netqElapsed.restart() : 0;
+    if (!m_netqElapsed.isValid()) m_netqElapsed.start();
+    auto leg = [elapsed](const char *name, const talq::webrtcStats::Stream &s,
+                         const talq::webrtcStats::Stream &before,
+                         const talq::webrtcStats::Stream &sender,
+                         const talq::webrtcStats::Stream &senderBefore) {
+        using namespace talq::webrtcStats;
+        return QStringLiteral(" %1Kbps=%2 %1Recv=%3 %1Lost=%4 %1SenderSent=%5 %1JitterMs=%6 %1Nack=%7 %1Pli=%8")
+            .arg(QLatin1String(name))
+            .arg(kbps(s.bytes, before.bytes, elapsed))
+            .arg(delta(s.packets, before.packets))
+            .arg(delta(s.lost, before.lost))
+            .arg(delta(sender.packets, senderBefore.packets))
+            .arg(millis(s.jitterSec))
+            .arg(delta(s.nack, before.nack))
+            .arg(delta(s.pli, before.pli))
+            + QStringLiteral(" %1SenderKbps=%2").arg(QLatin1String(name))
+                  .arg(kbps(sender.bytes, senderBefore.bytes, elapsed));
+    };
+    qInfo().noquote().nospace() << "[NETQ] RX peer=" << m_remoteSessionId.left(12)
+        << leg("audio", now.rxAudio, m_netqPrevious.rxAudio, now.senderAudio, m_netqPrevious.senderAudio)
+        << leg("video", now.rxVideo, m_netqPrevious.rxVideo, now.senderVideo, m_netqPrevious.senderVideo);
+    m_netqPrevious = now;
+
     // Loss-driven keyframe requests (onDepayEvent) in total and since the last video line that
     // showed them, plus the ones held back while paused. Compare pli= with webrtcbin's
     // inbound-rtp fir-count + pli-count (they go out as PLIs; see onDepayEvent).
@@ -1415,6 +1515,10 @@ void SubscribeWebrtcSrc::logReceiveStats()
     const quint64 dPlis = plis - qMin(plis, m_lossPliLogged);
     const quint64 pliSkipped = m_lossPli->skipped.load(std::memory_order_relaxed);
     bool printedVideo = false;                       // m_lossPliLogged moves on only then
+
+    // The retransmission receiver's totals (rtprtxreceive, one per RTP session; see below).
+    bool sawJitterbuffer = false, rtxRecvFound = false;
+    guint rtxReq = 0, rtxPkts = 0, rtxAssoc = 0;
 
     GstIterator *it = gst_bin_iterate_recurse(GST_BIN(m_webrtcbin));
     if (!it) return;
@@ -1427,6 +1531,7 @@ void SubscribeWebrtcSrc::logReceiveStats()
             GstElementFactory *f = el ? gst_element_get_factory(el) : nullptr;
             if (f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)),
                                "rtpjitterbuffer") == 0) {
+                sawJitterbuffer = true;
                 GstStructure *st = nullptr;
                 g_object_get(el, "stats", &st, nullptr);
                 if (st) {
@@ -1497,6 +1602,13 @@ void SubscribeWebrtcSrc::logReceiveStats()
                             << pliText.constData();
                     }
                 }
+            } else if (f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)),
+                                      "rtprtxreceive") == 0) {
+                rtxRecvFound = true;
+                guint n = 0;
+                if (readUintProp(el, "num-rtx-requests", n)) rtxReq += n;
+                if (readUintProp(el, "num-rtx-packets", n)) rtxPkts += n;
+                if (readUintProp(el, "num-rtx-assoc-packets", n)) rtxAssoc += n;
             }
             g_value_reset(&v);
             break;
@@ -1511,6 +1623,26 @@ void SubscribeWebrtcSrc::logReceiveStats()
     }
     g_value_unset(&v);
     gst_iterator_free(it);
+    // The retransmission receiver (#172): the requests it passed upstream, the retransmitted
+    // packets that came back, and those it gave back to their stream. Requests with no packets:
+    // the sender answered none (the NACK was not filed under its video stream, or it no longer
+    // had the packet; anything lost before the media server is gone for good). Fewer assoc than
+    // packets: some came back but could not be restored. Printed only when a count moved.
+    if (rtxRecvFound) {
+        if (rtxReq != m_rtxRecvReq || rtxPkts != m_rtxRecvPkts || rtxAssoc != m_rtxRecvAssoc) {
+            qInfo().nospace()
+                << "[RXSTATS] rtxreceive requests=" << rtxReq << "(+" << (rtxReq - qMin(rtxReq, m_rtxRecvReq))
+                << ") packets=" << rtxPkts << "(+" << (rtxPkts - qMin(rtxPkts, m_rtxRecvPkts))
+                << ") assoc=" << rtxAssoc << "(+" << (rtxAssoc - qMin(rtxAssoc, m_rtxRecvAssoc)) << ")";
+            m_rtxRecvReq = rtxReq;
+            m_rtxRecvPkts = rtxPkts;
+            m_rtxRecvAssoc = rtxAssoc;
+        }
+    } else if (sawJitterbuffer && !m_rtxRecvMissingLogged) {
+        m_rtxRecvMissingLogged = true;
+        qInfo() << "[RXSTATS] no rtprtxreceive in this subscriber: a retransmitted packet cannot be"
+                   " given back to its stream";
+    }
     // Only after a video line has shown the delta. The jitterbuffer counts num-lost when its
     // lost-packet timer fires, but the request goes out later, when its output thread pushes
     // the event. A tick boundary between the two leaves the request in a tick with no new loss,
@@ -1618,6 +1750,7 @@ void SubscribeWebrtcSrc::reportPlaybackDiscont()
 void SubscribeWebrtcSrc::cleanup()
 {
     m_lossPli->stopped.store(true);   // first: a late loss event or depayloader add then does nothing
+    m_nack->stopped.store(true);      // likewise a late new-jitterbuffer
     if (m_rxStatsTimer) m_rxStatsTimer->stop();           // no stats walk on a torn-down bin
     m_shuttingDown.store(true);   // 0.52.17 — block a late streaming-thread onPadAdded from re-pointing m_videoAppsink
     if (m_keyframeWatchdog) m_keyframeWatchdog->stop();   // no PLI on a torn-down pipeline
@@ -1729,6 +1862,17 @@ void SubscribeWebrtcSrc::feedOfferToSignaller()
     qDebug() << "SubscribeWebrtcSrc: handshake → session-started + offer"
                 " (session" << m_sessionId.left(12) << ")";
     logSdpKeys("OFFER", m_pendingOffer);
+    // Which received streams may ask the sender to resend a lost packet (#172): read from this
+    // offer now, before webrtcsrc builds the webrtcbin whose jitterbuffers onNewJitterbuffer
+    // configures from it.
+    {
+        std::vector<talq::OfferMediaNack> plan = talq::parseOfferNack(m_pendingOffer.toStdString());
+        qInfo().nospace() << "SubscribeWebrtcSrc[" << m_nack->tag.constData() << "]: NACK in the offer: "
+                          << talq::describeOfferNack(plan).c_str()
+                          << (m_nack->keepAll ? " (TALQ_NACK_ALL: no stream is switched off)" : "");
+        std::lock_guard<std::mutex> nk(m_nack->mx);
+        m_nack->offer = std::move(plan);
+    }
     g_signal_emit_by_name(m_signaller, "session-started",
                           sid.constData(), peer.constData());
     g_signal_emit_by_name(m_signaller, "session-description",
@@ -1843,6 +1987,19 @@ void SubscribeWebrtcSrc::onWebrtcbinReady(GObject *, const gchar *peerId,
             qWarning() << "SubscribeWebrtcSrc: webrtcbin has no latency property; "
                           "the receive jitterbuffer stays at its default";
         }
+    }
+    // Retransmission requests only for the streams the sender can answer (#172, see
+    // onNewJitterbuffer). Connected here, before the answer exists, so it is in place before the
+    // first jitterbuffer. webrtcbin connected its own handler when it made the rtpbin, so that
+    // one runs first and the value set here is the one that stays.
+    if (GstElement *rtpbin = gst_bin_get_by_name(GST_BIN(webrtcbin), "rtpbin")) {
+        g_signal_connect_data(rtpbin, "new-jitterbuffer", G_CALLBACK(onNewJitterbuffer),
+                              new NackCellPtr(self->m_nack), deleteNackCellClosure, GConnectFlags(0));
+        gst_object_unref(rtpbin);
+    } else {
+        qWarning().nospace() << "SubscribeWebrtcSrc[" << self->m_nack->tag.constData()
+                             << "]: no rtpbin inside webrtcbin; every stream keeps the retransmission"
+                                " requests webrtcbin gave it";
     }
     // Statistics timer, on the main thread (this callback is on a GStreamer thread).
     {

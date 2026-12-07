@@ -123,8 +123,10 @@ void talqTerminateHandler()
 #include "core/MessageCache.h"
 #include "core/NotificationManager.h"
 #include "core/ToastGatePolicy.h"
+#include "core/ChatSoundLogic.h"
 #include <memory>
 #include "core/PushClient.h"
+#include "core/EntryController.h"
 #include "core/SignalingClient.h"
 #include "models/ConversationListModel.h"
 #include "models/MessageListModel.h"
@@ -865,6 +867,58 @@ int main(int argc, char *argv[])
     // P2P vs MCU for a call (forces P2P for 1:1 even with HPB present).
     callManager.setConversations(&conversations);
 
+    // Ways in to the account's server (#185, core/EntryController.h): home plus the
+    // organisation's accepted doors. With none (every account outside such an
+    // organisation) it does nothing. Declared after the call manager and the
+    // models it reads, so it goes first at exit and never reads a destroyed one.
+    EntryController entryPoints(&api);
+    auth.setEntryController(&entryPoints);
+    entryPoints.setSwitchGates([&callManager, &messages]() {
+        talq::entry::SwitchGates g;
+        // D9: a call ringing, connecting or running (Connecting covers the room join
+        // before the call join: startCall and acceptCall set it first).
+        g.callBusy = callManager.state() != CallManager::Idle;
+        // In flight = started and not ended (spec 5.15 rule 22): uploading or sharing
+        // (uploadProgress >= 0 from the name check to the end of the share step), or a
+        // download running. A file still queued behind it is not: a switch between two
+        // files of a batch cuts nothing off.
+        g.transferInFlight = messages.uploadProgress() >= 0.0 || messages.hasDownloadsInFlight();
+        return g;
+    });
+    QObject::connect(&callManager, &CallManager::stateChanged, &entryPoints, &EntryController::onGatesChanged);
+    QObject::connect(&messages, &MessageListModel::uploadProgressChanged, &entryPoints,
+                     &EntryController::onGatesChanged);
+    QObject::connect(&messages, &MessageListModel::downloadsInFlightChanged, &entryPoints,
+                     &EntryController::onGatesChanged);
+    // After a switch, what the app does when the server answers again (spec 5.6 step
+    // 2): reload the list and the open room, and let an unsent message try now. The
+    // open room's long-poll starts again through the new entry when that reload
+    // lands (refreshLatest ends in startPoller, whose start() aborts the poll in
+    // flight). notify_push reconnects by itself (PushClient). Nothing else changes:
+    // the account, its caches and the Nextcloud session (cookies) stay as they were.
+    const auto serverAnswersAgain = [&api, &auth, &conversations, &messages]() {
+        // A restore still deciding: the services start when it ends. Signing out: the
+        // entry list empties with the credentials, before loggedIn goes false, and
+        // nothing may be asked for the account that is leaving. A switch made while a
+        // door's 401 is being confirmed: everything would be held, and doorAuthSettled
+        // reloads when it ends.
+        if (!auth.isLoggedIn() || !api.isAuthenticated() || api.doorAuthHold())
+            return;
+        conversations.refresh();
+        messages.refresh();
+        messages.kickOutbox();
+    };
+    QObject::connect(&api, &ApiClient::activeEntryChanged, &conversations, serverAnswersAgain);
+    // A door's 401 cleared, even through that same door with no switch (spec 5.15 rule
+    // 8): authenticated traffic waited meanwhile, so the same reload. Lifting the stop
+    // also flips the server back to reachable, which kicks the folder and settings
+    // syncs (MainWindow::onServerReachabilityChanged). Confirmed is AuthManager's.
+    QObject::connect(&entryPoints, &EntryController::doorAuthSettled, &conversations,
+                     [serverAnswersAgain](bool confirmed) {
+                         if (!confirmed)
+                             serverAnswersAgain();
+                     });
+
     UserStatusManager userStatus(&api, &auth);
     DebugMonitor debug;
     AppSettings appSettings;
@@ -918,6 +972,10 @@ int main(int argc, char *argv[])
         &notifications, &push, &signaling, &deviceManager,
         &callManager, &userStatus, &debug, &appSettings
     );
+    // The ways in shown to the user (#185, spec 5.12): Settings' "Connected through"
+    // line and the Home screen's SERVER tile. entryPoints is declared earlier, so it
+    // outlives the window.
+    window.setEntryController(&entryPoints);
 
     // Dismiss the splash now that the window exists and all cold device/DLL/font
     // costs are paid — finish() ties the close to the window's first show.
@@ -1039,15 +1097,17 @@ int main(int argc, char *argv[])
         talq::toastgate::Candidate gate;
     };
     constexpr int kMaxTopicLookups = 8;
+    // `chatType` (Conversation::Type) picks the popup's sound with the batch's kind (#187,
+    // core/ChatSoundLogic.h): Direct when any message the gate lets through is Direct.
     auto raiseChatToast = [&api, &notifications, &messages, &window](const QVector<ToastItem> &items,
                                                                     bool alwaysSound, const QString &token,
-                                                                    int roomLevel) {
+                                                                    int roomLevel, int chatType) {
         // The open chat while the window has focus: NotificationManager::deliver drops
         // that popup AND its sound whatever is decided here, so do not spend a topic
         // lookup (and a round trip) on it. Same rule as deliver(); keep them together.
         if (!alwaysSound && window.isActiveWindow())
             return;
-        auto finish = [&notifications, &messages, items, alwaysSound, token, roomLevel](const QHash<int, int> &threadLevels) {
+        auto finish = [&notifications, &messages, items, alwaysSound, token, roomLevel, chatType](const QHash<int, int> &threadLevels) {
             // The topic lookups take a moment. A popup for ANOTHER chat (alwaysSound)
             // must not appear for one the user has opened meanwhile: with the window
             // focused on it, alwaysSound would still sound and show it.
@@ -1074,7 +1134,11 @@ int main(int argc, char *argv[])
                 text = talq::plainTextFromBodyHtml(shown.bodyHtml);
                 if (text.length() > 100) text = text.left(100) + "...";
             }
-            notifications.notify(shown.title, text, alwaysSound, token);
+            // The popup text is the newest message that passes; its SOUND is the whole batch's: a
+            // mention of you that is not the newest still plays the Direct sound.
+            const bool direct = talq::chatsound::batchIsDirect(chatType, roomLevel, candidates, threadLevels);
+            notifications.notify(shown.title, text, alwaysSound, token,
+                                 notifications.soundForChat(token, chatType, direct));
         };
 
         QVector<int> topics;     // distinct, newest first
@@ -1156,10 +1220,15 @@ int main(int argc, char *argv[])
             it.gate.mentionsMe = talq::toastgate::mentionsUser(facts.messageParameters, me)
                 || talq::toastgate::isReplyToUser(facts.replyToActorId, facts.replyToId,
                                                   it.gate.threadId, me);
+            // The sound's kind (#187): named by name or answered, not @all or a group.
+            it.gate.namesMe = talq::toastgate::namesUser(facts.messageParameters, me)
+                || talq::toastgate::isReplyToUser(facts.replyToActorId, facts.replyToId,
+                                                  it.gate.threadId, me);
             items.append(it);
         }
         if (items.isEmpty()) return;
-        raiseChatToast(items, false, token, conversations.notificationLevelForToken(token));
+        raiseChatToast(items, false, token, conversations.notificationLevelForToken(token),
+                       conversations.conversationTypeForToken(token));
     });
 
     // Per chat: the newest message a catch-up has judged, so that the next look starts above
@@ -1197,13 +1266,17 @@ int main(int argc, char *argv[])
         // turning on since the previous look.
         cheap.gate.mentionsMe = info.newUnreadMention
             || talq::toastgate::mentionsUser(info.messageParameters, me);
+        // The sound's kind (#187): the direct-only flag turning on (a mention by name or an answer,
+        // not @all), or the last message naming us.
+        cheap.gate.namesMe = talq::chatsound::cheapNamesMe(info.newUnreadMentionDirect,
+                                                          info.messageParameters, me);
 
         const int newUnread = info.unreadMessages - info.previousUnread;
         if (!talq::toastgate::needsCatchUp(info.notificationLevel, info.sensitive,
                                            cheap.gate.mentionsMe,
                                            info.unreadMention && !info.newUnreadMention,
                                            newUnread, info.threadId)) {
-            raiseChatToast(QVector<ToastItem>{cheap}, true, token, info.notificationLevel);
+            raiseChatToast(QVector<ToastItem>{cheap}, true, token, info.notificationLevel, info.type);
             return;
         }
 
@@ -1256,7 +1329,7 @@ int main(int argc, char *argv[])
                 qInfo() << "NotificationManager: chat popup skipped -- nothing new worth a popup";
                 return;
             }
-            raiseChatToast(items, true, token, info.notificationLevel);
+            raiseChatToast(items, true, token, info.notificationLevel, info.type);
         });
     });
 

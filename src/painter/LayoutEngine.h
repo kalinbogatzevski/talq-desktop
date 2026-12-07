@@ -44,6 +44,27 @@ public:
         const QVector<talq::linkpreview::ReadyCard> &linkCards = {}
     );
 
+    /**
+     * Lay out an album (core/AlbumLogic.h): the rows `modelRows` (oldest
+     * first, already known to be one album) drawn as one grid. Returns one
+     * layout per row; the first takes the whole block's height, the others
+     * take none (see MessageLayout's album fields). The grouping inputs are
+     * those of the first row, as for computeLayout; `imageAspectRatios` are
+     * height/width per row, 0 = unknown.
+     */
+    static QVector<MessageLayout> computeAlbumLayout(
+        QAbstractListModel *model,
+        const QVector<int> &modelRows,
+        qreal width,
+        const PainterTheme &theme,
+        qreal startY,
+        const QString &myUserId,
+        const QString &prevActorId,
+        qint64 prevTimestamp,
+        bool prevIsSystem,
+        const QVector<qreal> &imageAspectRatios
+    );
+
 private:
     // The body document is built by talq::createBodyDoc (BodyDoc.h), a free
     // function so tests can call the real recipe without this class's

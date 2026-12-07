@@ -20,8 +20,13 @@
 //   * davFileIdNumber / sharePostedInPage  whether a share that failed already posted its file
 //                      message: the history check before the one re-share (Talk stores the message
 //                      before it answers, so a failed share may be in the room already).
+//   * captionIndexFor  which file of a batch carries the caption: the LAST of a batch that arrives as
+//                      an album (2 to 10 pictures and videos, not a reply; core/AlbumLogic.h), else
+//                      the first.
 
 #pragma once
+
+#include "core/AlbumLogic.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -29,6 +34,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QMimeDatabase>
 #include <QRegularExpression>
 #include <QSet>
 #include <QString>
@@ -48,7 +54,7 @@ constexpr int kMaxFiles = 50;
 constexpr int kMaxInspected = 4 * kMaxFiles;
 
 struct AddResult {
-    QStringList files;     // the staged list afterwards, first = the file that carries the caption
+    QStringList files;     // the staged list afterwards, in send order (captionIndexFor says which carries the caption)
     int added = 0;
     int duplicates = 0;    // already staged
     int notFiles = 0;      // a folder
@@ -116,6 +122,43 @@ inline AddResult addStaged(const QStringList &staged, const QStringList &incomin
         ++r.added;
     }
     return r;
+}
+
+// Which file of a batch carries the caption, by index. A batch arrives as ONE album
+// (core/AlbumLogic.h) only when it is kMinItems to kMaxItems pictures and videos and not a reply, and
+// an album's caption is the text of its LAST message: text on any earlier file would end the album
+// there. Anything else keeps the caption on the first file, as before, because it arrives as separate
+// messages and the first is where the reader starts:
+//   * one file, documents, a mix;
+//   * a reply (`reply`: the reply bar is up): the reply goes on EVERY file and a reply is never in an
+//     album, so the files arrive as separate quoted messages;
+//   * more files than an album holds: the first kMaxItems would be an album WITHOUT the caption and
+//     the caption would sit under a lone photo after it.
+// `reply` has no default on purpose: every caller must say whether the batch answers a message.
+inline int captionIndexFor(const QStringList &mimes, bool reply)
+{
+    if (reply || mimes.size() < talq::album::kMinItems || mimes.size() > talq::album::kMaxItems)
+        return 0;
+    for (const QString &mime : mimes) {
+        if (!talq::album::isAlbumMime(mime))
+            return 0;
+    }
+    return int(mimes.size()) - 1;
+}
+
+// The type a local file will have, from its NAME only: nothing is read, so a path on a slow or dead
+// share costs no wait on the UI thread. The server types an upload by its extension too.
+inline QString mimeForName(const QString &path)
+{
+    return QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchExtension).name();
+}
+
+inline int captionIndexForPaths(const QStringList &paths, bool reply)
+{
+    QStringList mimes;
+    for (const QString &p : paths)
+        mimes.append(mimeForName(p));
+    return captionIndexFor(mimes, reply);
 }
 
 // The name a file is uploaded under: its own file name made safe for a WebDAV path.

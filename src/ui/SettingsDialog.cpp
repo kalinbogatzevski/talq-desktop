@@ -9,7 +9,9 @@
 #include "core/MediaDeviceManager.h"
 #include "core/Diagnostics.h"
 #include "core/NotificationManager.h"
+#include "core/ChatSoundLogic.h"
 #include "core/CallManager.h"
+#include "core/EntryController.h"
 #include "core/TalqLog.h"
 #include "core/AppSettings.h"
 #include "core/AuthManager.h"
@@ -17,7 +19,9 @@
 #include "core/EncodeTier.h"
 #include "core/MicTester.h"
 #include "BgPreviewSource.h"
+#include "OrganisationDialog.h"
 #include "PhoneAppDialog.h"
+#include "core/org/OrgLogin.h"
 #include <QPainter>
 
 #ifndef TALQ_VERSION_NAME
@@ -503,6 +507,75 @@ void SettingsDialog::refresh()
         auto *srvLabel = findChild<QLabel *>("serverUrlDisplay");
         if (srvLabel) srvLabel->setText(url);
     }
+    refreshConnectedThrough();
+    refreshEntryOffers();
+}
+
+void SettingsDialog::setEntryController(EntryController *entries)
+{
+    // Called once, after construction (MainWindow::ensureSettingsDialog).
+    m_entries = entries;
+    if (entries)
+        connect(entries, &EntryController::statusChanged, this, &SettingsDialog::refreshConnectedThrough);
+    refreshConnectedThrough();
+}
+
+void SettingsDialog::refreshConnectedThrough()
+{
+    if (!m_connectedThroughLabel)
+        return;
+    // The address above stays the account's own (the canonical server, spec 5.12);
+    // this names the door only while one carries the traffic. On home, and for every
+    // account without doors, the line is not there at all.
+    const QString door = m_entries ? m_entries->activeDoorHost() : QString();
+    m_connectedThroughLabel->setText(door.isEmpty() ? QString() : tr("Connected through %1").arg(door));
+    m_connectedThroughLabel->setVisible(!door.isEmpty());
+}
+
+void SettingsDialog::refreshEntryOffers()
+{
+    auto *box = m_entryOffers ? qobject_cast<QVBoxLayout *>(m_entryOffers->layout()) : nullptr;
+    if (!box)
+        return;
+    // The Use click that rebuilds the rows runs inside one of them: deleteLater.
+    while (QLayoutItem *item = box->takeAt(0)) {
+        if (QWidget *w = item->widget()) {
+            w->hide();
+            w->deleteLater();
+        }
+        delete item;
+    }
+    // Spec 5.15 rule 2: every door the organisation's applied brand file lists and the
+    // user has not accepted is offered here, quietly, and nowhere else: one added by a
+    // refresh, those of an organisation taken over from a retired branded install, and
+    // those of a file an older build stored. Only for the organisation's own server: a
+    // door is never used for another account (5.2). Use accepts exactly that door; it
+    // is used from then on, with no sign-out and no restart.
+    Organisation *org = Organisation::instance();
+    QStringList doors;
+    if (org && org->isActive() && m_auth && talq::org::sameServer(org->server(), m_auth->serverUrl()))
+        doors = org->entriesToAccept();
+    for (const QString &door : doors) {
+        auto *row = new QWidget(m_entryOffers);
+        auto *rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(8);
+        auto *text = new QLabel(tr("Your organisation added another way in: %1").arg(OrganisationDialog::hostHtml(door)), row);
+        text->setTextFormat(Qt::RichText);
+        text->setWordWrap(true);
+        text->setProperty("role", "muted");
+        auto *use = new QPushButton(tr("Use"), row);
+        use->setProperty("variant", "ghost");
+        use->setCursor(Qt::PointingHandCursor);
+        connect(use, &QPushButton::clicked, this, [door]() {
+            if (Organisation *o = Organisation::instance())
+                o->acceptEntries(QStringList{door});
+        });
+        rowLayout->addWidget(text, 1);
+        rowLayout->addWidget(use);
+        box->addWidget(row);
+    }
+    m_entryOffers->setVisible(!doors.isEmpty());
 }
 
 // ============================================================
@@ -1526,10 +1599,10 @@ QWidget *SettingsDialog::buildNotificationsTab()
     layout->addSpacing(kGroupGap - kRowGap);
     layout->addWidget(makeSectionHeader("Sounds"));
 
-    // Message sound — one combo for None / System default / each bundled
-    // tone. Roster comes from NotificationManager::bundledTones() so the
-    // Settings list and the tray submenu can never drift apart. Picking a
-    // real tone auditions it once.
+    // The Direct sound (the message sound that existed before #187) — one combo
+    // for None / System default / each bundled tone. Roster comes from
+    // NotificationManager::bundledTones() so the Settings list and the tray
+    // submenu can never drift apart. Picking a real tone auditions it once.
     m_soundCombo = new QComboBox;
     m_soundCombo->addItem(tr("None"),           QStringLiteral("none"));
     m_soundCombo->addItem(tr("System default"), QStringLiteral("system"));
@@ -1546,9 +1619,31 @@ QWidget *SettingsDialog::buildNotificationsTab()
             m_notifications->playCurrentSound();  // audition
     });
     layout->addWidget(makeSettingRow(
-        tr("Message sound"),
-        tr("Plays when a new message arrives."),
+        tr("Direct messages and mentions"),
+        tr("One-to-one chats, and a message in a group that names you or answers you. Other notices "
+           "use it too, such as a second caller during a call."),
         m_soundCombo));
+
+    // The Group sound (#187). Its first item is what an unset sound means, so nothing changes for
+    // anyone until they pick here. The combo is its only writer.
+    m_groupSoundCombo = new QComboBox;
+    m_groupSoundCombo->addItem(tr("Same as direct messages"),
+                               QString::fromLatin1(talq::chatsound::kGroupSoundSame));
+    m_groupSoundCombo->addItem(tr("None"),           QStringLiteral("none"));
+    m_groupSoundCombo->addItem(tr("System default"), QStringLiteral("system"));
+    for (const auto &t : NotificationManager::bundledTones())
+        m_groupSoundCombo->addItem(t.second, t.first);
+    connect(m_groupSoundCombo, QOverload<int>::of(&QComboBox::activated),
+            this, [this](int idx) {
+        const QString id = m_groupSoundCombo->itemData(idx).toString();
+        m_notifications->setGroupSoundId(id);
+        m_notifications->playSound(id);   // audition: a tone only, quiet for the rest
+    });
+    layout->addWidget(makeSettingRow(
+        tr("Group messages"),
+        tr("Every other message in a group chat, @all included. To give one chat a sound of its "
+           "own, right-click it in the list and choose Chat sound."),
+        m_groupSoundCombo));
 
     // Incoming-call ringtone — loops while a call is ringing. Roster from
     // CallManager::ringtones(); picking a tone auditions it once.
@@ -1561,6 +1656,7 @@ QWidget *SettingsDialog::buildNotificationsTab()
         m_settings.beginGroup("Calls");
         m_settings.setValue("incomingRingtone", id);
         m_settings.endGroup();
+        emit incomingRingtoneChanged(id);   // settings sync: a local change
         if (id != "none")
             CallManager::auditionRingtone(id);  // brief one-shot preview
     });
@@ -1783,6 +1879,40 @@ QWidget *SettingsDialog::buildGeneralTab()
     // no button. Nothing can be turned on from a row nobody is listening to.
     setFolderSyncUi(FolderSyncUi{});
 
+    // Settings sync (#67), directly under the folder row and on the same terms: the row only REPORTS
+    // the switch; MainWindow writes the key, drives the controller and pushes what to show.
+    m_settingsSync = new QCheckBox;
+    m_settingsSync->setAccessibleName(tr("Keep my settings in sync"));
+    connect(m_settingsSync, &QCheckBox::toggled, this, &SettingsDialog::settingsSyncToggled);
+    layout->addWidget(makeSettingRow(
+        tr("Keep my settings in sync"),
+        tr("Use the same theme, chat background, conversation list order and filter, the sound for "
+           "direct messages and mentions, call ringtone and \"Count muted chats and topics\" on "
+           "every computer and phone "
+           "where you turn this on, for this account. They are saved in one small hidden file, "
+           ".talq-settings.json, in your own Nextcloud Files, and nothing else. While this is off, "
+           "none of them leave this computer. Turning it on takes the settings already in that "
+           "file, if there is one; if not, the file starts with this computer's. A setting this "
+           "computer cannot use, such as a phone's \"Follow phone\" theme, stays in the file and "
+           "is not changed here. The sound for group messages and a chat's own sound stay on this "
+           "computer. Turning it off stops syncing and leaves the file in place."),
+        m_settingsSync));
+
+    m_settingsSyncStatus = new QLabel;
+    m_settingsSyncStatus->setProperty("role", "settingDesc");
+    m_settingsSyncStatus->setWordWrap(true);
+    m_settingsSyncStatus->setTextFormat(Qt::PlainText);   // produced elsewhere: never read as markup
+    layout->addWidget(m_settingsSyncStatus);
+
+    m_settingsSyncNow = new QPushButton(tr("Sync now"));
+    m_settingsSyncNow->setProperty("variant", "default");
+    m_settingsSyncNow->setCursor(Qt::PointingHandCursor);
+    connect(m_settingsSyncNow, &QPushButton::clicked, this, &SettingsDialog::settingsSyncNowRequested);
+    layout->addWidget(m_settingsSyncNow, 0, Qt::AlignLeft);
+
+    // Until MainWindow pushes the real state: off, disabled, no status, no button.
+    setSettingsSyncUi(SettingsSyncUi{});
+
     layout->addSpacing(kGroupGap - kRowGap);
     layout->addWidget(makeSectionHeader("Diagnostics"));
 
@@ -1894,6 +2024,14 @@ QWidget *SettingsDialog::buildGeneralTab()
             else
                 text += QStringLiteral("Brand:    generic\n");
             text += "\n";
+            // Every way in to the server (#185): host, last check, which one is active.
+            // Only for an account with doors; the file is unchanged for every other.
+            if (m_entries) {
+                const QStringList ways = m_entries->statusLines();
+                if (!ways.isEmpty())
+                    text += QStringLiteral("[Ways in to the server]\n") + ways.join(QLatin1Char('\n'))
+                            + QStringLiteral("\n\n");
+            }
             text += talq::collectSystemDiagnostics();
             text += QStringLiteral("\n[Recent log: talq_debug.log]\n");
             text += talq::tailDebugLog(2 * 1024 * 1024);
@@ -2119,6 +2257,27 @@ QWidget *SettingsDialog::buildAccountTab()
     serverUrlDisplay->setFont(urlFont);
     serverUrlDisplay->setProperty("role", "secondary");
     serverLayout->addWidget(serverUrlDisplay);
+    // A second, muted line under the server (#185): "Connected through <host>" while
+    // the app reaches the server through one of the organisation's other ways in.
+    // Hidden otherwise (refreshConnectedThrough); a switch itself makes no other sign.
+    m_connectedThroughLabel = new QLabel;
+    QFont throughFont = urlFont;
+    throughFont.setPixelSize(11);
+    m_connectedThroughLabel->setFont(throughFont);
+    m_connectedThroughLabel->setTextFormat(Qt::PlainText);
+    m_connectedThroughLabel->setProperty("role", "muted");
+    m_connectedThroughLabel->setVisible(false);
+    serverLayout->addWidget(m_connectedThroughLabel);
+    // Below it, one quiet line with a Use button per way in the organisation added that
+    // the user has not accepted yet (#185, refreshEntryOffers). Hidden when there is none.
+    m_entryOffers = new QWidget;
+    auto *offersLayout = new QVBoxLayout(m_entryOffers);
+    offersLayout->setContentsMargins(0, 4, 0, 0);
+    offersLayout->setSpacing(4);
+    m_entryOffers->setVisible(false);
+    serverLayout->addWidget(m_entryOffers);
+    if (Organisation *org = Organisation::instance())
+        connect(org, &Organisation::changed, this, &SettingsDialog::refreshEntryOffers);
     layout->addWidget(serverFrame);
 
     // Updated from refresh() via findChild("serverUrlDisplay")
@@ -2304,6 +2463,14 @@ void SettingsDialog::loadNotificationSettings()
     m_soundCombo->setCurrentIndex(idx);
     m_soundCombo->blockSignals(false);
 
+    // The Group sound: "Same as direct messages" (item 0) for an absent, "same" or unknown id; an
+    // unknown one is left stored as it is (a newer TalQ may have written it).
+    m_groupSoundCombo->blockSignals(true);
+    int gidx = m_groupSoundCombo->findData(m_notifications->groupSoundId());
+    if (gidx < 0) gidx = 0;
+    m_groupSoundCombo->setCurrentIndex(gidx);
+    m_groupSoundCombo->blockSignals(false);
+
     m_settings.beginGroup("Calls");
     const QString ringId = m_settings.value("incomingRingtone", "classic").toString();
     m_settings.endGroup();
@@ -2399,6 +2566,32 @@ void SettingsDialog::setFolderSyncUi(const FolderSyncUi &ui)
 
     m_folderSyncNow->setVisible(ui.enabled && ui.canSyncNow);
     m_folderSyncNow->setEnabled(ui.available);
+}
+
+void SettingsDialog::setSettingsSyncUi(const SettingsSyncUi &ui)
+{
+    if (!m_settingsSync || !m_settingsSyncStatus || !m_settingsSyncNow)
+        return;
+    {
+        // A programmatic change must never reach settingsSyncToggled: the revert after a refused
+        // first sync would otherwise re-enter disable().
+        const QSignalBlocker blocker(m_settingsSync);
+        m_settingsSync->setChecked(ui.enabled);
+    }
+    m_settingsSync->setEnabled(ui.available);
+    m_settingsSyncStatus->setText(ui.statusText);
+    m_settingsSyncStatus->setVisible(!ui.statusText.isEmpty());
+    // The status label cannot take focus; the switch carries the same words for a screen reader.
+    m_settingsSync->setAccessibleDescription(ui.statusText);
+    m_settingsSyncNow->setVisible(ui.enabled && ui.canSyncNow);
+    m_settingsSyncNow->setEnabled(ui.available);
+}
+
+void SettingsDialog::reloadSyncedSettings()
+{
+    // Both loaders set every control under blockSignals, so nothing here is read as a pick.
+    loadGeneralSettings();
+    loadNotificationSettings();
 }
 
 // ═══════════════════════════════════════════════════════

@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 
 // The in-app auto-updater reads public GitHub Releases: the
 // GitHub API and repo are public, so there are no credentials and no private
@@ -30,12 +31,20 @@ namespace TalQOrg {
 struct Hooks {
     const talq::org::BrandPayload *(*payload)() = nullptr;
     QMetaObject::Connection (*onChanged)(QObject *context, std::function<void()> slot) = nullptr;
+    QStringList (*entries)() = nullptr;
 };
 inline Hooks hooks;
 
 inline const talq::org::BrandPayload *payload()
 {
     return hooks.payload ? hooks.payload() : nullptr;
+}
+
+// The active organisation's doors ("entries", #185) that the user has accepted, in the
+// file's order; empty when none. Only these may ever receive the app password.
+inline QStringList entries()
+{
+    return hooks.entries ? hooks.entries() : QStringList();
 }
 
 // Connects slot to Organisation::changed; an invalid connection when there is no organisation.

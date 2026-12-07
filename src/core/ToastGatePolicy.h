@@ -84,6 +84,25 @@ inline bool mentionsUser(const QJsonObject &messageParameters, const QString &us
     return false;
 }
 
+// Does a message's `messageParameters` name `userId` itself: the `user` arm of mentionsUser alone,
+// without @all and groups. It decides which SOUND a message plays (core/ChatSoundLogic.h), never
+// whether it pops up: "mentions only" keeps mentionsUser's wider rule.
+inline bool namesUser(const QJsonObject &messageParameters, const QString &userId)
+{
+    if (userId.isEmpty())
+        return false;
+    for (auto it = messageParameters.begin(); it != messageParameters.end(); ++it) {
+        if (!it.key().startsWith(QLatin1String("mention-")))
+            continue;
+        const QJsonObject p = it.value().toObject();
+        if (p.value(QLatin1String("type")).toString() == QLatin1String("user")
+            && p.value(QLatin1String("server")).toString().isEmpty()
+            && p.value(QLatin1String("id")).toString() == userId)
+            return true;
+    }
+    return false;
+}
+
 // Is a message a reply to one of OUR messages? Talk treats that like a mention.
 //
 // The trap: a plain post into a topic is stored with the topic's ROOT message as
@@ -104,6 +123,9 @@ inline bool isReplyToUser(const QString &replyToActorId, int replyToId, int thre
 struct Candidate {
     int threadId = 0;        // the topic it is in, 0 = none
     bool mentionsMe = false;
+    // Names me or answers me (namesUser || isReplyToUser): the message plays the Direct sound
+    // (core/ChatSoundLogic.h). Not read by the gate.
+    bool namesMe = false;
 };
 
 // The first message of a batch (newest first) that may raise a popup, or -1.
@@ -258,9 +280,10 @@ inline CatchUpResult catchUpMessages(const QJsonArray &chatMessages, const QStri
                               ? m.value(QLatin1String("threadId")).toInt() : 0;
         const QJsonObject params = m.value(QLatin1String("messageParameters")).toObject();
         const QJsonObject parent = m.value(QLatin1String("parent")).toObject();
-        c.gate.mentionsMe = mentionsUser(params, me)
-            || isReplyToUser(parent.value(QLatin1String("actorId")).toString(),
-                             parent.value(QLatin1String("id")).toInt(), c.gate.threadId, me);
+        const bool answersMe = isReplyToUser(parent.value(QLatin1String("actorId")).toString(),
+                                             parent.value(QLatin1String("id")).toInt(), c.gate.threadId, me);
+        c.gate.mentionsMe = mentionsUser(params, me) || answersMe;
+        c.gate.namesMe = namesUser(params, me) || answersMe;
         c.text = plainTextWithParameters(m.value(QLatin1String("message")).toString(), params);
         r.messages.append(c);
     }

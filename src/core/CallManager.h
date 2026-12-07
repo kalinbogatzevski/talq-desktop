@@ -35,6 +35,7 @@
 #include "core/SubscribeOfferPolicy.h"  // parked offers, per-sid candidate routing, requestoffer gate
 #include "core/CallJoinPolicy.h"        // STUN/TURN cache, media-start barrier, join-failure decisions
 #include "core/EarlyOfferPolicy.h"      // #130: an answered call offers its media while the join is on its way
+#include "core/RingPrebuildPolicy.h"    // #130 part 2: the microphone-only publisher built while a call rings
 #include "core/CallRecoveryPolicy.h"    // publisher rebuild deadline/gates, subscriber recovery by phase
 #include "core/SubscriberRxStallPolicy.h" // inbound packets-received stall (audio-only peers)
 #include "core/SubscriberIceStallPolicy.h" // ICE "new" with zero remote candidates (any peer, video or not)
@@ -236,12 +237,15 @@ public:
     QString selectedMediaPathLabel() const;
     int selectedSignalingRttMs() const;
 
-    Q_INVOKABLE void startCall(const QString &token, bool withVideo);
+    // startMuted: join with the mic muted (only "add to call" moving a muted user
+    // from a 1:1 call into the new group call passes true).
+    Q_INVOKABLE void startCall(const QString &token, bool withVideo, bool startMuted = false);
     // #78 (add-to-call) -- pull the peer who is calling us (from their 1:1
     // conversation callerToken) into our ACTIVE call. Group active call: add
     // them + ring them in. 1:1 active call: promote to a new group with self +
     // current peer + caller (NC won't add a 3rd to a one-to-one room), then
-    // join that group call and ring both. Async; reports via addToCallResult.
+    // leave the 1:1 call and start that group call, which rings both (#183).
+    // Async; reports via addToCallResult.
     Q_INVOKABLE void addPeerToActiveCall(const QString &callerToken, const QString &callerName);
     Q_INVOKABLE void setRemotePeerInfo(const QString &name, const QString &peerId);
     Q_INVOKABLE void acceptCall(bool withVideo);
@@ -337,7 +341,10 @@ public:
     void playBusyTone();   // #80 -- one-shot :/sounds/busy_soft.wav
     // #78 add-to-call helpers (async):
     void addAndRingIntoCall(const QString &token, const QString &userId, const QString &name);
-    void promoteOneToOneToGroup(const QString &callerUserId, const QString &callerName, bool withVideo);
+    void promoteOneToOneToGroup(const QString &callerUserId, const QString &callerName);
+    // #183: the group conversation made for a call that does not start is KEPT on every
+    // failure path (promoteOneToOneToGroup logs why); a failed add may still have added the
+    // person, and deleting a room someone opened is worse than a stray empty conversation.
 
     // Multi-party model. Stable order: self first, then join order. The
     // legacy 1:1 getters above keep working (P2P = self + one remote).
@@ -395,7 +402,10 @@ signals:
     // Emitted only for a call THIS device sent a join POST for: a ring that
     // timed out, was declined or was answered on another device never set the
     // "In a call" status, so there is nothing of ours to revert (2026-09-16 D12).
-    void callServerLeaveAcked();
+    // revertStatus: revert the status now. False while a newer call of ours is
+    // running; that revert is then owed, and comes with the end of the newer call
+    // even if it never joined (talq::planStatusRevertAtLeaveAck).
+    void callServerLeaveAcked(bool revertStatus);
     void audioLevelChanged();
     void callStatsChanged();
     void remoteVideoProviderChanged();
@@ -479,6 +489,29 @@ private:
     // Stop and forget the camera publisher, signals first: its server-side
     // publisher was refused or is gone (room re-join, session reset).
     void dropPublisher(const char *why);
+    // Our camera offer to our own session; also sets m_pubOfferBeforeJoin. The one
+    // place an offer of buildAndStartPublisher's leaves, held (ring pre-build) or not.
+    void sendPublishOffer(const QString &sdp, const QString &pubSid);
+    // #130 part 2 -- while an incoming call rings, build the publisher with the
+    // microphone only (decision: talq::decideRingPrebuild); its offer and ICE
+    // candidates are held in m_ringPrebuild until Answer. Polled from the ring's
+    // start (scheduleRingPrebuild) until it builds or never will.
+    bool ringPrebuildEnabled() const;
+    void scheduleRingPrebuild(int delayMs);
+    void maybeStartRingPrebuild();
+    // A ring pre-build's pipeline failed: drop it from the event loop (this can fire
+    // inside start() or pollBus()), never end the ring.
+    void failRingPrebuild(const char *why);
+    // acceptCall: carry the pre-build into the answered call (true) or drop it
+    // (talq::keepRingPrebuildAtAnswer); then adoptRingPrebuild applies what the
+    // call wants (mute, camera) to it.
+    bool judgeRingPrebuildAtAnswer();
+    void adoptRingPrebuild();
+    // Send what the ring pre-build held, on the early offer's gate
+    // (talq::shouldReleaseHeldOffer) or at the latest once the join is confirmed.
+    void releaseHeldPublisher(const char *why);
+    // The once-per-call "camera on the software encoder" chip and notice.
+    void noteSoftwareVideoEncoder();
     void flushDeferredRequestOffers();               // requestoffers held until our join was confirmed
     // Request the stream of every in-call peer that has media but no subscriber.
     // Called by the periodic onLoadTick sweep AND the moment our own join is
@@ -507,6 +540,34 @@ private:
     // #130 -- our camera offer left before the join was confirmed and has no
     // answer yet: the one a "not allowed to publish" refusal can be about.
     bool m_pubOfferBeforeJoin = false;
+    // #130 part 2 -- the publisher built while the call rang, and what it produced
+    // before Answer. While `holding`, its offer, ICE candidates and end-of-candidates
+    // are kept here instead of sent: nothing is published before the user answers.
+    // Reset with the publisher (dropPublisher, stopAllPipelines) and by every build.
+    struct RingPrebuild {
+        struct HeldCandidate {
+            QString candidate;
+            int     mline = 0;
+            QString mid;
+        };
+        bool    holding = false;        // the current publisher is a ring pre-build not yet sent
+        bool    releaseWanted = false;  // answered before its offer was created: send it when it is
+        QString pubSid;
+        QString offer;
+        QList<HeldCandidate> candidates;
+        bool    endOfCandidates = false;
+        qint64  builtAtMs = 0;
+        bool    softwareEncoderNotice = false;   // said at Answer, not over the ring window
+    };
+    RingPrebuild m_ringPrebuild;
+    int  m_ringSerial = 0;              // bumped per ring: a poll scheduled for an earlier ring is void
+    bool m_ringPrebuildBlocked = false; // this ring lost its pre-build (failed, declined, second call)
+    // The microphone a ring pre-build would open, looked at off the UI thread when the
+    // ring starts (talq::describeCaptureEndpoint). No pre-build unless it is built in,
+    // on a jack of this PC, or USB (talq::classifyRingCapture, RingPrebuildPolicy.h).
+    void probeRingCaptureEndpoint();
+    int  m_ringCaptureSerial = 0;       // the ring the last look answered for (0 = none)
+    bool m_ringCaptureAllowed = false;  // what that look found (RingCapture::Allowed)
     talq::OwnJoinGate m_ownJoin;      // our own session confirmed in the call
 
     // STUN/TURN for pipelines. Fetched per call at join time (in parallel with
@@ -603,7 +664,10 @@ private:
     // "video unknown".
     void applyPeerFlags(CallParticipant *p, int flags);
     void rebuildPublisherAndReoffer();
-    bool buildAndStartPublisher();
+    // ringPrebuild (#130 part 2): built while an incoming call rings -- microphone
+    // only, the ring preview keeps the self view, its offer and candidates are held
+    // (m_ringPrebuild), and the load controller waits for Answer (adoptRingPrebuild).
+    bool buildAndStartPublisher(bool ringPrebuild = false);
     // 2026-09-16 RCA D8 (MT-13) -- a rebuild's end: ICE connected/completed/
     // failed, start() failure, session reset, deadline or teardown.
     void concludePublisherRebuild();
@@ -616,6 +680,45 @@ private:
                             const QString &peerSessionId);
     void ringIncomingCall(const QString &callerName, const QString &token, int callFlag,
                           const QString &peerSessionId, bool restCheckAtRingStart);
+    // #183 -- a call rings in another (group) room while we ring someone who told us
+    // they are busy: is that person in that call? Then our ring-out gives way and that
+    // call rings (talq::ringDuringRingOutNeedsCheck / talq::ringOutGivesWay).
+    // `noticeGiven`: that ring had its busy notice already (a held ring), none again.
+    void checkRingFromCallee(const QString &callerName, const QString &token, int callFlag,
+                             const QString &peerSessionId, bool noticeGiven = false);
+    // ...and when their busy reply was not seen here (another chat open, or the ring read
+    // first): read it from the room we ring out in, then the check above
+    // (talq::ringDuringRingOutReadsBusyReply). The busy notice waits for that read at most
+    // talq::kBusyReplyReadMaxWaitMs, and the ring is held for a reply that comes later.
+    void readCalleeBusyReply(const QString &callerName, const QString &token, int callFlag,
+                             const QString &peerSessionId);
+    QString m_ringOutCheckToken;        // the room whose read or check is in flight (one at a time per room)
+    // Which read or check set m_ringOutCheckToken: only that one clears it. A read whose
+    // wait was cut short gives the room up early, so its late answer must not clear the
+    // token of a check started since.
+    int m_ringOutCheckGen = 0;
+    // The ring a read left a second call, held for talq::kHeldCalleeRingMs (one at a time;
+    // token empty = nothing held). A busy reply that comes later (onPeerBusy, or the read's
+    // own late answer) still gets it the check above, once: recheckHeldCalleeRing.
+    struct HeldCalleeRing {
+        QString callerName;
+        QString token;
+        QString peerSessionId;
+        int callFlag = 0;
+        int ringOutGen = -1;      // m_callGen and m_callToken of the ring-out it rang during
+        QString ringOutToken;
+        QElapsedTimer since;      // when it rang (a re-detection keeps the first time)
+        bool notified = false;    // its busy notice went out (the read's answer or the cap)
+    };
+    HeldCalleeRing m_heldCalleeRing;
+    void recheckHeldCalleeRing();
+    // The person we ring now told us "busy" in the room we ring out in (talq::calleeToldUsBusy).
+    bool calleeSaidBusyNow() const;
+    // The last "talq/busy" reply from the person we rang (onPeerBusy, while Outgoing):
+    // its room and when it came. Kept across ring-outs, so a redial still counts
+    // (talq::calleeToldUsBusy).
+    QString       m_calleeBusyToken;
+    QElapsedTimer m_calleeBusyAt;
     void seedRingParticipants(const QString &token, const QString &peerSessionId,
                               const QString &callerName);
     void onRingPrecheckResult(int gen, const QString &token, talq::OwnPresence presence,
@@ -820,6 +923,9 @@ private:
     // room type (1 = one-to-one) via isOneToOneCall().
     ConversationListModel *m_conversations = nullptr;
     QTimer m_glibTimer;  // shared GLib main context pump
+    // A leave acked while a newer call of ours ran: the "In a call" revert waits for
+    // that call's end (talq::planStatusRevertAtLeaveAck, callServerLeaveAcked).
+    bool m_statusRevertOwed = false;
 
     CallState m_state = Idle;
     QString m_callToken;

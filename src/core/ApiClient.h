@@ -12,6 +12,7 @@
 #include <QVector>
 #include <QTimer>
 #include <functional>
+#include "EntryTransport.h"
 #include "MentionCandidate.h"
 #include "BotInfo.h"
 #include "NcFileEntry.h"
@@ -104,7 +105,65 @@ public:
     // same reachability tracker, so it can both confirm an outage fast and
     // detect recovery. Safe to call any time (window-activation, manual). A
     // no-op while the server URL is unset or a probe is already in flight.
+    // With doors (below) and offline, EntryController checks every entry instead.
     Q_INVOKABLE void probeReachability();
+
+    // ── Ways in to the server (#185) ──────────────────────────────────────
+    // The server URL above stays CANONICAL: the identity of every key, cache and
+    // credential, the HPB hello and every link for people. The entries are ways in
+    // to that same Nextcloud: [0] is home (the server URL itself), then the doors
+    // the organisation's signed brand file lists and the user accepted
+    // (EntryController builds the list). The active entry is transport only: the
+    // one hook in m_nam (core/EntryTransport.h) sends every request aimed at the
+    // server's origin to the active entry's origin. Fewer than two entries = home
+    // alone, and then nothing here changes anything. Spec:
+    // docs/superpowers/specs/2026-12-07-server-entry-failover-design.md.
+    void setEntries(const QStringList &entries);
+    const QList<QUrl> &entries() const { return m_route.entries; }
+    bool hasDoors() const { return m_route.hasDoors(); }
+    int activeEntry() const { return m_route.active; }
+    // The server URL on the active entry's origin (its path kept), for what is not
+    // an HTTP request through m_nam: notify_push's socket. The server URL on home.
+    QString activeServerUrl() const;
+    // Change the way in. Closes the pooled connections, so nothing new queues onto
+    // the entry being left (requests already sent stay where they were sent), and
+    // keeps the cookie jar: the Nextcloud session goes on through the new entry.
+    // Emits activeEntryChanged, NEVER serverUrlChanged: the account did not change.
+    void setActiveEntry(int index);
+    // U3: an address on a door's origin as the server's; anything else unchanged.
+    // For every reader of reply->url() / reply->request().url(), which carry the
+    // entry the request really went to.
+    QUrl canonicalUrl(const QUrl &url) const;
+    // D10: while a door's 401 is unconfirmed no authenticated request leaves but the
+    // probe (sendAuthProbe), and the app shows "Connecting…" (offline).
+    void setDoorAuthHold(bool on);
+    bool doorAuthHold() const { return m_route.authHold; }
+    // EntryController's own requests, each to one entry whatever the active one is,
+    // and read by EntryController only. GET <entry>/status.php without credentials
+    // or cookies (5.3); the caller ends it at kHealthCheckTimeoutMs.
+    QNetworkReply *sendHealthCheck(int entry);
+    // GET cloud/user with the app password: the one probe per hold-down of D10, ended
+    // after 5 s like a health check (spec 5.15 rule 12).
+    QNetworkReply *sendAuthProbe(int entry);
+    // GET cloud/user for AuthManager, as get("cloud/user") but marked: only its 2xx (and
+    // the probe's) proves that the password gets through an entry (spec 5.15 rule 9).
+    void fetchCurrentUser(Callback callback);
+    // The HTTP status a reply's owner acts on: 0 (no answer) for a 401 that came
+    // through a door while a door's 401 is being confirmed (spec 5.15 rule 8), else the
+    // real status. Every reader of a Nextcloud reply that acts on a 401 uses this.
+    static int httpStatusOf(const QNetworkReply *reply) { return talq::entry::ownerStatusOf(reply); }
+    // beforeOffline: the reachability count is about to say "offline"; true = an
+    //   entry choice started and ends with entryChoiceDone (spec 5.4: offline only
+    //   when no entry is healthy). offlineRecheck: the offline re-probe is due; true
+    //   = EntryController checks every entry instead (5.5). Both only with doors.
+    struct EntryHooks {
+        std::function<bool()> beforeOffline;
+        std::function<bool()> offlineRecheck;
+    };
+    void setEntryHooks(EntryHooks hooks) { m_entryHooks = std::move(hooks); }
+    // The entry choice has ended: found = an entry is healthy and active (online);
+    // else offline, as today.
+    void entryChoiceDone(bool found);
 
     // OCS API calls — return data from ocs.data
     void get(const QString &path, const QUrlQuery &params, Callback callback);
@@ -552,6 +611,14 @@ public:
 signals:
     void serverUrlChanged();
     void authenticatedChanged();
+    // The way in changed (setActiveEntry). The account and serverUrl() did not.
+    void activeEntryChanged();
+    // Every finished reply the hook sent to an entry, only while doors exist, read as
+    // spec 5.4: reading is a talq::entry::Reading; userCheck = it is a GET cloud/user
+    // that carried the app password (fetchCurrentUser), the one request whose 2xx
+    // proves the password gets through (spec 5.15 rule 9). Emitted before the
+    // request's own handlers run.
+    void entryReplyRead(int entry, int reading, int httpStatus, bool userCheck);
     // Emitted only on an actual online↔offline transition (debounced), never
     // per request. `online == false` means REST calls are not reaching the
     // server — the UI should surface an "offline / reconnecting" state.
@@ -579,9 +646,21 @@ private:
     // transfer timeout is a real miss (an ordinary request's is only a reason
     // to probe -- core/RestReachabilityPolicy.h).
     void noteNetworkOutcome(QNetworkReply *reply, bool fromProbe = false);
+    // The decision half of noteNetworkOutcome. sentTo: the entry the reply came
+    // through (-1 = unknown).
+    void noteReachability(talq::ReplyKind kind, int httpStatus, bool fromProbe, int sentTo);
     void setReachable(bool online);
+    void onEntryReply(QNetworkReply *reply, int entry);
+    // A GET sent to a door came back 3xx (spec 5.15 rule 23): the one hop to home or a
+    // listed door, sent on through the active entry; nullptr when it is not followed.
+    QNetworkReply *followDoorRedirect(QNetworkReply *reply);
 
-    QNetworkAccessManager m_nam;
+    // Declared before m_nam, which (with its cookie jar) reads it: it outlives both.
+    talq::entry::Route m_route;
+    EntryHooks m_entryHooks;
+    // Every Nextcloud request goes through this manager; its createRequest hook is
+    // the one place a request is sent to the active entry (EntryTransport.h).
+    talq::entry::NetworkAccessManager m_nam;
     QString m_serverUrl;
     QString m_user;
     QString m_davUserId;   // canonical uid from OCS cloud/user; see davUser()

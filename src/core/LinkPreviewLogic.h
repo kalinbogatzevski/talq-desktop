@@ -22,6 +22,7 @@
 // Qt-Core only (no widgets, no network) so the decisions are testable without
 // a server: test: link-preview-logic-test.
 
+#include "core/EntryPointPolicy.h"
 #include "models/CodePasteHeuristic.h"
 
 #include <QJsonObject>
@@ -316,7 +317,12 @@ inline CardData parseResolveResponse(const QJsonObject &data, const QString &url
 //   * the references/preview endpoint under it.
 // Anything else -- another host, another path, a ".." walk, userinfo -- is
 // refused and the card simply has no picture.
-inline QString thumbPathFor(const QString &thumb, const QString &serverUrl)
+// entries: the account's ways in to the server (#185, ApiClient::entries(): [0] is
+// the server, then the organisation's doors; empty without doors). A thumbnail on a
+// listed door's origin is the server's own (C2), so it is read as the server's
+// address; the fetch then goes through whichever entry is active.
+inline QString thumbPathFor(const QString &thumb, const QString &serverUrl,
+                            const QList<QUrl> &entries = {})
 {
     if (thumb.isEmpty() || thumb.size() > kMaxUrlLength)
         return {};
@@ -329,6 +335,8 @@ inline QString thumbPathFor(const QString &thumb, const QString &serverUrl)
         return {};
     if (!t.userInfo().isEmpty() || !t.fragment().isEmpty())
         return {};
+    if (!t.isRelative())
+        t = talq::entry::toCanonical(t, entries);
 
     if (!t.isRelative()) {
         if (t.scheme().compare(base.scheme(), Qt::CaseInsensitive) != 0

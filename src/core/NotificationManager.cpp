@@ -3,6 +3,7 @@
 #include "core/NotificationEnabledStore.h"
 #include "core/ShutdownWatchdog.h"
 #include "core/MicInUse.h"
+#include "core/ChatSoundLogic.h"
 #include <QApplication>
 #include <QWidget>
 #include <QIcon>
@@ -54,7 +55,11 @@ NotificationManager::NotificationManager(QObject *parent)
     s.beginGroup(QStringLiteral("Notifications"));
     m_countMutedChats = s.value(QStringLiteral("countMuted"), false).toBool();
     s.endGroup();
+    // The Group sound (#187): read, never written here. Absent means "follow the Direct sound", so a
+    // first start of this version plays exactly what the last one did.
+    m_groupSoundId = s.value(QStringLiteral("Notifications/groupSoundId")).toString();
 
+    loadToneCache();
     loadSoundForId(m_soundId);
 
     m_baseIcon = QPixmap(":/logo.png").scaled(32, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -75,12 +80,43 @@ QVector<QPair<QString, QString>> NotificationManager::bundledTones()
     };
 }
 
+void NotificationManager::loadToneCache()
+{
+    // About 120 KB for all of them. Loaded once: a chat sound or the Group sound can play any tone,
+    // and a buffer must outlive every PlaySoundA that is still reading it (see m_toneCache).
+    for (const auto &t : bundledTones()) {
+        QFile f(QStringLiteral(":/sounds/%1.wav").arg(t.first));
+        if (f.open(QIODevice::ReadOnly))
+            m_toneCache.insert(t.first, f.readAll());
+        else
+            qWarning() << "NotificationManager: cannot open" << f.fileName();
+    }
+}
+
+QStringList NotificationManager::knownSoundIds()
+{
+    QStringList ids{QStringLiteral("none"), QStringLiteral("system")};
+    for (const auto &t : bundledTones())
+        ids.append(t.first);
+    return ids;
+}
+
+QString NotificationManager::soundLabel(const QString &id)
+{
+    if (id == QLatin1String("none"))
+        return tr("None");
+    if (id == QLatin1String("system"))
+        return tr("System default");
+    for (const auto &t : bundledTones())
+        if (t.first == id)
+            return t.second;
+    return id;
+}
+
 void NotificationManager::loadSoundForId(const QString &id)
 {
-    if (id == QLatin1String("none") || id == QLatin1String("system")) {
-        m_wavData.clear();
+    if (id == QLatin1String("none") || id == QLatin1String("system"))
         return;
-    }
     bool known = false;
     for (const auto &t : bundledTones())
         if (t.first == id) { known = true; break; }
@@ -93,16 +129,7 @@ void NotificationManager::loadSoundForId(const QString &id)
         s.endGroup();
         m_soundId = QStringLiteral("chime");
     }
-    // m_soundId == id on the known-id path; on the unknown-id path the
-    // fallback above set m_soundId = "chime". Either way m_soundId is the
-    // tone to load.
-    QFile f(QStringLiteral(":/sounds/%1.wav").arg(m_soundId));
-    if (f.open(QIODevice::ReadOnly)) {
-        m_wavData = f.readAll();
-    } else {
-        qWarning() << "NotificationManager: cannot open" << f.fileName();
-        m_wavData.clear();
-    }
+    // The bytes are not loaded here any more: every tone is in m_toneCache.
 }
 
 NotificationManager::~NotificationManager()
@@ -149,6 +176,7 @@ void NotificationManager::setupTrayIcon()
         auto *a = soundMenu->addAction(label);
         a->setCheckable(true);
         a->setChecked(m_soundId == id);
+        a->setData(id);
         a->setActionGroup(soundGroup);
         connect(a, &QAction::triggered, this, [this, id]() { setSoundId(id); });
     };
@@ -157,6 +185,13 @@ void NotificationManager::setupTrayIcon()
     soundMenu->addSeparator();
     for (const auto &t : bundledTones())
         addSoundAction(t.first, t.second);
+    // The check follows the sound whoever set it (the Settings combo, or settings sync bringing
+    // another device's choice), not only a pick here. Display only: setChecked never emits
+    // triggered, so this cannot call setSoundId again.
+    connect(this, &NotificationManager::soundIdChanged, soundGroup, [this, soundGroup]() {
+        for (QAction *a : soundGroup->actions())
+            a->setChecked(a->data().toString() == m_soundId);
+    });
 
     auto *notifAction = m_trayMenu->addAction("Desktop notifications");
     notifAction->setCheckable(true);
@@ -190,13 +225,18 @@ void NotificationManager::onTrayActivated(QSystemTrayIcon::ActivationReason reas
     }
 }
 
-void NotificationManager::playInternalSound()
+void NotificationManager::playTone(const QString &id)
 {
 #ifdef Q_OS_WIN
-    if (!m_wavData.isEmpty()) {
+    // constData() of the cached entry itself, never of a copy: PlaySoundA reads the bytes while it
+    // plays, and the cache is never changed, so they stay alive.
+    const auto it = m_toneCache.constFind(id);
+    if (it != m_toneCache.cend() && !it.value().isEmpty()) {
         // Play from memory — bypasses Windows DND/Focus Assist
-        PlaySoundA(m_wavData.constData(), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        PlaySoundA(it.value().constData(), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
+#else
+    Q_UNUSED(id);
 #endif
 }
 
@@ -208,18 +248,19 @@ void NotificationManager::playSystemSound()
 #endif
 }
 
-void NotificationManager::notify(const QString &title, const QString &message, bool alwaysSound, const QString &token)
+void NotificationManager::notify(const QString &title, const QString &message, bool alwaysSound,
+                                 const QString &token, const QString &soundId)
 {
-    deliver(title, message, alwaysSound, token, /*feedback=*/false);
+    deliver(title, message, alwaysSound, token, /*feedback=*/false, soundId);
 }
 
 void NotificationManager::notifyFeedback(const QString &title, const QString &message, bool alwaysSound, const QString &token)
 {
-    deliver(title, message, alwaysSound, token, /*feedback=*/true);
+    deliver(title, message, alwaysSound, token, /*feedback=*/true, QString());
 }
 
 void NotificationManager::deliver(const QString &title, const QString &message, bool alwaysSound,
-                                  const QString &token, bool feedback)
+                                  const QString &token, bool feedback, const QString &soundId)
 {
     // Notifications off means off: no popup AND no sound. This gate used to sit
     // after the sound, so a user who switched notifications off still got the
@@ -243,17 +284,19 @@ void NotificationManager::deliver(const QString &title, const QString &message, 
     // silent), nor while another app has the mic (another app's call in the
     // user's headset). The popup below still shows.
     // Away alone does NOT silence it. See MicInUsePolicy.h.
-    const bool wantSound = (alwaysSound || !windowActive) && m_soundId != "none";
+    // The sound of THIS popup: a chat message's own (soundForChat), else the Direct sound.
+    const QString sound = soundId.isEmpty() ? m_soundId : soundId;
+    const bool wantSound = (alwaysSound || !windowActive) && sound != QLatin1String("none");
     QString micUser;
     if (wantSound && m_doNotDisturb) {
         qInfo() << "NotificationManager: sound skipped -- status is Do Not Disturb";
     } else if (wantSound && talq::anotherAppUsingMic(&micUser)) {
         qInfo() << "NotificationManager: sound skipped -- mic in use by" << micUser;
     } else if (alwaysSound || !windowActive) {
-        if (m_soundId == "system") {
+        if (sound == QLatin1String("system")) {
             playSystemSound();
-        } else if (m_soundId != "none") {
-            playInternalSound();  // m_wavData holds the selected tone bytes
+        } else if (sound != QLatin1String("none")) {
+            playTone(sound);
         }
     }
 
@@ -550,10 +593,26 @@ void NotificationManager::reapplyTaskbarOverlay()
 
 void NotificationManager::setSoundId(const QString &id)
 {
-    if (m_soundId == id) return;
+    // Every caller is a choice of a sound: the Settings combo, the tray's Sound menu, or settings
+    // sync bringing the one chosen on another device. The marker tells such a choice from the chime
+    // the constructor stores at the first start, which nobody picked: settings sync does not upload a
+    // stored chime without it (SettingsSyncNative.cpp). Written first, before soundIdChanged reaches
+    // settings sync, and also for the sound already in effect, so picking the default counts.
+    QSettings s("TalQ", "TalQ");
+    const bool wasPicked = s.value(QStringLiteral("Notifications/soundPicked"), false).toBool();
+    if (!wasPicked)
+        s.setValue(QStringLiteral("Notifications/soundPicked"), true);
+    if (m_soundId == id) {
+        // The sound is the same, but settings sync now reads a chime that was "never picked" as
+        // picked: a change. Signal it, so settings sync stamps the change with the time of this pick
+        // rather than with whenever a later cycle happens to notice it (which could beat a newer pick
+        // on another device). Only the first time: after that an equal pick changes nothing.
+        if (!wasPicked)
+            emit soundIdChanged();
+        return;
+    }
     m_soundId = id;
     loadSoundForId(m_soundId);
-    QSettings s("TalQ", "TalQ");
     s.beginGroup("Notifications");
     s.setValue("soundId", m_soundId);
     s.endGroup();
@@ -566,7 +625,101 @@ void NotificationManager::playCurrentSound()
     // pick (system would just fire the OS sound; we keep audition to the
     // bundled tones so it's a clear "this is the tone" preview).
     if (m_soundId == "none" || m_soundId == "system") return;
-    playInternalSound();
+    playTone(m_soundId);
+}
+
+void NotificationManager::playSound(const QString &id)
+{
+    // Only a bundled tone is auditioned (as playCurrentSound): playTone finds nothing for none,
+    // system or "same".
+    playTone(id);
+}
+
+void NotificationManager::setGroupSoundId(const QString &id)
+{
+    // Stored as picked, "same" included, so "picked Same as direct messages" stays apart from
+    // "never picked" (spec C14). Not synced in this version, so settings sync is not nudged.
+    if (id.isEmpty() || id == m_groupSoundId)
+        return;
+    m_groupSoundId = id;
+    QSettings s("TalQ", "TalQ");
+    s.setValue(QStringLiteral("Notifications/groupSoundId"), id);
+    emit groupSoundIdChanged();
+}
+
+void NotificationManager::attachChatSounds(const QString &scopeKey)
+{
+    // attachFolders runs again on every login flip: the same account is read once, so a damaged
+    // value is logged once.
+    if (!scopeKey.isEmpty() && scopeKey == m_chatSoundsScope)
+        return;
+    detachChatSounds();
+    const QString key = talq::chatsound::storeKey(scopeKey);
+    if (key.isEmpty())
+        return;
+    m_chatSoundsScope = scopeKey;
+    QSettings s("TalQ", "TalQ");
+    const talq::chatsound::ChatSoundsState st = talq::chatsound::decodeChatSounds(s.value(key).toString());
+    // No token in the log: which chats someone tuned is nobody else's business.
+    if (st.damaged)
+        qWarning() << "NotificationManager: the chat sounds of this account could not be read;"
+                      " read as none, replaced at the next pick";
+    if (st.readOnly)
+        qInfo() << "NotificationManager: the chat sounds were written by a newer TalQ; read-only here";
+    m_chatSounds = st.chats;
+    m_chatSoundsReadOnly = st.readOnly;
+}
+
+void NotificationManager::detachChatSounds()
+{
+    // Memory only: the stored value stays, so the sounds come back at the next sign-in.
+    m_chatSoundsScope.clear();
+    m_chatSounds.clear();
+    m_chatSoundsReadOnly = false;
+}
+
+QString NotificationManager::chatSound(const QString &token) const
+{
+    if (m_chatSoundsReadOnly || token.isEmpty())
+        return QString();
+    return m_chatSounds.value(token);
+}
+
+void NotificationManager::setChatSound(const QString &token, const QString &soundId)
+{
+    const QString key = talq::chatsound::storeKey(m_chatSoundsScope);
+    if (key.isEmpty() || token.isEmpty() || m_chatSoundsReadOnly)
+        return;
+    QSettings s("TalQ", "TalQ");
+    // Read again first: another install of TalQ on this PC shares the value and may have written
+    // since the attach. A damaged value reads as empty and is replaced by this pick.
+    const talq::chatsound::ChatSoundsState now = talq::chatsound::decodeChatSounds(s.value(key).toString());
+    if (now.readOnly) {
+        m_chatSounds.clear();
+        m_chatSoundsReadOnly = true;
+        return;
+    }
+    const QMap<QString, QString> next = talq::chatsound::withChatSound(now.chats, token, soundId);
+    const QString value = talq::chatsound::encodeChatSounds(next);
+    if (value.isEmpty())
+        s.remove(key);           // no chat has a sound: no value at all
+    else
+        s.setValue(key, value);
+    m_chatSounds = next;
+}
+
+QString NotificationManager::soundForChat(const QString &token, int chatType, bool direct) const
+{
+    return talq::chatsound::resolveChatSound(direct, m_soundId, m_groupSoundId, chatType,
+                                             chatSound(token), knownSoundIds());
+}
+
+QString NotificationManager::defaultSoundForChat(int chatType) const
+{
+    // The same rule with no sound of the chat's own, for the chat's own kind: the menu's name for
+    // "Default" and what a message plays can never disagree.
+    return talq::chatsound::resolveChatSound(talq::chatsound::isOneToOneChat(chatType), m_soundId,
+                                             m_groupSoundId, chatType, QString(), knownSoundIds());
 }
 
 void NotificationManager::setCountMutedChats(bool v)

@@ -26,6 +26,10 @@ struct NewUnreadInfo {
     // later plain messages, so only the flip means "a new mention".
     bool unreadMention = false;
     bool newUnreadMention = false;
+    // Talk's unreadMentionDirect (a mention by name or an answer to us, not @all) turned on since
+    // the previous look: such a message plays the Direct sound (core/ChatSoundLogic.h).
+    bool newUnreadMentionDirect = false;
+    int type = 0;                     // Conversation::Type, judged on the fresh room (the sound's kind)
     int unreadMessages = 0;           // RAW counts (what the server says), not the shown ones
     int previousUnread = 0;
     int lastMessageId = 0;

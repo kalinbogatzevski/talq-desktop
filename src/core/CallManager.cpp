@@ -12,6 +12,7 @@
 #include "core/Diagnostics.h"
 #include "core/TalqLog.h"
 #include "core/WasapiDucking.h"
+#include "core/AudioDeviceLog.h"   // describeCaptureEndpoint(): no ring pre-build on a Bluetooth mic
 #include "core/DebugMonitor.h"   // readProcessMemoryMB() for the host-protection watchdog
 #include "core/TurnList.h"       // TURN relay plan: host order by probe RTT
 #include "ui/ShareOverlay.h"
@@ -33,6 +34,7 @@
 #include <QSet>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -279,10 +281,46 @@ void CallManager::onPeerBusy(const QString &peerName)
     // #80 -- the peer we're ringing is on another call; their TalQ auto-replied
     // with the busy marker. Only act while we're still placing/ringing out.
     if (m_state != Outgoing && m_state != Connecting) return;
+    // #183 -- remembered per room: only a ring-out whose callee said busy may give
+    // way to a call that callee then rings us into (talq::calleeToldUsBusy).
+    if (m_state == Outgoing && !m_callToken.isEmpty()) {
+        m_calleeBusyToken = m_callToken;
+        m_calleeBusyAt.start();
+    }
     const QString who = peerName.isEmpty() ? m_remotePeerName : peerName;
     qInfo() << "CallManager: peer" << who << "is on another call (busy) — busy tone + popup";
     playBusyTone();
     emit peerBusy(who);
+    // A group call that rang before this reply reached us may be that person adding us:
+    // it is held a few seconds for exactly this (second review, 2026-12-07).
+    if (m_state == Outgoing)
+        recheckHeldCalleeRing();
+}
+
+bool CallManager::calleeSaidBusyNow() const
+{
+    return talq::calleeToldUsBusy(
+        !m_callToken.isEmpty() && m_calleeBusyToken == m_callToken && m_calleeBusyAt.isValid(),
+        m_calleeBusyAt.isValid() ? m_calleeBusyAt.elapsed() : -1);
+}
+
+void CallManager::recheckHeldCalleeRing()
+{
+    // See talq::kHeldCalleeRingMs. Its read (or a check) still running decides it: that
+    // answer sees this reply too (calleeSaidBusyNow).
+    if (m_heldCalleeRing.token.isEmpty() || m_heldCalleeRing.token == m_ringOutCheckToken) return;
+    const HeldCalleeRing held = m_heldCalleeRing;
+    m_heldCalleeRing = HeldCalleeRing();   // checked once, or dropped
+    const bool sameRingOut = m_state == Outgoing && m_callGen == held.ringOutGen
+                             && m_callToken == held.ringOutToken;
+    if (!talq::heldCalleeRingCounts(sameRingOut, held.since.isValid() ? held.since.elapsed() : -1)) {
+        qInfo() << "CallManager: the call held from" << held.token
+                << "is no longer held (too old, or our ring-out changed) -- it stays a second call";
+        return;
+    }
+    qInfo() << "CallManager: the person we ring in" << held.ringOutToken << "said busy after the call in"
+            << held.token << "rang -- asking whether they are in it (add to call, #183)";
+    checkRingFromCallee(held.callerName, held.token, held.callFlag, held.peerSessionId, held.notified);
 }
 
 void CallManager::addPeerToActiveCall(const QString &callerToken, const QString &callerName)
@@ -292,13 +330,19 @@ void CallManager::addPeerToActiveCall(const QString &callerToken, const QString 
         return;
     }
     if (callerToken.isEmpty() || callerToken == m_callToken || !m_api) return;
-    const bool withVideo = m_withVideo;
     const QString selfUser = m_signaling ? m_signaling->userId() : QString();
+    // #183 -- the call this click was made in. The lookup below is a round trip,
+    // and the call may end (or another one start) before it answers.
+    const int gen = m_callGen;
     qInfo() << "CallManager: add-to-call — resolving caller from" << callerToken
             << "(active call 1:1=" << isOneToOneCall() << ")";
     // Resolve the caller's userId from their (1:1) conversation, then branch.
     m_api->fetchParticipants(callerToken, this,
-        [this, callerName, withVideo, selfUser](bool ok, const QJsonArray &parts, const QString &) {
+        [this, callerName, selfUser, gen](bool ok, const QJsonArray &parts, const QString &) {
+        if (gen != m_callGen || m_state == Idle) {
+            emit addToCallResult(false, tr("The call ended before %1 could be added.").arg(callerName));
+            return;
+        }
         if (!ok) { emit addToCallResult(false, tr("Couldn't reach %1.").arg(callerName)); return; }
         QString callerUserId;
         for (const QJsonValue &v : parts) {
@@ -311,7 +355,7 @@ void CallManager::addPeerToActiveCall(const QString &callerToken, const QString 
         if (!isOneToOneCall())
             addAndRingIntoCall(m_callToken, callerUserId, callerName);
         else
-            promoteOneToOneToGroup(callerUserId, callerName, withVideo);
+            promoteOneToOneToGroup(callerUserId, callerName);
     });
 }
 
@@ -340,33 +384,88 @@ void CallManager::addAndRingIntoCall(const QString &token, const QString &userId
     });
 }
 
-void CallManager::promoteOneToOneToGroup(const QString &callerUserId, const QString &callerName, bool withVideo)
+void CallManager::promoteOneToOneToGroup(const QString &callerUserId, const QString &callerName)
 {
+    // #183 -- Talk never adds a third person to a one-to-one conversation, and a
+    // call belongs to its conversation. So "add to call" during a 1:1 makes a NEW
+    // group conversation with both others, and we MOVE into a new call there:
+    // leave the 1:1 call, start the group call, and Talk rings the other two when
+    // our join starts it. It used to call startCall() while still in the 1:1,
+    // which returns at once unless Idle, so nobody joined the group call and
+    // nobody was rung, yet the toast said "Started a group call".
     const QString peerUserId = m_remotePeerUserId;
     const QString peerName   = m_remotePeerName;
     if (peerUserId.isEmpty()) { emit addToCallResult(false, tr("Can't turn this call into a group.")); return; }
+    // The 1:1 call this was asked in. Nothing is torn down until the group is
+    // ready, and only if the user is still in this same call by then.
+    const int gen = m_callGen;
+    const QString oneToOneToken = m_callToken;
     const QString groupName = tr("%1, %2").arg(peerName, callerName);
     m_api->createRoom(2 /* group */, groupName, QString(), this,
-        [this, peerUserId, callerUserId, callerName, peerName, withVideo](bool ok, const QString &newToken, const QString &) {
+        [this, peerUserId, callerUserId, callerName, peerName, gen, oneToOneToken]
+        (bool ok, const QString &newToken, const QString &) {
         if (!ok || newToken.isEmpty()) { emit addToCallResult(false, tr("Couldn't create the group call.")); return; }
-        // Add both others to the new group.
-        m_api->addRoomParticipant(newToken, peerUserId, this, [](bool, const QString &) {});
-        m_api->addRoomParticipant(newToken, callerUserId, this,
-            [this, newToken, callerName, peerName, withVideo](bool, const QString &) {
-            // Join the new group call ourselves, then ring both others into it.
-            startCall(newToken, withVideo);
-            m_api->fetchParticipants(newToken, this, [this, newToken](bool ok2, const QJsonArray &parts, const QString &) {
-                if (!ok2) return;
-                const QString selfUser = m_signaling ? m_signaling->userId() : QString();
-                for (const QJsonValue &v : parts) {
-                    const QJsonObject p = v.toObject();
-                    if (p.value(QStringLiteral("actorType")).toString() != QLatin1String("users")) continue;
-                    if (p.value(QStringLiteral("actorId")).toString() == selfUser) continue;
-                    const int attendeeId = p.value(QStringLiteral("attendeeId")).toInt();
-                    if (attendeeId >= 0) m_api->ringAttendee(newToken, attendeeId, this, [](bool, const QString &) {});
+        // Both others must be members BEFORE our join starts the call: Talk rings
+        // the members it has at that moment. One after the other, so a failure
+        // leaves us in the 1:1 call instead of in a group call missing someone.
+        m_api->addRoomParticipant(newToken, peerUserId, this,
+            [this, newToken, callerUserId, callerName, peerName, gen, oneToOneToken](bool okPeer, const QString &) {
+            if (!okPeer) {
+                // Kept, never deleted: a failed answer does not prove the person was not added
+                // (Talk may have added them and the answer timed out), and deleting a room
+                // someone has opened is worse than an empty conversation left in the list
+                // (Codex review, 2026-12-07).
+                qInfo() << "CallManager: add-to-call -- adding" << peerName << "failed; the group conversation"
+                        << newToken << "is kept (the add may still have gone through)";
+                emit addToCallResult(false, tr("Couldn't add %1 to the group call.").arg(peerName));
+                return;
+            }
+            m_api->addRoomParticipant(newToken, callerUserId, this,
+                [this, newToken, callerName, peerName, gen, oneToOneToken](bool okCaller, const QString &) {
+                // From here someone besides us is a member and may already have the room open,
+                // written in it or started a call there (an add can stall up to 30 s), and Talk
+                // deletes a room with a call in it without a question (spreed v24.0.4
+                // RoomController::deleteRoom checks only the room type). So a failure from here
+                // on KEEPS the room: a stray conversation costs a click, a deleted one a chat
+                // or a call (code review, 2026-12-07).
+                if (!okCaller) {
+                    qInfo() << "CallManager: add-to-call -- keeping the group conversation" << newToken
+                            << "-- adding the second person failed, but the first is already a member";
+                    emit addToCallResult(false, tr("Couldn't add %1 to the group call.").arg(callerName));
+                    return;
                 }
+                if (gen != m_callGen || m_callToken != oneToOneToken
+                    || (m_state != Active && m_state != Connecting && m_state != Reconnecting)) {
+                    qInfo() << "CallManager: add-to-call -- keeping the group conversation" << newToken
+                            << "-- the call ended while it was made, and both others are already members";
+                    emit addToCallResult(false, tr("The call ended before the group call could start."));
+                    return;
+                }
+                // Carry what the user had on: a muted user must not be heard in
+                // the group call, and the camera stays as it was, not as the 1:1
+                // call started.
+                const bool muted    = m_muted;
+                const bool cameraOn = m_cameraOn;
+                qInfo() << "CallManager: add-to-call -- leaving 1:1" << oneToOneToken
+                        << "for group call" << newToken << "(muted=" << muted
+                        << "camera=" << cameraOn << ")";
+                // The same leave as the hang-up button: the server leave, the
+                // "hangup" hint that ends the call at once on the peer's TalQ (so
+                // it is Idle, not busy, when the group call rings it), and the
+                // phantom re-ring cooldown. Its "Hung up" reason raises no "Call
+                // ended" notice and no tone. The caller being added is still ringing
+                // US in their own 1:1 room; their TalQ ends that ring-out itself when
+                // the group call rings it (checkRingFromCallee).
+                hangUp();
+                if (m_state != Idle) {   // teardown always ends Idle; belt and braces
+                    qInfo() << "CallManager: add-to-call -- keeping the group conversation" << newToken
+                            << "-- the 1:1 call did not end, and both others are already members";
+                    emit addToCallResult(false, tr("Couldn't start the group call."));
+                    return;
+                }
+                startCall(newToken, cameraOn, muted);
+                emit addToCallResult(true, tr("Started a group call with %1 and %2.").arg(peerName, callerName));
             });
-            emit addToCallResult(true, tr("Started a group call with %1 and %2.").arg(peerName, callerName));
         });
     });
 }
@@ -2223,7 +2322,7 @@ void CallManager::setState(CallState newState)
     emit stateChanged();
 }
 
-void CallManager::startCall(const QString &token, bool withVideo)
+void CallManager::startCall(const QString &token, bool withVideo, bool startMuted)
 {
     if (m_state != Idle) return;
     TLOG_CALL("startCall token=" << token << "withVideo=" << withVideo
@@ -2240,8 +2339,12 @@ void CallManager::startCall(const QString &token, bool withVideo)
     m_cameraGraceRetries = 0;      // fresh call: fresh grace-retry budget
     m_micUnavailable = false;      // fresh call: clear any prior mic failure
     emit cameraChanged();
-    m_muted = false;
-    emit muteChanged();   // fresh call: a mute left over from the last call must not linger on the self tile / PiP
+    // A mute left over from the last call must not linger on the self tile / PiP.
+    // startMuted is the one exception: "add to call" (#183) moves the user from a
+    // 1:1 call into a group call, and a muted user must stay muted. Set before
+    // the join below, which advertises the mic state in its call flags.
+    m_muted = startMuted;
+    emit muteChanged();
     m_callDuration = 0;
     // A one-to-one call rings the other person: Outgoing plays the ringback,
     // the stage says "Calling…", and the ring-out ends it as unanswered. A
@@ -2673,7 +2776,7 @@ void CallManager::dropSubscriber(const QString &sessionId)
 static constexpr int kCameraGraceMaxRetries   = 2;
 static constexpr int kCameraGraceRetryDelayMs = 700;
 
-bool CallManager::buildAndStartPublisher()
+bool CallManager::buildAndStartPublisher(bool ringPrebuild)
 {
     // Publisher SID (matches NC Talk: Date.now().toString()). A FRESH sid on
     // every (re)build makes Janus spin a clean publisher session, discarding
@@ -2686,6 +2789,16 @@ bool CallManager::buildAndStartPublisher()
     // HPB reuses the surviving publisher and keeps answering with the original sid.
     m_pubSidGuard.onMinted(pubSid);
 
+    // #130 part 2 -- a hold belongs to the publisher built last. A ring pre-build
+    // holds its offer and candidates from the start (they are queued to this thread,
+    // so none can be sent before this is set).
+    m_ringPrebuild = RingPrebuild{};
+    if (ringPrebuild) {
+        m_ringPrebuild.holding   = true;
+        m_ringPrebuild.pubSid    = pubSid;
+        m_ringPrebuild.builtAtMs = QDateTime::currentMSecsSinceEpoch();
+    }
+
     qDebug() << "CallManager: creating PublishPipeline...";
     m_publishPipeline = new PublishPipeline(this);
     // Carry the user's mute into the NEW pipeline before start() builds the
@@ -2694,24 +2807,39 @@ bool CallManager::buildAndStartPublisher()
     // already exists -- so a mute pressed while ringing/connecting (before the
     // first build) or held across a reconnect rebuild left the mic LIVE while
     // the UI, the call flags and every peer's tile all said muted.
-    m_publishPipeline->setMuted(m_muted);
-    qInfo() << "CallManager: publisher built, muted=" << m_muted;
+    // #130 part 2 -- a ring pre-build is muted until Answer (adoptRingPrebuild): the
+    // microphone is open, but whatever the chain past pub-volume still holds when its
+    // offer goes out is silence, never sound from before the user answered.
+    const bool buildMuted = m_muted || ringPrebuild;
+    m_publishPipeline->setMuted(buildMuted);
+    // #130 part 2 -- a ring pre-build takes no microphone fallback: if the mic it opens
+    // fails, it never tries the system default behind it (never looked at, possibly a
+    // Bluetooth headset; RingPrebuildPolicy.h lists what the look still misses). A build
+    // at Answer keeps every fallback.
+    if (ringPrebuild)
+        m_publishPipeline->setNoMicFallback(true);
+    qInfo() << "CallManager: publisher built, muted=" << buildMuted;
     m_pubStall.reset();   // fresh outbound-RTP baseline for this (re)built publisher
     m_publishPipeline->setBackgroundEngine(m_backgroundEngine);
-    m_localVideoProvider = m_publishPipeline->localVideoProvider();
-    emit localVideoProviderChanged();
+    // #130 part 2 -- while the call rings the self view is the ring preview's (a
+    // video call) and stays so; adoptRingPrebuild hands it over at Answer.
+    if (!ringPrebuild) {
+        m_localVideoProvider = m_publishPipeline->localVideoProvider();
+        emit localVideoProviderChanged();
+    }
 
     connect(m_publishPipeline, &PublishPipeline::localOfferReady,
             this, [this, pubSid](const QString &sdp) {
-        setStatusDetail("Sending offer to MCU");
-        // (SignalingClient already warned if it dropped the offer; don't log "sent".)
-        if (m_signaling->sendOffer(m_signaling->sessionId(), sdp, pubSid)) {
-            qDebug() << "CallManager: sent publish offer to own session, sid=" << pubSid;
-            // #130 -- an offer that left before our join was confirmed (the answer
-            // path's early offer) is the one a "not allowed to publish" refusal
-            // can be about, until its answer comes (onAnswerReceived).
-            m_pubOfferBeforeJoin = !m_joinedCall;
+        // #130 part 2 -- a ring pre-build's offer waits for Answer (releaseHeldPublisher).
+        if (m_ringPrebuild.holding) {
+            m_ringPrebuild.offer = sdp;
+            if (m_ringPrebuild.releaseWanted)
+                releaseHeldPublisher("its offer was created after Answer");
+            else
+                qInfo() << "CallManager: ring pre-build -- offer created, held until the call is answered";
+            return;
         }
+        sendPublishOffer(sdp, pubSid);
     });
 
     // Self-heal: forced-exact camera caps mfvideosrc can't deliver → no frames;
@@ -2729,11 +2857,19 @@ bool CallManager::buildAndStartPublisher()
 
     connect(m_publishPipeline, &PublishPipeline::iceCandidateReady,
             this, [this, pubSid](const QString &candidate, int mline, const QString &mid) {
+        if (m_ringPrebuild.holding) {   // #130 part 2: held with the offer until Answer
+            m_ringPrebuild.candidates.append(RingPrebuild::HeldCandidate{candidate, mline, mid});
+            return;
+        }
         m_signaling->sendCandidate(m_signaling->sessionId(), makeCandidateJson(candidate, mline, mid), pubSid);
     });
 
     connect(m_publishPipeline, &PublishPipeline::iceGatheringComplete,
             this, [this, pubSid]() {
+        if (m_ringPrebuild.holding) {   // #130 part 2: sent after the held candidates
+            m_ringPrebuild.endOfCandidates = true;
+            return;
+        }
         m_signaling->sendEndOfCandidates(m_signaling->sessionId(), pubSid);
     });
 
@@ -2811,6 +2947,12 @@ bool CallManager::buildAndStartPublisher()
 
     connect(m_publishPipeline, &PublishPipeline::error, this, [this](const QString &msg) {
         qWarning() << "CallManager: publish pipeline error:" << msg;
+        // #130 part 2 -- a publisher built while the call rings is a head start, not
+        // the call: its failure never ends the ring. Answer builds as before.
+        if (m_state == Incoming) {
+            failRingPrebuild("ring pre-build: its pipeline failed; Answer builds it again");
+            return;
+        }
         teardown(msg);
     });
 
@@ -2826,6 +2968,12 @@ bool CallManager::buildAndStartPublisher()
         qWarning() << "CallManager: persisted video-encoder latch — avoidNvenc="
                    << talqAvoidNvenc().load()
                    << "forceSoftware=" << talqForceSoftwareVideo().load();
+        // #130 part 2 -- a ring pre-build holding the dead encoder is not carried into
+        // the call: Answer builds afresh, on the latch.
+        if (m_state == Incoming) {
+            failRingPrebuild("ring pre-build: its hardware video encoder gave out; Answer builds it again");
+            return;
+        }
         // B3 — the HW encoder gave out MID-CALL. The latch now forces software,
         // but the LIVE publisher still holds the dead HW encoders and a camera
         // re-toggle reuses them; only a fresh start() picks up the latch. So
@@ -2840,12 +2988,12 @@ bool CallManager::buildAndStartPublisher()
     });
 
     connect(m_publishPipeline, &PublishPipeline::softwareVideoEncoderUsed, this, [this]() {
-        // 0.52.5 — persistent sender-visible chip (no working HW encoder → 480p).
-        setVideoQualityNotice(tr("Sending a single lower-resolution video stream to keep this device responsive."));
-        if (m_softwareEncoderNotified) return;   // toast: once per call (publisher can rebuild)
-        m_softwareEncoderNotified = true;
-        qInfo() << "CallManager: camera on SOFTWARE video encoder — notifying user";
-        emit softwareVideoEncoderNotice();
+        // #130 part 2 -- not over the ring window: said at Answer (adoptRingPrebuild).
+        if (m_state == Incoming) {
+            m_ringPrebuild.softwareEncoderNotice = true;
+            return;
+        }
+        noteSoftwareVideoEncoder();
     });
 
     // 0.52.5 — the publisher pinned the send at the capability floor under load
@@ -2938,6 +3086,14 @@ bool CallManager::buildAndStartPublisher()
 
     connect(m_publishPipeline, &PublishPipeline::audioError, this, [this](const QString &reason) {
         qWarning() << "CallManager: microphone error:" << reason;
+        // #130 part 2 -- a ring pre-build whose microphone did not open (it fell back to
+        // the silent source) is dropped, not carried: Answer builds again and retries
+        // the microphone from scratch. Nothing is flagged on the ring window, and the
+        // caller is told nothing about our audio before we answer.
+        if (m_state == Incoming) {
+            failRingPrebuild("ring pre-build: the microphone did not open; Answer builds it again");
+            return;
+        }
         // Non-fatal (mirrors cameraError): the publisher already fell back to a
         // SILENT source so the call connected — a mic that won't open must
         // never drop the whole call. Flag it so the surface shows a loud
@@ -3011,7 +3167,7 @@ bool CallManager::buildAndStartPublisher()
     m_liveMicId = m_deviceManager ? m_deviceManager->selectedInputDeviceId() : QString();
     m_micNeedsRebuild = false;   // this build runs the selected -> default -> silent chain itself
     m_liveCameraKey = selectedCameraKey();
-    m_liveCameraOpened = m_cameraOn;
+    m_liveCameraOpened = m_cameraOn && !ringPrebuild;   // #130 part 2: a ring build opens no camera
     if (!m_publishPipeline->start(m_stunServer, effectiveTurnServers(),
         m_liveMicId, m_withVideo, videoDeviceIndex(), preferHd1080())) {
         qWarning() << "CallManager: failed to start publish pipeline";
@@ -3041,13 +3197,16 @@ bool CallManager::buildAndStartPublisher()
     // no else-clear here (this notice string is shared with other conditions,
     // e.g. the receive-side "High load" notice; existing teardown clears
     // handle removal).
-    if (m_publishPipeline && m_publishPipeline->isSingleStream())
+    // (#130 part 2: a ring pre-build says it at Answer, not over the ring window.)
+    if (!ringPrebuild && m_publishPipeline && m_publishPipeline->isSingleStream())
         setVideoQualityNotice(tr("Sending a single lower-resolution video stream to keep this device responsive."));
     m_glibTimer.start(20);
 
     // Camera comes up immediately for a video call (mfvideosrc starts async, so
     // this doesn't block); isCameraOn() prevents a double-enable.
-    if (m_cameraOn && m_publishPipeline && !m_publishPipeline->isCameraOn()) {
+    // #130 part 2: never in a ring pre-build -- the ring preview holds the camera
+    // (Media Foundation opens it once) and m_cameraOn is still the last call's.
+    if (!ringPrebuild && m_cameraOn && m_publishPipeline && !m_publishPipeline->isCameraOn()) {
         qDebug() << "CallManager: enabling camera immediately (video call)";
         m_publishPipeline->enableCamera(videoDeviceIndex(), preferHd1080());
         m_localVideoProvider = m_publishPipeline->localVideoProvider();
@@ -3055,8 +3214,9 @@ bool CallManager::buildAndStartPublisher()
     }
     // 0.51.x: arm the dynamic load controller for this call (rebuildPublisherAndReoffer
     // also lands here, so the controller restarts on a publisher reconnect — fine,
-    // it just re-ramps from level 0).
-    startLoadController();
+    // it just re-ramps from level 0). #130 part 2: a ring pre-build arms it at Answer.
+    if (!ringPrebuild)
+        startLoadController();
 
     // 0.51.x AEC: on a publisher REBUILD (rebuildPublisherAndReoffer also calls
     // this) the fresh pipeline has a new far-end mixer with NO peers — re-point
@@ -3262,6 +3422,215 @@ void CallManager::maybeReplyBusy(const QString &callerName, const QString &token
         emit busyAutoReply(token, tr("\xF0\x9F\x93\x9E On another call right now — I'll get back to you."));
 }
 
+void CallManager::checkRingFromCallee(const QString &callerName, const QString &token, int callFlag,
+                                      const QString &peerSessionId, bool noticeGiven)
+{
+    // See talq::ringDuringRingOutNeedsCheck. The conversation poll reports a call start
+    // once, so this answer decides whether this call ever rings here. A held ring
+    // (recheckHeldCalleeRing) had its busy notice already: maybeReplyBusy remembers only
+    // the last room, so a notice for another room in between would let it show twice.
+    if (token == m_ringOutCheckToken) return;   // this room's check is already running
+    if (!m_api) { if (!noticeGiven) maybeReplyBusy(callerName, token); return; }
+    m_ringOutCheckToken = token;
+    const int checkGen = ++m_ringOutCheckGen;
+    // This check decides a ring held for a late busy reply: it is not held any longer.
+    if (m_heldCalleeRing.token == token) m_heldCalleeRing = HeldCalleeRing();
+    const int gen = m_callGen;
+    const QString ringOutToken = m_callToken;
+    qInfo() << "CallManager: a call rings in" << token << "while we ring out in" << ringOutToken
+            << "-- is the person we are calling in it? (add to call, #183)";
+    // GET call/{token}: the sessions in that call (spreed getPeersForCall), the same
+    // read the ring's own pre-check uses. A plain SELECT, no backend notification.
+    m_api->getArray("apps/spreed/api/v4/call/" + token,
+        [this, checkGen, gen, ringOutToken, callerName, token, callFlag, peerSessionId, noticeGiven]
+        (bool ok, const QJsonArray &rows, int) {
+            if (m_ringOutCheckGen == checkGen) m_ringOutCheckToken.clear();
+            // The person we ring is the user whose 1:1 room is the one we ring out in.
+            const QString selfUser = m_signaling ? m_signaling->userId() : QString();
+            bool calleeInThatCall = false;
+            bool someoneElseInThatCall = false;   // anyone but our own user: the call is running
+            if (ok) {
+                for (const auto &v : rows) {
+                    const QJsonObject row = v.toObject();
+                    const bool isUser = row["actorType"].toString() == QLatin1String("users");
+                    const QString uid = row["actorId"].toString();
+                    if (isUser && (uid.isEmpty() || uid == selfUser)) continue;
+                    someoneElseInThatCall = true;
+                    if (isUser && m_conversations && m_conversations->oneToOneTokenForUserId(uid) == ringOutToken) {
+                        calleeInThatCall = true;
+                        break;
+                    }
+                }
+            }
+            const bool sameRingOut = m_state == Outgoing && m_callGen == gen && m_callToken == ringOutToken;
+            const bool gaveWay = talq::ringOutGivesWay(ok, sameRingOut, calleeInThatCall, m_doNotDisturb);
+            if (gaveWay) {
+                qInfo() << "CallManager: the person we are calling said busy and is in the call ringing in"
+                        << token << "(they added us) -- ending our ring-out so that call rings";
+                // The hang-up button's path: the server leave of our 1:1 call, no
+                // "Call ended" notice, no tone. The busy tone and "is on another call"
+                // popup came before, and the ring that follows says who added us.
+                hangUp();
+            }
+            if (m_state == Idle) {
+                if (gaveWay) {
+                    // The answer that just came shows the person we rang in that call.
+                    detectIncomingCall(callerName, token, callFlag, peerSessionId);
+                    return;
+                }
+                // Our ring-out ended by itself while we asked. The answer can be as old
+                // as the request's timeout: ring only when it showed someone in that call
+                // and the caller is still there (as the Do Not Disturb replay checks);
+                // otherwise the notice a second call gets, as before.
+                if (!(ok && someoneElseInThatCall)) {
+                    qInfo() << "CallManager: our ring-out ended while we asked about" << token
+                            << "and that call was not seen running -- not ringing";
+                    if (!noticeGiven) maybeReplyBusy(callerName, token);
+                    return;
+                }
+                if (!callerStillInCall(token, peerSessionId)) {
+                    qInfo() << "CallManager: caller left while we asked about" << token << "-- not ringing";
+                    return;
+                }
+                detectIncomingCall(callerName, token, callFlag, peerSessionId);
+                return;
+            }
+            if (!noticeGiven) maybeReplyBusy(callerName, token);
+        });
+}
+
+void CallManager::readCalleeBusyReply(const QString &callerName, const QString &token, int callFlag,
+                                      const QString &peerSessionId)
+{
+    // See talq::ringDuringRingOutReadsBusyReply. The window sees the "talq/busy" reply only
+    // in the chat it shows, and the ring can be read before it; the conversation poll
+    // reports this call start once, so every way out of here decides about the ring: the
+    // check, or the busy notice (at the read's answer or after kBusyReplyReadMaxWaitMs,
+    // whichever comes first) with the ring held for a reply that comes later.
+    if (token == m_ringOutCheckToken) return;   // this room's read or check is already running
+    if (!m_api) { maybeReplyBusy(callerName, token); return; }
+    m_ringOutCheckToken = token;
+    const int readGen = ++m_ringOutCheckGen;
+    const int gen = m_callGen;
+    const QString ringOutToken = m_callToken;
+    // Held from when it rang (talq::kHeldCalleeRingMs). One slot: a ring from yet another
+    // room takes it over (the earlier one still gets its notice). A re-detection of the
+    // same call keeps the first time, so the hold never runs longer than that.
+    if (!(m_heldCalleeRing.token == token && m_heldCalleeRing.ringOutGen == gen
+          && m_heldCalleeRing.ringOutToken == ringOutToken)) {
+        m_heldCalleeRing = HeldCalleeRing();
+        m_heldCalleeRing.callerName    = callerName;
+        m_heldCalleeRing.token         = token;
+        m_heldCalleeRing.peerSessionId = peerSessionId;
+        m_heldCalleeRing.callFlag      = callFlag;
+        m_heldCalleeRing.ringOutGen    = gen;
+        m_heldCalleeRing.ringOutToken  = ringOutToken;
+        m_heldCalleeRing.since.start();
+    }
+    qInfo() << "CallManager: a call rings in" << token << "while we ring out in" << ringOutToken
+            << "-- reading that room for a busy reply not seen yet (add to call, #183)";
+    // Whichever comes first, the answer or the cap, decides; the other then does only what
+    // is left (no second notice; a check only for a busy reply found after all).
+    struct ReadOutcome { bool answered = false; bool capped = false; bool cappedNotice = false; };
+    const auto outcome = std::make_shared<ReadOutcome>();
+    // Second review, 2026-12-07: most group calls that ring now have nothing to do with
+    // "add to call", and their busy notice must not wait on a stalled request.
+    QTimer::singleShot(talq::kBusyReplyReadMaxWaitMs, this,
+        [this, outcome, readGen, callerName, token, callFlag, peerSessionId]() {
+            if (outcome->answered) return;
+            outcome->capped = true;
+            // Give the room up: a busy reply from now on can start the check
+            // (recheckHeldCalleeRing), and the late answer leaves that check's token alone.
+            if (m_ringOutCheckGen == readGen) m_ringOutCheckToken.clear();
+            if (m_state == Idle) {
+                // Our ring-out ended while we read: what the answer would do, without waiting
+                // for it (the check's Idle branch rings that call if it still runs with the
+                // caller in it, else the busy notice).
+                checkRingFromCallee(callerName, token, callFlag, peerSessionId);
+                return;
+            }
+            qInfo() << "CallManager: no answer yet from the room we ring out in -- the call ringing in"
+                    << token << "gets the busy notice now and stays held"
+                    << talq::kHeldCalleeRingMs / 1000 << "s for a busy reply";
+            if (m_heldCalleeRing.token == token) m_heldCalleeRing.notified = true;
+            outcome->cappedNotice = true;
+            maybeReplyBusy(callerName, token);
+            // A reply the window showed while we read (onPeerBusy found the room taken).
+            if (calleeSaidBusyNow()) recheckHeldCalleeRing();
+        });
+    // The newest messages, never marking the room read (fetchLatestMessages). The reply
+    // is among the last few: only the rows of our ring-out and a redial come after it.
+    m_api->fetchLatestMessages(ringOutToken, 20,
+        [this, outcome, readGen, gen, ringOutToken, callerName, token, callFlag, peerSessionId]
+        (bool ok, const QJsonArray &page, int) {
+            outcome->answered = true;
+            // Cleared BEFORE handing on: checkRingFromCallee returns at once while it is set.
+            // Only while this read still holds it (the cap may have given it up to a check).
+            if (m_ringOutCheckGen == readGen) m_ringOutCheckToken.clear();
+            const QString selfUser = m_signaling ? m_signaling->userId() : QString();
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            bool replied = false;
+            if (ok && !selfUser.isEmpty()) {
+                for (const auto &v : page) {
+                    const QJsonObject m = v.toObject();
+                    if (m.value(QLatin1String("referenceId")).toString() != QLatin1String("talq/busy"))
+                        continue;
+                    // Only the other person's: our own busy reply to them (they rang us while
+                    // we were in a call) carries the same marker in the same room.
+                    if (m.value(QLatin1String("actorType")).toString() != QLatin1String("users"))
+                        continue;
+                    const QString uid = m.value(QLatin1String("actorId")).toString();
+                    if (uid.isEmpty() || uid == selfUser) continue;
+                    const qint64 sentMs = m.value(QLatin1String("timestamp")).toInteger() * 1000;
+                    if (talq::calleeToldUsBusy(true, talq::calleeBusyReplyAgeMs(nowMs, sentMs))) {
+                        replied = true;
+                        break;
+                    }
+                }
+            }
+            const bool sameRingOut = m_state == Outgoing && m_callGen == gen && m_callToken == ringOutToken;
+            // A reply the window showed while we read counts too (onPeerBusy found the room taken).
+            if (sameRingOut && calleeSaidBusyNow()) replied = true;
+            if (outcome->capped) {
+                // The cap gave this call its busy notice (or, Idle, its check) already. A reply
+                // found after all still lets a held call ring (once: the hold is used up).
+                if (sameRingOut && replied) {
+                    qInfo() << "CallManager: the late read of" << ringOutToken
+                            << "found the busy reply of the person we ring";
+                    recheckHeldCalleeRing();
+                } else if (outcome->cappedNotice && m_state == Idle && m_heldCalleeRing.token == token) {
+                    // Only while this ring is still held: a busy reply that came meanwhile has
+                    // already decided it (recheckHeldCalleeRing clears the hold), and a declined
+                    // ring must not ring a second time (Codex review, 2026-12-07).
+                    // The cap gave the notice while we still rang out; our ring-out has ended
+                    // since. The check rings that call if it still runs with the caller in it,
+                    // with no second notice. Known limit: when the caller has left that call but
+                    // others are still in it, the check cannot always tell and may ring for it.
+                    checkRingFromCallee(callerName, token, callFlag, peerSessionId, /*noticeGiven=*/true);
+                }
+                return;
+            }
+            if (sameRingOut && replied) {
+                qInfo() << "CallManager: found the busy reply of the person we ring in" << ringOutToken
+                        << "-- asking whether they are in the call ringing in" << token;
+                checkRingFromCallee(callerName, token, callFlag, peerSessionId);
+                return;
+            }
+            if (m_state == Idle) {
+                // Our ring-out ended while we read: the check rings that call if it still
+                // runs with the caller in it (its Idle branch), else the busy notice.
+                checkRingFromCallee(callerName, token, callFlag, peerSessionId);
+                return;
+            }
+            qInfo() << "CallManager:" << (ok ? "no recent busy reply from the person we ring in"
+                                             : "could not read")
+                    << ringOutToken << "-- the call ringing in" << token << "stays a second call, held"
+                    << talq::kHeldCalleeRingMs / 1000 << "s for a busy reply that comes later";
+            if (m_heldCalleeRing.token == token) m_heldCalleeRing.notified = true;
+            maybeReplyBusy(callerName, token);
+        });
+}
+
 void CallManager::onIncomingCallDetected(const QString &callerName, const QString &token, int callFlag)
 {
     detectIncomingCall(callerName, token, callFlag, QString());
@@ -3271,6 +3640,34 @@ void CallManager::detectIncomingCall(const QString &callerName, const QString &t
                                      const QString &peerSessionId)
 {
     if (m_state != Idle) {
+        // #130 part 2 -- another call while this one rings: the first ring carries on,
+        // but the microphone its pre-build holds is let go (Answer then builds as
+        // before). A re-detection of the ringing call itself is not a second call.
+        if (talq::secondCallDropsRingPrebuild(m_state == Incoming, token.isEmpty(), token == m_callToken)) {
+            // Blocked also when nothing is built yet (warm-up or the STUN/TURN fetch
+            // still pending): the scheduled poll must not open the microphone later.
+            m_ringPrebuildBlocked = true;
+            if (m_publishPipeline)
+                dropPublisher("ring pre-build: a second call is ringing in");
+        }
+        // #183 -- while we ring someone who told us they are busy, a ring from a group
+        // room may be that person adding us to their call: ask before treating it as a
+        // second call.
+        const bool calleeSaidBusy = calleeSaidBusyNow();
+        const bool noOtherRoom = token.isEmpty() || token == m_callToken;
+        const bool otherIsOneToOne = m_conversations && m_conversations->conversationTypeForToken(token) == 1;
+        if (talq::ringDuringRingOutNeedsCheck(m_state == Outgoing, calleeSaidBusy, noOtherRoom, otherIsOneToOne)) {
+            checkRingFromCallee(callerName, token, callFlag, peerSessionId);
+            return;
+        }
+        // Their busy reply may be on the server and not seen here yet: read it first.
+        if (talq::ringDuringRingOutReadsBusyReply(
+                m_state == Outgoing,
+                m_conversations && m_conversations->conversationTypeForToken(m_callToken) == 1,
+                calleeSaidBusy, noOtherRoom, otherIsOneToOne)) {
+            readCalleeBusyReply(callerName, token, callFlag, peerSessionId);
+            return;
+        }
         maybeReplyBusy(callerName, token);
         return;
     }
@@ -3542,6 +3939,17 @@ void CallManager::ringIncomingCall(const QString &callerName, const QString &tok
     // room is invisible to the HPB maps (talq::planRingEvidence).
     if (restCheckAtRingStart)
         checkRingAnsweredElsewhere("REST call list at ring start");
+    // #130 part 2 -- build the publisher (microphone only) while it rings, once the
+    // ring window is up and this ring's own STUN/TURN list has landed
+    // (maybeStartRingPrebuild). The fetch is this ring's: the list is per call so that
+    // changed servers or credentials are picked up (CallJoinPolicy.h).
+    ++m_ringSerial;
+    m_ringPrebuildBlocked = false;
+    if (m_state == Incoming && ringPrebuildEnabled()) {
+        refreshIceServers(true, "ring pre-build");
+        probeRingCaptureEndpoint();
+        scheduleRingPrebuild(talq::kRingPrebuildSettleMs);
+    }
 }
 
 // Review LC-1 — register the ringing call's peers the moment the ring starts.
@@ -3823,9 +4231,20 @@ void CallManager::acceptCall(bool withVideo) {
     // (set state NULL waits for state-change) guarantees the device is
     // free by the time we return here.
     stopIncomingCameraPreview();
+    qInfo() << "CallManager: answering (video=" << withVideo << ")";
+    // #130 part 2 -- the publisher built while the call rang: carried into this call
+    // (adoptRingPrebuild below, once the room join is on its way; its held offer goes
+    // out with the join) or dropped, and then the answer path builds one as before.
+    const bool carryPrebuild = judgeRingPrebuildAtAnswer();
+    const int ringGen = m_callGen;
     m_withVideo = withVideo; m_cameraOn = withVideo; m_muted = false; m_callDuration = 0;
     m_callJoinAttempts = 0;
     resetCallJoinState(/*outgoing*/false);
+    // #130 part 2 -- a STUN/TURN fetch this ring started that is still on its way is
+    // this call's (seconds old). Credit it, or the answer path's early offer would
+    // wait for a fetch of its own, which cannot start while this one is in flight.
+    if (m_iceFetchInFlight && m_iceFetchStartGen == ringGen)
+        m_iceFetchStartGen = m_callGen;
     m_peerGraceActive = false; m_peerGraceTimer.stop();   // #bug3 -- fresh call, no stale grace
     m_cameraUnavailable = false;   // fresh call: clear any prior failure
     m_cameraGraceRetries = 0;      // fresh call: fresh grace-retry budget
@@ -3858,6 +4277,9 @@ void CallManager::acceptCall(bool withVideo) {
         if (m_state != Incoming && m_state != Connecting) return;
         joinCallOnServer(withVideo);
     });
+    // After the room join is on its way: turning the camera on can hold this thread.
+    if (carryPrebuild && m_state == Connecting)
+        adoptRingPrebuild();
 }
 
 void CallManager::declineCall()
@@ -3870,6 +4292,10 @@ void CallManager::declineCall()
 
     qDebug() << "CallManager: declining call for token" << m_callToken;
     stopIncomingCameraPreview();   // #13: release the camera
+    // #130 part 2 -- and the microphone, now: teardown runs only after the room
+    // leave below has made its round trip.
+    m_ringPrebuildBlocked = true;
+    dropPublisher("ring pre-build: the call was declined");
     setState(Ending);
 
     if (m_joinedCall) {
@@ -3958,6 +4384,8 @@ void CallManager::onPeerHungUp(const QString &sessionId)
 
 void CallManager::toggleMute() {
     m_muted = !m_muted;
+    qInfo().noquote() << "[MICMUTE]" << QDateTime::currentDateTime().toString(Qt::ISODateWithMs)
+                      << (m_muted ? "muted" : "unmuted");
     if (m_publishPipeline) m_publishPipeline->setMuted(m_muted);
     emit muteChanged();
 
@@ -6237,6 +6665,13 @@ void CallManager::maybeStartPublisherEarly()
                          && m_signaling->currentRoom() == m_callToken
                          && m_signaling->roomJoinAcked()
                          && !m_signaling->sessionId().isEmpty();
+    // #130 part 2 -- the publisher was built while the call rang: nothing to build,
+    // its held offer goes out on the gate an early build waits for.
+    if (m_ringPrebuild.holding) {
+        if (talq::shouldReleaseHeldOffer(true, in.answering, in.joinPostSent, in.roomAcked))
+            releaseHeldPublisher("the call join is on its way");
+        return;
+    }
     // A fetch still in flight from an earlier call is credited to this one when it
     // lands (refreshIceServers), so also require that THIS call started it.
     in.iceFetchedNow   = iceServersUsable() && !m_iceCache.fallback
@@ -6269,10 +6704,264 @@ void CallManager::dropPublisher(const char *why)
     m_publishPipeline->stop();
     m_publishPipeline->deleteLater();   // may be one hop from its own callbacks
     m_publishPipeline = nullptr;
-    m_localVideoProvider = nullptr;     // owned by the dying pipeline
-    emit localVideoProviderChanged();
+    // #130 part 2 -- while a video call rings the self view is the ring preview's,
+    // not this pipeline's: leave it on screen.
+    if (!(m_previewProvider && m_localVideoProvider == m_previewProvider)) {
+        m_localVideoProvider = nullptr; // owned by the dying pipeline
+        emit localVideoProviderChanged();
+    }
     m_pubIceConnectedSeen = false;      // that connection is gone with it
     m_pubOfferBeforeJoin = false;
+    m_ringPrebuild = RingPrebuild{};    // whatever it held is never sent
+}
+
+void CallManager::sendPublishOffer(const QString &sdp, const QString &pubSid)
+{
+    setStatusDetail("Sending offer to MCU");
+    // (SignalingClient already warned if it dropped the offer; don't log "sent".)
+    if (m_signaling->sendOffer(m_signaling->sessionId(), sdp, pubSid)) {
+        qDebug() << "CallManager: sent publish offer to own session, sid=" << pubSid;
+        // #130 -- an offer that left before our join was confirmed (the answer
+        // path's early offer, or a ring pre-build's held one) is the one a "not
+        // allowed to publish" refusal can be about, until its answer comes
+        // (onAnswerReceived).
+        m_pubOfferBeforeJoin = !m_joinedCall;
+    }
+}
+
+bool CallManager::ringPrebuildEnabled() const
+{
+    // TALQ_NO_EARLY_OFFER=1 restores the whole old order (#130, both parts);
+    // TALQ_NO_RING_PREBUILD=1 turns off only the build while it rings.
+    return !qEnvironmentVariableIsSet("TALQ_NO_EARLY_OFFER")
+        && !qEnvironmentVariableIsSet("TALQ_NO_RING_PREBUILD");
+}
+
+void CallManager::probeRingCaptureEndpoint()
+{
+    // RingPrebuildPolicy.h, "Never on a Bluetooth microphone". The look is COM work
+    // against the audio service, which can stall while a device arrives or leaves, so
+    // it runs on its own thread (as MediaDeviceManager::refreshAsync); the build waits
+    // for it, and a look that never answers only means no pre-build.
+    const int ring = m_ringSerial;
+    // The harness's tone source (PublishPipeline, TALQ_TEST_AUDIO) opens no device.
+    if (qEnvironmentVariableIsSet("TALQ_TEST_AUDIO")) {
+        m_ringCaptureSerial  = ring;
+        m_ringCaptureAllowed = true;
+        return;
+    }
+    // What buildAndStartPublisher hands to the publisher (m_liveMicId), and the
+    // opt-in comms path's choice of default endpoint (PublishPipeline.cpp).
+    const QByteArray micId = m_deviceManager ? m_deviceManager->selectedInputDeviceId().toUtf8() : QByteArray();
+    const bool comms = qgetenv("TALQ_MIC") == "comms";
+    QPointer<CallManager> guard(this);
+    std::thread([guard, ring, micId, comms]() {
+        const talq::CaptureEndpointInfo info = talq::describeCaptureEndpoint(micId, comms);
+        // qApp is always alive; the QPointer is only read back on the main thread.
+        QMetaObject::invokeMethod(qApp, [guard, ring, micId, info]() {
+            if (!guard || ring != guard->m_ringSerial) return;   // that ring is over
+            talq::RingCaptureFacts facts;
+            facts.found          = info.found;
+            facts.bluetoothBus   = info.bluetoothBus;
+            facts.usbBus         = info.usbBus;
+            facts.containerKnown = info.containerKnown;
+            facts.pcContainer    = info.pcContainer;
+            const talq::RingCapture verdict = talq::classifyRingCapture(facts);
+            guard->m_ringCaptureSerial  = ring;
+            guard->m_ringCaptureAllowed = verdict == talq::RingCapture::Allowed;
+            // What was seen, so one ring's log shows why (bus, container, PC's own or not).
+            const QString mic = QStringLiteral("\"%1\" bus=%2 container=%3%4 device=%5")
+                .arg(info.name.isEmpty() ? QStringLiteral("?") : info.name,
+                     info.bus.isEmpty() ? QStringLiteral("?") : info.bus,
+                     info.container.isEmpty() ? QStringLiteral("?") : info.container,
+                     info.containerKnown ? (info.pcContainer ? QStringLiteral("(this PC)")
+                                                             : QStringLiteral("(another device)"))
+                                         : QString(),
+                     micId.isEmpty() ? QStringLiteral("<default>") : QString::fromUtf8(micId));
+            QString line;
+            switch (verdict) {
+            case talq::RingCapture::Allowed:
+                line = QStringLiteral("microphone %1 is built in, on a jack of this PC, or USB;"
+                                      " it may be opened while the call rings").arg(mic);
+                break;
+            case talq::RingCapture::BluetoothBus:
+                line = QStringLiteral("skipped: the microphone %1 is on a Bluetooth bus; opening it while"
+                                      " the call only rings would switch the headset to its hands-free"
+                                      " profile. Answer opens it.").arg(mic);
+                break;
+            case talq::RingCapture::OtherDevice:
+                line = QStringLiteral("skipped: the microphone %1 belongs to another device but comes"
+                                      " through this PC's own audio adapter, as a Bluetooth headset does"
+                                      " with Bluetooth audio offload (Intel SST); opening it while the call"
+                                      " only rings could switch it to its hands-free profile. Answer opens it.")
+                           .arg(mic);
+                break;
+            case talq::RingCapture::Unidentified:
+                line = info.found
+                    ? QStringLiteral("skipped: could not read the container of the microphone %1."
+                                     " Answer opens it.").arg(mic)
+                    : QStringLiteral("skipped: Windows gave no active microphone for %1."
+                                     " Answer opens it.").arg(mic);
+                break;
+            }
+            qInfo().noquote() << "CallManager: ring pre-build --" << line;
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void CallManager::scheduleRingPrebuild(int delayMs)
+{
+    const int ring = m_ringSerial;
+    QTimer::singleShot(delayMs, this, [this, ring]() {
+        if (ring == m_ringSerial) maybeStartRingPrebuild();
+    });
+}
+
+void CallManager::maybeStartRingPrebuild()
+{
+    talq::RingPrebuildInputs in;
+    in.enabled           = ringPrebuildEnabled();
+    in.ringing           = m_state == Incoming && !m_callToken.isEmpty();
+    in.ringUiShown       = m_userActionReady;
+    in.ringAgeMs         = m_incomingTime.isValid()
+                               ? m_incomingTime.msecsTo(QDateTime::currentDateTime()) : 0;
+    in.warmupDone        = talq::callWarmupFinished();
+    // Fetched for this ring: nothing fetches between a teardown and the next ring,
+    // and a fetch an earlier call started is not this ring's (as for the early offer).
+    in.iceFetchedForRing = iceServersUsable() && !m_iceCache.fallback
+                           && m_iceCache.fetchedForCall == m_callGen
+                           && m_iceFetchStartGen == m_callGen;
+    in.publisherExists   = m_publishPipeline != nullptr;
+    in.blocked           = m_ringPrebuildBlocked;
+    in.captureChecked    = m_ringCaptureSerial == m_ringSerial;
+    in.captureAllowed    = in.captureChecked && m_ringCaptureAllowed;
+    switch (talq::decideRingPrebuild(in)) {
+    case talq::RingPrebuildStep::Never:
+        return;
+    case talq::RingPrebuildStep::Wait:
+        scheduleRingPrebuild(talq::kRingPrebuildPollMs);
+        return;
+    case talq::RingPrebuildStep::Build:
+        break;
+    }
+
+    qInfo() << "CallManager: ring pre-build -- building the publisher (microphone only) while the call rings,"
+            << in.ringAgeMs << "ms into the ring (#130)";
+    QElapsedTimer took;
+    took.start();
+    const bool built = buildAndStartPublisher(/*ringPrebuild*/true);
+    if (!m_publishPipeline) return;   // the ring ended inside the build (teardown took it)
+    // A failure the build reported (its pipeline, or a microphone that did not open:
+    // a pre-build takes no fallback, setNoMicFallback) marked this ring through
+    // failRingPrebuild; drop it now rather than one event-loop turn later.
+    if (!built || m_ringPrebuildBlocked) {
+        m_ringPrebuildBlocked = true;
+        dropPublisher("ring pre-build: the build failed; Answer builds it again");
+        return;
+    }
+    qInfo() << "CallManager: ring pre-build -- publisher ready in" << took.elapsed()
+            << "ms; muted, its offer and ICE candidates held until the call is answered";
+    // Past the age Answer would still carry it (talq::kRingPrebuildMaxAgeMs) it is of
+    // no use: let the microphone go then rather than at the end of the ring.
+    const int ring = m_ringSerial;
+    QPointer<PublishPipeline> pub(m_publishPipeline);
+    // The age counts from the start of the build (builtAtMs), so only what is left of it.
+    const int ageLeftMs = qMax(0, int(talq::kRingPrebuildMaxAgeMs - took.elapsed()));
+    QTimer::singleShot(ageLeftMs + 1, this, [this, ring, pub]() {
+        if (ring != m_ringSerial || m_state != Incoming || !m_ringPrebuild.holding
+            || !pub || pub.data() != m_publishPipeline)
+            return;
+        m_ringPrebuildBlocked = true;
+        dropPublisher("ring pre-build: too old to carry into the call; microphone released, Answer builds");
+    });
+}
+
+void CallManager::failRingPrebuild(const char *why)
+{
+    m_ringPrebuildBlocked = true;   // and never built again for this ring
+    QPointer<PublishPipeline> failed(m_publishPipeline);
+    QTimer::singleShot(0, this, [this, failed, why]() {
+        if (failed && failed.data() == m_publishPipeline && m_state == Incoming)
+            dropPublisher(why);
+    });
+}
+
+bool CallManager::judgeRingPrebuildAtAnswer()
+{
+    if (!m_publishPipeline) return false;   // nothing was built while it rang
+    const qint64 ageMs = QDateTime::currentMSecsSinceEpoch() - m_ringPrebuild.builtAtMs;
+    if (talq::keepRingPrebuildAtAnswer(m_ringPrebuild.holding, ageMs, m_ringPrebuildBlocked)) {
+        qInfo() << "CallManager: ring pre-build -- carried into the answered call (built" << ageMs << "ms ago)";
+        return true;
+    }
+    dropPublisher(m_ringPrebuildBlocked || !m_ringPrebuild.holding
+                      ? "ring pre-build: it failed while the call rang; the answer path builds"
+                      : "ring pre-build: too old at Answer (its ICE candidates may be stale); the answer path builds");
+    return false;
+}
+
+void CallManager::adoptRingPrebuild()
+{
+    if (!m_publishPipeline || !m_ringPrebuild.holding) return;
+    // Built muted and with the camera left out; what acceptCall set for this call
+    // applies now.
+    m_publishPipeline->setMuted(m_muted);
+    m_pubStall.reset();   // fresh outbound-RTP baseline, as a build at Answer has
+    // acceptCall stopped the ring preview: the self view is the publisher's now.
+    m_localVideoProvider = m_publishPipeline->localVideoProvider();
+    if (m_cameraOn) {
+        // The ring preview held the camera (Media Foundation opens it once); it is
+        // free now, and it joins the running publisher as a camera turned on mid-call
+        // does: the video m-line and its encoders exist from the start.
+        m_liveCameraKey = selectedCameraKey();
+        m_liveCameraOpened = true;
+        qInfo() << "CallManager: ring pre-build -- turning the camera on now that the ring preview let it go";
+        m_publishPipeline->enableCamera(videoDeviceIndex(), preferHd1080());
+        m_localVideoProvider = m_publishPipeline->localVideoProvider();
+    } else {
+        // Audio only: the 5 s of black video a fresh publisher starts with ran out
+        // while it rang; give it again, so the wire looks as after a build at Answer.
+        m_publishPipeline->restartDummyGrace();
+    }
+    emit localVideoProviderChanged();
+    // Kept off the ring window by buildAndStartPublisher; said now.
+    if (m_publishPipeline->isSingleStream())
+        setVideoQualityNotice(tr("Sending a single lower-resolution video stream to keep this device responsive."));
+    if (m_ringPrebuild.softwareEncoderNotice)
+        noteSoftwareVideoEncoder();
+    startLoadController();
+}
+
+void CallManager::releaseHeldPublisher(const char *why)
+{
+    if (!m_ringPrebuild.holding || !m_publishPipeline) return;
+    if (m_ringPrebuild.offer.isEmpty()) {
+        // Answered before the offer was created: it goes out the moment it is
+        // (localOfferReady), candidates after it.
+        m_ringPrebuild.releaseWanted = true;
+        qInfo() << "CallManager: ring pre-build -- answered before its offer was created; sending it when it is";
+        return;
+    }
+    const RingPrebuild held = m_ringPrebuild;
+    m_ringPrebuild = RingPrebuild{};   // from here on this publisher signals as any other
+    qInfo() << "CallManager: ring pre-build -- sending the held offer and" << held.candidates.size()
+            << "ICE candidate(s) (" << why << ")";
+    sendPublishOffer(held.offer, held.pubSid);
+    const QString self = m_signaling->sessionId();
+    for (const RingPrebuild::HeldCandidate &c : held.candidates)
+        m_signaling->sendCandidate(self, makeCandidateJson(c.candidate, c.mline, c.mid), held.pubSid);
+    if (held.endOfCandidates)
+        m_signaling->sendEndOfCandidates(self, held.pubSid);
+}
+
+void CallManager::noteSoftwareVideoEncoder()
+{
+    // 0.52.5 — persistent sender-visible chip (no working HW encoder → 480p).
+    setVideoQualityNotice(tr("Sending a single lower-resolution video stream to keep this device responsive."));
+    if (m_softwareEncoderNotified) return;   // toast: once per call (publisher can rebuild)
+    m_softwareEncoderNotified = true;
+    qInfo() << "CallManager: camera on SOFTWARE video encoder — notifying user";
+    emit softwareVideoEncoderNotice();
 }
 
 bool CallManager::iceServersUsable() const
@@ -6433,8 +7122,12 @@ void CallManager::startCallMedia()
     // running mic/camera pipeline. (rebuildPublisherAndReoffer no longer builds
     // before media start; this guards any other path.)
     if (m_publishPipeline) {
-        // #130: expected for an answered call (built while its join was on its way).
+        // #130: expected for an answered call (built while its join was on its way,
+        // or while it rang).
         qInfo() << "CallManager: startCallMedia found a publisher already built -- keeping it";
+        // #130 part 2 -- the join is confirmed, so the room is too: a ring pre-build
+        // still holding its offer sends it now (a no-op once sent).
+        releaseHeldPublisher("the call join is confirmed");
     } else if (!buildAndStartPublisher()) {
         teardown("Failed to start audio pipeline");
         return;
@@ -6824,6 +7517,10 @@ void CallManager::stopAllPipelines()
         m_publishPipeline->deleteLater();
         m_publishPipeline = nullptr;
     }
+    // #130 part 2 -- a ring that ends without Answer (missed, cancelled by the caller,
+    // answered on another device, declined) lands here: what its pre-build held is
+    // never sent, and its microphone closed with the pipeline above.
+    m_ringPrebuild = RingPrebuild{};
     // The pipeline is gone, so no sid is live and none is "replaced": per-call
     // state. (stopAllPipelines runs only from teardown(), which every call end
     // goes through.)
@@ -6959,6 +7656,10 @@ void CallManager::teardown(const QString &reason)
     //    was sent, after this leave: check the call list once that hold is over.
     const talq::CallEndPlan endPlan =
         talq::planCallEnd(m_joinPosts, m_joinedCall, QDateTime::currentMSecsSinceEpoch());
+    // #130 part 2 -- a ring that ends without Answer (missed, cancelled by the caller,
+    // answered on another device) takes its pre-build with it here.
+    if (m_ringPrebuild.holding)
+        qInfo() << "CallManager: ring pre-build -- dropped unsent with the call (" << reason << ")";
     stopAllPipelines();
 
     // Local state cleanup runs immediately — anything that affects the
@@ -7066,11 +7767,27 @@ void CallManager::teardown(const QString &reason)
     // cleared the status Talk had set for the user's OTHER device, the one
     // really in the call (three field rings, 2026-09-16).
     leaveCallOnServer(leaveToken, endPlan.sendLeave, [this, revert = endPlan.revertStatusAfterLeave]() {
-        if (revert)
-            emit callServerLeaveAcked();
-        else
-            qInfo() << "CallManager: call ended without joining on this device"
-                       " -- leaving the user status alone";
+        // One event-loop turn later: with no leave to send this runs inside teardown,
+        // and the status handlers must not.
+        QTimer::singleShot(0, this, [this, revert]() {
+            // A newer call of ours running now (#183 "add to call" starts the group call
+            // the moment the 1:1 call is left) owns the status; then the revert is owed
+            // to that call's end, whether or not it ever joined.
+            const bool newerCallRunning = m_state == Outgoing || m_state == Connecting
+                                          || m_state == Active || m_state == Reconnecting;
+            const talq::LeaveAckStatusPlan plan =
+                talq::planStatusRevertAtLeaveAck(revert, m_statusRevertOwed, newerCallRunning);
+            if (!revert && !m_statusRevertOwed)
+                qInfo() << "CallManager: call ended without joining on this device"
+                           " -- leaving the user status alone";
+            else if (plan.owedAfter)
+                qInfo() << "CallManager: leave acked while a newer call runs -- the status revert waits for its end";
+            else if (!revert)
+                qInfo() << "CallManager: the newer call ended -- applying the status revert an earlier call left owed";
+            m_statusRevertOwed = plan.owedAfter;
+            if (plan.notify)
+                emit callServerLeaveAcked(plan.revertNow);
+        });
     });
     if (endPlan.lateCommitCheck && !leaveToken.isEmpty())
         scheduleLateJoinCommitCheck(leaveToken, endPlan.lateCommitCheckDelayMs);

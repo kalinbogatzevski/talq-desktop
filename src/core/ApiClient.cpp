@@ -29,12 +29,17 @@ static void setQueryWithEncodedPluses(QUrl &url, const QUrlQuery &query)
 
 ApiClient::ApiClient(QObject *parent)
     : QObject(parent)
+    , m_nam(&m_route)
 {
     // While offline, actively re-probe for recovery so "reconnected" is
     // noticed within ~15 s instead of waiting for the next conversation-list
     // poll. Started/stopped by setReachable().
     m_reachProbeTimer.setInterval(15000);
     connect(&m_reachProbeTimer, &QTimer::timeout, this, [this]{ probeReachability(); });
+    // One jar keyed by the canonical URL whatever entry a request went to (#185,
+    // core/EntryTransport.h). With home alone it behaves as the default jar.
+    m_nam.setCookieJar(new talq::entry::CookieJar(&m_route));
+    m_nam.onEntryReply = [this](QNetworkReply *reply, int entry) { onEntryReply(reply, entry); };
 }
 
 void ApiClient::setServerUrl(const QString &url)
@@ -121,7 +126,9 @@ void ApiClient::resetSession()
     // Parentless so the NAM takes ownership and deletes the prior jar
     // (the internal default, then each replaced one) — no accumulation
     // across repeated account switches.
-    m_nam.setCookieJar(new QNetworkCookieJar);
+    // The mapping jar again (#185): a plain QNetworkCookieJar would key a door's
+    // cookies by the door and split the session in two.
+    m_nam.setCookieJar(new talq::entry::CookieJar(&m_route));
     m_nam.clearAccessCache();
 }
 
@@ -193,27 +200,57 @@ bool ApiClient::isRetryableTransportError(QNetworkReply *reply) const
                        "was established"), Qt::CaseInsensitive);
 }
 
+// A deliberately-aborted request (logout cancelAll, context death) is not
+// an outage. The server answered at the HTTP layer (any status — a
+// 401/404/500 still proves the box is reachable). A TRANSFER TIMEOUT
+// (QNetworkReply::TimeoutError) on an ordinary request only proves that
+// request hung — Talk holds call POST/PUT/DELETE up to 90 s on a dead HPB
+// notify — so it asks the probe to confirm instead of counting a miss
+// (2026-09-16 false OFFLINE at 11:37:40; see RestReachabilityPolicy.h).
+static talq::ReplyKind replyKindOf(QNetworkReply *reply)
+{
+    const QNetworkReply::NetworkError err = reply->error();
+    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (err == QNetworkReply::OperationCanceledError)
+        return talq::ReplyKind::Cancelled;
+    if (err == QNetworkReply::NoError || httpStatus > 0)
+        return talq::ReplyKind::HttpAnswered;
+    if (err == QNetworkReply::TimeoutError)
+        return talq::ReplyKind::TransferTimeout;
+    return talq::ReplyKind::TransportFailure;
+}
+
 void ApiClient::noteNetworkOutcome(QNetworkReply *reply, bool fromProbe)
 {
     if (!reply) return;
-    const QNetworkReply::NetworkError err = reply->error();
-    const int httpStatus =
-        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    // Refused before it left (a door's 401 being confirmed, #185): it says nothing
+    // about the server.
+    if (reply->attribute(talq::entry::kHeldAttribute).toBool())
+        return;
+    noteReachability(replyKindOf(reply),
+                     reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(),
+                     fromProbe, talq::entry::sentEntryOf(reply));
+}
 
-    // A deliberately-aborted request (logout cancelAll, context death) is not
-    // an outage. The server answered at the HTTP layer (any status — a
-    // 401/404/500 still proves the box is reachable). A TRANSFER TIMEOUT
-    // (QNetworkReply::TimeoutError) on an ordinary request only proves that
-    // request hung — Talk holds call POST/PUT/DELETE up to 90 s on a dead HPB
-    // notify — so it asks the probe to confirm instead of counting a miss
-    // (2026-09-16 false OFFLINE at 11:37:40; see RestReachabilityPolicy.h).
-    talq::ReplyKind kind = talq::ReplyKind::TransportFailure;
-    if (err == QNetworkReply::OperationCanceledError)
-        kind = talq::ReplyKind::Cancelled;
-    else if (err == QNetworkReply::NoError || httpStatus > 0)
-        kind = talq::ReplyKind::HttpAnswered;
-    else if (err == QNetworkReply::TimeoutError)
-        kind = talq::ReplyKind::TransferTimeout;
+void ApiClient::noteReachability(talq::ReplyKind kind, int httpStatus, bool fromProbe, int sentTo)
+{
+    if (m_route.hasDoors()) {
+        // Every failover decision is about the ACTIVE entry (#185, spec 5.4): what
+        // comes back from the entry the app has left is about that entry only.
+        if (sentTo >= 0 && sentTo != m_route.active)
+            return;
+        // A 502/503/504, or a door's 400, may be a gateway's own answer, not the
+        // server's: never "reachable" by itself. EntryController checks that entry
+        // at once (entryReplyRead) and fails over when it is dead. Without doors
+        // this reads exactly as before: the server answered. (The probe reads its
+        // status.php answer itself, in probeReachability.)
+        if (!fromProbe
+            && talq::entry::readReply(kind, httpStatus, sentTo > 0, true) == talq::entry::Reading::CheckEntry) {
+            if (httpStatus >= 500)
+                ++m_serverErrorStreak;
+            return;
+        }
+    }
 
     const talq::ReachabilityDecision d = talq::decideReachability(
         m_reachMisses, kind, fromProbe, m_probeInFlight, kOfflineMisses);
@@ -242,12 +279,19 @@ void ApiClient::noteNetworkOutcome(QNetworkReply *reply, bool fromProbe)
     // 30 s poll); flip offline once real misses cross the threshold.
     if (d.scheduleProbe)
         QTimer::singleShot(2000, this, [this]{ probeReachability(); });
-    if (d.setOffline)
+    // With doors the entry choice runs before "offline": offline only when no
+    // entry is healthy (#185, spec 5.4). It ends in entryChoiceDone.
+    if (d.setOffline
+        && !(m_route.hasDoors() && m_entryHooks.beforeOffline && m_entryHooks.beforeOffline()))
         setReachable(false);
 }
 
 void ApiClient::setReachable(bool online)
 {
+    // While a door's 401 is unconfirmed the app stays on "Connecting…" whatever
+    // answers (#185, D10): its authenticated traffic is waiting.
+    if (online && m_route.authHold)
+        online = false;
     if (m_serverReachable == online) return;
     m_serverReachable = online;
     if (online) {
@@ -264,18 +308,203 @@ void ApiClient::setReachable(bool online)
 void ApiClient::probeReachability()
 {
     if (m_serverUrl.isEmpty() || m_probeInFlight) return;
+    // Offline with doors: the re-probe checks every entry, home first (#185, 5.5).
+    if (!m_serverReachable && m_route.hasDoors() && m_entryHooks.offlineRecheck
+        && m_entryHooks.offlineRecheck())
+        return;
     m_probeInFlight = true;
     // status.php is Nextcloud's canonical, unauthenticated health endpoint —
     // tiny JSON, no OCS envelope, present on every server. Feeds the same
     // reachability tracker as normal traffic via noteNetworkOutcome().
     QNetworkRequest req{QUrl(m_serverUrl + QStringLiteral("/status.php"))};
     req.setTransferTimeout(10000);
+    // Read here only, never by the generic reading of entry replies.
+    req.setAttribute(talq::entry::kOwnReadingAttribute, true);
     QNetworkReply *reply = m_nam.get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]{
         m_probeInFlight = false;
-        noteNetworkOutcome(reply, /*fromProbe*/true);
+        if (m_route.hasDoors()) {
+            // With doors any HTTP answer is not enough: a door whose leg to the
+            // server is down answers 502, a captive portal 200 with its own page.
+            // Only Nextcloud's own status.php answer proves the path (#185, D8).
+            talq::ReplyKind kind = replyKindOf(reply);
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (kind == talq::ReplyKind::HttpAnswered
+                && talq::entry::readHealthCheck(status, reply->readAll()).health == talq::entry::Health::Dead)
+                kind = talq::ReplyKind::TransportFailure;
+            noteReachability(kind, status, /*fromProbe*/true, talq::entry::sentEntryOf(reply));
+        } else {
+            noteNetworkOutcome(reply, /*fromProbe*/true);
+        }
         reply->deleteLater();
     });
+}
+
+// ── Ways in (#185) ────────────────────────────────────────────────────────
+
+void ApiClient::setEntries(const QStringList &entries)
+{
+    QList<QUrl> urls;
+    for (const QString &e : entries)
+        urls.append(QUrl(e));
+    if (urls.size() < 2)
+        urls.clear();   // home alone: nothing is rewritten, as before
+    if (urls == m_route.entries)
+        return;
+    // Stay on the active door while the new list still names it; else home.
+    const QUrl wasActive = m_route.active > 0 ? m_route.entries.value(m_route.active) : QUrl();
+    const int before = m_route.active;
+    m_route.entries = urls;
+    int active = wasActive.isValid() ? talq::entry::entryIndexOf(wasActive, urls) : 0;
+    if (active < 0)
+        active = 0;
+    m_route.active = active;
+    if (!m_route.hasDoors())
+        setDoorAuthHold(false);
+    if (before > 0 && active == 0) {
+        m_nam.clearConnectionCache();
+        emit activeEntryChanged();
+    }
+}
+
+QString ApiClient::activeServerUrl() const
+{
+    if (!m_route.hasDoors() || m_route.active <= 0)
+        return m_serverUrl;
+    return talq::entry::toActive(QUrl(m_serverUrl), m_route.entries, m_route.active).toString();
+}
+
+void ApiClient::setActiveEntry(int index)
+{
+    if (!m_route.hasDoors() || index < 0 || index >= m_route.entries.size() || index == m_route.active)
+        return;
+    m_route.active = index;
+    // Spec 5.6 step 1. clearConnectionCache keeps the cookie jar; resetSession
+    // would replace it and make the Nextcloud session cold.
+    m_nam.clearConnectionCache();
+    // The misses counted so far were the entry just left's.
+    m_reachMisses = 0;
+    emit activeEntryChanged();
+}
+
+QUrl ApiClient::canonicalUrl(const QUrl &url) const
+{
+    return talq::entry::toCanonical(url, m_route.entries);
+}
+
+void ApiClient::setDoorAuthHold(bool on)
+{
+    if (m_route.authHold == on)
+        return;
+    m_route.authHold = on;
+    if (on) {
+        setReachable(false);
+    } else {
+        m_reachMisses = 0;
+        // Ended by sign-out (the entry list empties with the credentials): nothing is
+        // announced. "Online" would wake the outbox and the folder and settings sync
+        // for an account that is leaving; the next answer from a server says it.
+        if (!isAuthenticated())
+            return;
+        // Settled either way by an answer from the server: it is reachable.
+        setReachable(true);
+    }
+}
+
+QNetworkReply *ApiClient::sendHealthCheck(int entry)
+{
+    QNetworkRequest req{QUrl(m_serverUrl + QStringLiteral("/status.php"))};
+    req.setAttribute(talq::entry::kPinEntryAttribute, entry);
+    req.setAttribute(talq::entry::kOwnReadingAttribute, true);
+    // status.php needs neither credentials nor the session, and a check must not
+    // pick up or replace the session's cookies.
+    req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    // A captive portal's redirect is its answer (dead), not a page to follow.
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    req.setTransferTimeout(int(talq::entry::kHealthCheckTimeoutMs));
+    return m_nam.get(req);
+}
+
+QNetworkReply *ApiClient::sendAuthProbe(int entry)
+{
+    QNetworkRequest req = makeRequest(QStringLiteral("cloud/user"));
+    req.setAttribute(talq::entry::kPinEntryAttribute, entry);
+    req.setAttribute(talq::entry::kOwnReadingAttribute, true);
+    req.setAttribute(talq::entry::kAuthProbeAttribute, true);
+    req.setAttribute(talq::entry::kUserCheckAttribute, true);
+    // The health check's own 5 s (spec 5.15 rule 12), not makeRequest's 30 s: a probe
+    // with no answer holds its target, and the next one goes elsewhere sooner.
+    req.setTransferTimeout(int(talq::entry::kHealthCheckTimeoutMs));
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    QNetworkReply *reply = m_nam.get(req);
+    trackReply(reply);   // aborted with everything else at logout
+    return reply;
+}
+
+void ApiClient::entryChoiceDone(bool found)
+{
+    // A round cut short by sign-out (the entry list empties with the credentials):
+    // nothing to announce, as in setDoorAuthHold.
+    if (!isAuthenticated())
+        return;
+    if (found) {
+        m_reachMisses = 0;
+        setReachable(true);
+    } else {
+        setReachable(false);
+    }
+}
+
+void ApiClient::onEntryReply(QNetworkReply *reply, int entry)
+{
+    if (!m_route.hasDoors() || !reply)
+        return;
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const talq::entry::Reading r = talq::entry::readReply(replyKindOf(reply), status, entry > 0, true);
+    const QNetworkRequest req = reply->request();
+    const bool userCheck = req.hasRawHeader("Authorization") && req.attribute(talq::entry::kUserCheckAttribute).toBool();
+    // EntryController reads it first: a door's 401 opens the check (the stop goes on).
+    emit entryReplyRead(entry, int(r), status, userCheck);
+    // Spec 5.15 rule 8: while a door's 401 is being confirmed, every 401 through a door,
+    // the one that opened the check included, reaches its owner as a transport failure
+    // (httpStatusOf). This runs before any owner's handler: they connect to finished()
+    // after the request call returns, and this was connected inside it.
+    if (status == 401 && entry > 0 && m_route.authHold)
+        reply->setProperty(talq::entry::kHiddenDoor401Property, true);
+}
+
+QNetworkReply *ApiClient::followDoorRedirect(QNetworkReply *reply)
+{
+    if (!reply || !m_route.hasDoors() || talq::entry::sentEntryOf(reply) <= 0)
+        return nullptr;
+    const QNetworkRequest sent = reply->request();
+    if (!sent.attribute(talq::entry::kFollowHereAttribute).toBool())
+        return nullptr;
+    const QNetworkAccessManager::Operation op = reply->operation();
+    if (op != QNetworkAccessManager::GetOperation && op != QNetworkAccessManager::HeadOperation)
+        return nullptr;
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status < 300 || status > 399)
+        return nullptr;
+    const QUrl location = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
+    if (location.isEmpty())
+        return nullptr;
+    // U4 and C1: a Location on home or a listed door is read as home's address and goes
+    // on through the active entry; anywhere else is never followed with the password.
+    const talq::entry::RedirectTarget to = talq::entry::mapRedirect(reply->url(), location, m_route.entries);
+    if (!to.listed)
+        return nullptr;
+    QNetworkRequest next(sent);
+    next.setUrl(to.url);
+    // One hop: the next 3xx is the owner's answer, as with any other request.
+    next.setAttribute(talq::entry::kFollowHereAttribute, QVariant());
+    next.setAttribute(talq::entry::kSentToAttribute, QVariant());
+    // A redirected answer never proves the password gets through an entry: only the GET
+    // cloud/user that was sent counts (spec 5.15 rule 9), so the hop drops that marker.
+    next.setAttribute(talq::entry::kUserCheckAttribute, QVariant());
+    qInfo().noquote() << "[ENTRY] redirect followed through the active entry, status" << status;
+    return op == QNetworkAccessManager::HeadOperation ? m_nam.head(next) : m_nam.get(next);
 }
 
 void ApiClient::handleReply(QNetworkReply *reply, Callback callback,
@@ -286,8 +515,15 @@ void ApiClient::handleReply(QNetworkReply *reply, Callback callback,
         m_pendingReplies.removeOne(reply);
         reply->deleteLater();
 
-        int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        // 0 for a door's unconfirmed 401 (#185, spec 5.15 rule 8).
+        int status = httpStatusOf(reply);
         noteNetworkOutcome(reply);
+
+        if (QNetworkReply *hop = followDoorRedirect(reply)) {
+            m_pendingReplies.append(hop);
+            handleReply(hop, callback, resend, attempt);
+            return;
+        }
 
         if (reply->error() != QNetworkReply::NoError) {
             // First call after an idle period (e.g. joining a call) rides a
@@ -353,8 +589,15 @@ void ApiClient::handleArrayReply(QNetworkReply *reply, ArrayCallback callback,
         m_pendingReplies.removeOne(reply);
         reply->deleteLater();
 
-        int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        // 0 for a door's unconfirmed 401 (#185, spec 5.15 rule 8).
+        int status = httpStatusOf(reply);
         noteNetworkOutcome(reply);
+
+        if (QNetworkReply *hop = followDoorRedirect(reply)) {
+            m_pendingReplies.append(hop);
+            handleArrayReply(hop, callback, resend, attempt);
+            return;
+        }
 
         if (reply->error() != QNetworkReply::NoError) {
             if (attempt == 0 && resend && isRetryableTransportError(reply)) {
@@ -400,7 +643,11 @@ void ApiClient::handleArrayReply(QNetworkReply *reply, ArrayCallback callback,
 void ApiClient::get(const QString &path, const QUrlQuery &params, Callback callback)
 {
     auto resend = [this, path, params]() {
-        return m_nam.get(makeRequest(path, params));
+        QNetworkRequest req = makeRequest(path, params);
+        // Through a door, a redirect comes back here and goes on through the active
+        // entry (spec 5.15 rule 23). Inert without doors.
+        req.setAttribute(talq::entry::kFollowHereAttribute, true);
+        return m_nam.get(req);
     };
     auto *reply = resend();
     m_pendingReplies.append(reply);
@@ -412,10 +659,26 @@ void ApiClient::get(const QString &path, Callback callback)
     get(path, {}, callback);
 }
 
+void ApiClient::fetchCurrentUser(Callback callback)
+{
+    // Marked inside resend, so a copy sent again after a transport error is marked too.
+    auto resend = [this]() {
+        QNetworkRequest req = makeRequest(QStringLiteral("cloud/user"));
+        req.setAttribute(talq::entry::kUserCheckAttribute, true);
+        req.setAttribute(talq::entry::kFollowHereAttribute, true);
+        return m_nam.get(req);
+    };
+    auto *reply = resend();
+    m_pendingReplies.append(reply);
+    handleReply(reply, callback, resend);
+}
+
 void ApiClient::getArray(const QString &path, const QUrlQuery &params, ArrayCallback callback)
 {
     auto resend = [this, path, params]() {
-        return m_nam.get(makeRequest(path, params));
+        QNetworkRequest req = makeRequest(path, params);
+        req.setAttribute(talq::entry::kFollowHereAttribute, true);   // as in get()
+        return m_nam.get(req);
     };
     auto *reply = resend();
     m_pendingReplies.append(reply);
@@ -655,7 +918,7 @@ void ApiClient::fetchFileImage(int fileId, int maxDim, QObject *context,
             [reply, callback]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
-            int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            int status = ApiClient::httpStatusOf(reply);
             qWarning() << "fetchFileImage: HTTP" << status << reply->errorString();
             callback(QImage(), reply->errorString());
             return;
@@ -699,7 +962,7 @@ void ApiClient::fetchMentions(const QString &token, const QString &search,
         QVector<MentionCandidate> out;
 
         if (reply->error() != QNetworkReply::NoError) {
-            int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            int status = ApiClient::httpStatusOf(reply);
             if (status == 403 || status == 404)
                 qWarning() << "fetchMentions:" << status << reply->errorString();
             callback(out);
@@ -806,7 +1069,7 @@ void ApiClient::fetchAllBots(QObject *context,
             // 403 just means "not admin" — caller should fall back to the
             // per-room list. Pass ok=true with empty so caller treats it
             // as "no server bots visible to you" rather than an error.
-            int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            int httpStatus = ApiClient::httpStatusOf(reply);
             if (httpStatus == 403) { callback(true, out); return; }
             qWarning() << "fetchAllBots:" << reply->errorString();
             callback(false, out);
@@ -839,7 +1102,7 @@ void ApiClient::setBotEnabled(const QString &token, int botId, bool enabled,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        int httpStatus = ApiClient::httpStatusOf(reply);
         callback(reply->error() == QNetworkReply::NoError, httpStatus);
     });
 }
@@ -867,7 +1130,7 @@ void ApiClient::searchInConversation(const QString &token, const QString &query,
         reply->deleteLater();
         QVector<SearchHit> hits;
         if (reply->error() != QNetworkReply::NoError) {
-            int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            int status = ApiClient::httpStatusOf(reply);
             qWarning() << "searchInConversation: HTTP" << status << reply->errorString();
             callback(false, hits);
             return;
@@ -913,7 +1176,7 @@ void ApiClient::searchAllConversations(const QString &query, QObject *context,
         reply->deleteLater();
         QVector<SearchHit> hits;
         if (reply->error() != QNetworkReply::NoError) {
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const int status = ApiClient::httpStatusOf(reply);
             qWarning() << "searchAllConversations: HTTP" << status << reply->errorString();
             callback(false, hits);
             return;
@@ -991,7 +1254,7 @@ void ApiClient::listNextcloudFolder(const QString &path, QObject *context,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback, userPrefix, requestPathNormalized]() {
         reply->deleteLater();
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int status = ApiClient::httpStatusOf(reply);
         if (reply->error() != QNetworkReply::NoError) {
             qWarning() << "listNextcloudFolder:" << reply->errorString() << "status:" << status;
             callback(false, {}, status, reply->errorString());
@@ -1099,7 +1362,7 @@ void ApiClient::shareNextcloudFileToChat(const QString &token, const QString &pa
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int status = ApiClient::httpStatusOf(reply);
         if (reply->error() != QNetworkReply::NoError && status == 0) {
             qWarning() << "shareNextcloudFileToChat: network error:" << reply->errorString();
             callback(false, 0, reply->errorString());
@@ -1142,7 +1405,7 @@ void ApiClient::setMessageReminder(const QString &token, int messageId,
         if (ocsStatus >= 200 && ocsStatus < 300) { callback(true, ocsStatus, QString()); return; }
         // Talk's refusal is {"error":"message"} in data, with an empty meta.message (which is
         // what this used to hand on, so the user only ever read the generic line).
-        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int httpStatus = ApiClient::httpStatusOf(reply);
         callback(false, httpStatus,
                  ocs.value(QStringLiteral("data")).toObject().value(QStringLiteral("error")).toString());
     });
@@ -1228,7 +1491,7 @@ void ApiClient::searchNcUsers(const QString &query, QObject *context,
             [reply, callback]() {
         reply->deleteLater();
         QVector<NcUser> out;
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int status = ApiClient::httpStatusOf(reply);
         if (reply->error() != QNetworkReply::NoError) {
             qWarning() << "searchNcUsers: HTTP" << status << reply->errorString()
                        << "body:" << reply->readAll().left(500);
@@ -1289,8 +1552,7 @@ void ApiClient::createRoom(int roomType, const QString &roomName, const QString 
                                 .value(QStringLiteral("token")).toString();
             callback(true, token, QString());
         } else {
-            const int httpStatus = reply->attribute(
-                QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const int httpStatus = ApiClient::httpStatusOf(reply);
             QString msg = meta.value(QStringLiteral("message")).toString();
             if (msg.isEmpty()) {
                 if (reply->error() != QNetworkReply::NoError)
@@ -1523,7 +1785,7 @@ void ApiClient::setRoomAvatar(const QString &token, const QString &imagePath,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         const QByteArray body = reply->readAll();
-        const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int http = ApiClient::httpStatusOf(reply);
         const QJsonObject ocs = QJsonDocument::fromJson(body).object()
                                     .value(QStringLiteral("ocs")).toObject();
         const QJsonObject meta = ocs.value(QStringLiteral("meta")).toObject();

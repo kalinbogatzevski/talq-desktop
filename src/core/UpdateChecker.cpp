@@ -46,6 +46,10 @@ constexpr int kOrgJitterMs  = 5 * 60 * 1000;    // plus 0-5 min, drawn again eac
         return o ? QObject::connect(o, &Organisation::changed, context, std::move(slot))
                  : QMetaObject::Connection();
     };
+    TalQOrg::hooks.entries = []() -> QStringList {
+        const Organisation *o = Organisation::instance();
+        return o ? o->usableEntries() : QStringList();
+    };
     return true;
 }();
 

@@ -1,8 +1,13 @@
 #pragma once
 
 #include <QImage>
+#include <QVector>
 #include <QWidget>
 #include <QPointer>
+
+#include <functional>
+
+#include "core/AlbumLogic.h"
 
 class QGraphicsScene;
 class QGraphicsView;
@@ -18,6 +23,7 @@ class QCloseEvent;
 class QContextMenuEvent;
 class QResizeEvent;
 class QTimer;
+class QShortcut;
 
 class ImageViewerDialog : public QWidget
 {
@@ -28,6 +34,13 @@ public:
     ImageViewerDialog(ApiClient *api, ImageClipboard *clipboard, QWidget *parent = nullptr);
     void setImage(int fileId, const QString &fileName, const QString &mime,
                   const QImage &placeholder);
+    // The pictures of an album (core/AlbumLogic.h), opened on the one at `startPos`
+    // (the picture clicked; a position, because the same file can be in an album
+    // twice): Left/Right and the arrows at the sides step through them, stopping at
+    // either end. `placeholderFor` gives the chat's thumbnail of a picture to show
+    // while its full size loads (an empty image when there is none).
+    void setAlbum(const QVector<talq::album::MediaItem> &items, int startPos,
+                  const std::function<QImage(int)> &placeholderFor);
     // A person's or a group's PICTURE, not a chat file (the avatar viewer). `path` is the
     // server path of the full-size picture (core/AvatarPaths.h builds it); the viewer
     // fetches it itself, with a timeout, and an answer for a picture the user has since
@@ -60,6 +73,15 @@ protected:
 
 private:
     void restoreSavedGeometry();
+    // One picture (setImage, and every step through an album).
+    void loadImage(int fileId, const QString &fileName, const QString &mime,
+                   const QImage &placeholder);
+    void showAlbumItem(int pos);
+    void stepAlbum(int delta);
+    void clearAlbum();
+    void updateAlbumNav();          // which arrows show, and whether Left/Right step
+    void positionAlbumNav();
+    QString titleText() const;      // the file name, and "2 of 5" in an album
     void rememberPhotoGeometry();                   // the restored size, never the maximized one
     void sizeForPicture(const QSize &imageSize);    // once, for a window that was not open yet
     void resizeForPicture(const QSize &imageSize);  // the size itself, kept inside the screen
@@ -94,4 +116,12 @@ private:
     bool m_at100 = false;
     QLabel *m_toast = nullptr;   // centered confirmation pill, hidden by default
     QTimer *m_toastHideTimer = nullptr;
+    // Album (setAlbum). Empty for a single picture and for an avatar picture.
+    QVector<talq::album::MediaItem> m_album;
+    int m_albumPos = -1;
+    std::function<QImage(int)> m_placeholderFor;
+    QPushButton *m_prevBtn = nullptr;
+    QPushButton *m_nextBtn = nullptr;
+    QShortcut *m_prevKey = nullptr;
+    QShortcut *m_nextKey = nullptr;
 };

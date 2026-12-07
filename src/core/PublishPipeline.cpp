@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -30,6 +31,11 @@
 #include "core/CaptureDsp.h"
 #include "core/EncodeTier.h"
 #include "core/FpsMeter.h"
+
+namespace {
+enum VidqPoint { CameraSrc, RateIn, RateOut, TeeSink, QueueIn, QueueOut,
+                 EncoderL, EncoderM, EncoderH, FunnelOut, WireL, WireM, WireH };
+}
 
 // "AEC align" (see AecAlignCell in PublishPipeline.h): the two helpers every part of it shares,
 // defined up here because the reference re-open (far above the controller) feeds it too.
@@ -84,6 +90,8 @@ PublishPipeline::PublishPipeline(QObject *parent)
     : QObject(parent)
 {
     m_localVideoProvider = new VideoFrameProvider(this);
+    m_vidqTimer.setInterval(1000);
+    connect(&m_vidqTimer, &QTimer::timeout, this, &PublishPipeline::logVidq);
 
     // 0.52.13 — STALL-AWARE camera self-heal (replaces the single-shot "no first
     // frame" watchdog). A repeating tick watches frame PROGRESS; if frames stop
@@ -186,6 +194,12 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
                            int videoDeviceIndex, bool hd1080)
 {
     if (m_running) return false;
+    m_vidq = std::make_shared<VidqCell>();
+    m_netq = std::make_shared<talq::webrtcStats::Shared>();
+    m_netqPrevious = {};
+    m_netqWirePrevious = {};
+    m_netqElapsed.invalidate();
+    m_txStatsClock.invalidate();
 
     // 0.41.0-beta — read the user's "Maximum send resolution" choice
     // (QSettings("TalQ","TalQ")/Video/maxSendHeight) and resize the HIGH
@@ -424,6 +438,19 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
             } else {
                 delete cap;
                 gst_object_unref(app);
+                if (m_noMicFallback) {
+                    // A ring pre-build judged the endpoint THIS path opens (with no mic
+                    // selected, the communications default); the normal path below may
+                    // open another one (the console default). No fallback: fail the build.
+                    qWarning() << "PublishPipeline: TALQ_MIC=comms unavailable and this build takes no"
+                                  " microphone fallback (ring pre-build) -- failing the build";
+                    // webrtcbin is not in the pipeline yet (it is added with the audio
+                    // chain below): drop it as the element check at the top of the loop does.
+                    if (m_webrtcbin) { gst_object_unref(m_webrtcbin); m_webrtcbin = nullptr; }
+                    emit error("Ring pre-build: the communications microphone did not start");
+                    cleanup();
+                    return false;
+                }
                 qWarning() << "PublishPipeline: TALQ_MIC=comms unavailable; "
                               "using the normal capture path";
             }
@@ -1546,6 +1573,15 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
     qDebug().nospace() << "PublishPipeline: " << (uint)nBranches
                        << (m_simulcast ? " simulcast branches" : " branch (single 720p)")
                        << " built, codec=" << (m_useH264 ? "H264" : "VP8");
+    addVidqProbe(m_sharedRate, "sink", RateIn);
+    addVidqProbe(m_sharedRate, "src", RateOut);
+    addVidqProbe(m_outputTee, "sink", TeeSink);
+    for (size_t i = 0; i < nBranches; ++i) {
+        addVidqProbe(m_layers[i].encoder, "src", EncoderL + int(i));
+        // The SSRC filter follows the payloader: these are RTP bytes, unlike encoder bytes.
+        addVidqProbe(m_layers[i].ssrcFilter, "src", WireL + int(i));
+    }
+    addVidqProbe(rtpFunnel, "src", FunnelOut);
 
     // "status" data channel -- what Talk web needs from every camera publisher. Talk web
     // calls getDataChannel('status') on each video receiver peer; when the Janus subscriber
@@ -1644,7 +1680,13 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
                           "rebuilding without echo cancellation (call stays up)";
             continue;
         }
-        if (audioCulprit && audioTier < 2) {
+        if (audioCulprit && m_noMicFallback) {
+            // A ring pre-build (setNoMicFallback): the system default behind the
+            // selected mic was never judged and may be a Bluetooth headset, and the
+            // silent source is of no use to the call. Fail; Answer builds with both.
+            qWarning() << "PublishPipeline: the microphone did not open and this build takes no"
+                          " microphone fallback (ring pre-build) -- failing the build";
+        } else if (audioCulprit && audioTier < 2) {
             const int prev = audioTier;
             // Skip the redundant default-device retry when no device was
             // selected (tier 0 was already the default): jump straight to
@@ -1737,6 +1779,7 @@ void PublishPipeline::cleanup()
     // Block any aux-sender/GCC callback that races this teardown (they run
     // on a GStreamer streaming thread; cleanup() runs on the Qt thread).
     m_shuttingDown.store(true);
+    m_vidqTimer.stop();
     // 0.79.0: retire the reference watchdog and any re-open still running on a pool
     // thread BEFORE the pipeline goes to NULL on its worker below, so a late re-open
     // can neither touch us nor bring a dead source back to PLAYING in a bin that is
@@ -2544,6 +2587,13 @@ bool PublishPipeline::buildCameraChain(int deviceIndex, bool hd1080)
 
     // Camera chain is fully built and permanently linked to funnel.
     // enableCamera() just flips valves and syncs states.
+    addVidqProbe(m_cameraSrc, "src", CameraSrc, true);
+    addVidqProbe(m_encQueue, "sink", QueueIn);
+    addVidqProbe(m_encQueue, "src", QueueOut);
+    g_signal_connect_data(m_encQueue, "overrun", G_CALLBACK(onVidqOverrun),
+                          new std::shared_ptr<VidqCell>(m_vidq),
+                          [](gpointer p, GClosure *) { delete static_cast<std::shared_ptr<VidqCell> *>(p); },
+                          GConnectFlags(0));
     qDebug() << "PublishPipeline: camera chain built and linked to funnel (valve drop=TRUE)";
     return true;
 }
@@ -2669,6 +2719,11 @@ void PublishPipeline::enableCamera(int deviceIndex, bool hd1080)
     gst_element_set_state(m_dummySrc, GST_STATE_PAUSED);
 
     m_cameraEnabled = true;
+    for (auto &v : m_vidq->counts) v.store(0, std::memory_order_relaxed);
+    m_vidq->overruns.store(0, std::memory_order_relaxed);
+    m_vidqSeconds = 0;
+    m_vidqInterval.start();
+    m_vidqTimer.start();
     m_camFirstFrameSeen.store(false, std::memory_order_relaxed);
     // 0.52.13 — reset the stall tracker + recovery budget and arm the watchdog for
     // EVERY enable (was gated on m_camForcedCapsActive, so Auto never self-healed).
@@ -4169,14 +4224,22 @@ void PublishPipeline::installPreDspTap(GstElement *capsFilter)
             // The capsfilter in front of us pins 48k / S16LE / mono (see aecCaps).
             const auto *s = reinterpret_cast<const int16_t *>(m.data);
             const gsize count = m.size / sizeof(int16_t);
-            for (gsize i = 0; i < count; ++i) { const double v = s[i]; c.sumSq += v * v; }
+            for (gsize i = 0; i < count; ++i) {
+                const double v = s[i];
+                c.sumSq += v * v;
+                c.peak = std::max(c.peak, std::abs(v));
+            }
             c.n += static_cast<quint32>(count);
             gst_buffer_unmap(b, &m);
             if (c.n >= 4800) {   // 100 ms at 48 kHz: the interval pub-level (post-DSP) reports on
                 const double rms = std::sqrt(c.sumSq / c.n) / 32768.0;
                 c.rmsDb.store(rms > 1e-5 ? 20.0 * std::log10(rms) : -100.0, std::memory_order_relaxed);
+                const double peak = c.peak / 32768.0;
+                c.peakDb.store(peak > 1e-5 ? 20.0 * std::log10(peak) : -100.0,
+                               std::memory_order_relaxed);
                 c.windows.fetch_add(1, std::memory_order_relaxed);
                 c.sumSq = 0.0;
+                c.peak = 0.0;
                 c.n = 0;
             }
             return GST_PAD_PROBE_OK;
@@ -4191,6 +4254,14 @@ void PublishPipeline::installPreDspTap(GstElement *capsFilter)
                           micAlignProbe, tap, [](gpointer user) { delete static_cast<MicTap *>(user); });
     }
     gst_object_unref(pad);
+}
+
+void PublishPipeline::restartDummyGrace()
+{
+    if (!m_pipeline || m_cameraEnabled || !m_dummyValve) return;
+    g_object_set(m_dummyValve, "drop", FALSE, nullptr);
+    m_dummyHaltTimer.start();   // the same 5 s close as after start() and disableCamera()
+    qDebug() << "PublishPipeline: dummy video re-opened for its 5 s grace (pre-built publisher)";
 }
 
 void PublishPipeline::disableCamera()
@@ -4230,6 +4301,7 @@ void PublishPipeline::disableCamera()
     }
 
     m_cameraEnabled = false;
+    m_vidqTimer.stop();
     // Re-arm the 5-s dummy-halt timer: the wire stays "alive" through the
     // grace window (so peers/Janus see continuity through the mute), then
     // RTP goes silent. Matches upstream's BlackVideoEnforcer mute timing.
@@ -4356,7 +4428,10 @@ void PublishPipeline::pollBus()
                             if (!m_farRefPolicy.referenceAlive(m_farRefDrainedMs)) line << " farRefStale=1";
                         }
                         if (m_preDsp->windows.load(std::memory_order_relaxed) > 0)
-                            line << " preDspRMS=" << m_preDsp->rmsDb.load(std::memory_order_relaxed) << "dB";
+                            line << " preDspRMS=" << m_preDsp->rmsDb.load(std::memory_order_relaxed) << "dB"
+                                 << " preDspPeak=" << m_preDsp->peakDb.load(std::memory_order_relaxed) << "dB";
+                        else
+                            line << " preDspRMS=n/a preDspPeak=n/a";
                     }
                 }
             }
@@ -4878,6 +4953,7 @@ namespace {
 // promise's GDestroyNotify.
 struct PubStatsCtx {
     std::shared_ptr<std::atomic<quint64>> cell;
+    std::shared_ptr<talq::webrtcStats::Shared> netq;
 };
 void pubStatsCtxFree(gpointer p) { delete static_cast<PubStatsCtx *>(p); }
 } // namespace
@@ -4889,7 +4965,7 @@ void PublishPipeline::pollOutboundRtp()
     // GstStructure of all RTC stats. onStatsReady parses it on a GStreamer
     // thread, sums every outbound-rtp leg's packets-sent, and writes the shared
     // cell that CallManager's PublisherStallPolicy reads on the next 2 s tick.
-    auto *ctx = new PubStatsCtx{ m_outboundPacketsSent };
+    auto *ctx = new PubStatsCtx{ m_outboundPacketsSent, m_netq };
     GstPromise *promise =
         gst_promise_new_with_change_func(onStatsReady, ctx, pubStatsCtxFree);
     g_signal_emit_by_name(m_webrtcbin, "get-stats", nullptr, promise);
@@ -4897,9 +4973,47 @@ void PublishPipeline::pollOutboundRtp()
     // 1.0.7 [TXSTATS]: every 10 s on this 2 s tick. The first line comes 10 s after the first poll.
     if (!m_txStatsClock.isValid()) {
         m_txStatsClock.start();
+        m_netqElapsed.start();
     } else if (m_txStatsClock.elapsed() >= 10000) {
         m_txStatsClock.restart();
         requestTxStats();
+        talq::webrtcStats::Report now;
+        { std::lock_guard<std::mutex> lock(m_netq->mx); now = m_netq->report; }
+        const qint64 elapsed = m_netqElapsed.restart();
+        std::array<QString, 3> wireKbps;
+        for (int i = 0; i < 3; ++i) {
+            if (!m_vidq->installed[WireL + i].load(std::memory_order_relaxed) || elapsed <= 0) {
+                wireKbps[i] = QStringLiteral("n/a");
+                continue;
+            }
+            const quint64 total = m_vidq->wireTotals[i].load(std::memory_order_relaxed);
+            wireKbps[i] = total >= m_netqWirePrevious[i]
+                ? QString::number((total - m_netqWirePrevious[i]) * 8.0 / elapsed, 'f', 1)
+                : QStringLiteral("n/a");
+            m_netqWirePrevious[i] = total;
+        }
+        guint bwe = 0;
+        if (m_gccbwe) g_object_get(m_gccbwe, "estimated-bitrate", &bwe, nullptr);
+        qInfo().noquote().nospace()
+            << "[NETQ] TX audioKbps=" << talq::webrtcStats::kbps(now.txAudio.bytes, m_netqPrevious.txAudio.bytes, elapsed)
+            << " audioPackets=" << talq::webrtcStats::delta(now.txAudio.packets, m_netqPrevious.txAudio.packets)
+            << " remoteLost=" << talq::webrtcStats::show(now.remoteAudio.lost)
+            << " remoteLostDelta=" << talq::webrtcStats::delta(now.remoteAudio.lost, m_netqPrevious.remoteAudio.lost)
+            << " remoteJitterMs=" << talq::webrtcStats::millis(now.remoteAudio.jitterSec)
+            << " remoteRttMs=" << talq::webrtcStats::millis(now.remoteRttSec)
+            << " remoteFractionLost=" << talq::webrtcStats::show(now.remoteFractionLost)
+            << " twccBitrateSent=" << talq::webrtcStats::show(now.twccBitrateSent)
+            << " twccBitrateRecv=" << talq::webrtcStats::show(now.twccBitrateRecv)
+            << " twccPacketsSent=" << talq::webrtcStats::show(now.twccPacketsSent)
+            << " twccPacketsRecv=" << talq::webrtcStats::show(now.twccPacketsRecv)
+            << " twccLossPct=" << talq::webrtcStats::show(now.twccLossPct)
+            << " gccKbps=" << (m_gccbwe ? QString::number(bwe / 1000.0, 'f', 1) : QStringLiteral("n/a"))
+            << " valves=" << (m_layers[0].valve ? (m_layers[0].active ? "on" : "off") : "n/a")
+            << "/" << (m_layers[1].valve ? (m_layers[1].active ? "on" : "off") : "n/a")
+            << "/" << (m_layers[2].valve ? (m_layers[2].active ? "on" : "off") : "n/a")
+            << " wireLkbps=" << wireKbps[0] << " wireMkbps=" << wireKbps[1]
+            << " wireHkbps=" << wireKbps[2];
+        m_netqPrevious = now;
     }
 }
 
@@ -5035,10 +5149,26 @@ void PublishPipeline::onStatsReady(GstPromise *promise, gpointer userData)
     std::shared_ptr<std::atomic<quint64>> cell = ctx->cell;
 
     const GstStructure *reply = gst_promise_get_reply(promise);
+    if (reply) {
+        auto report = talq::webrtcStats::parse(reply);
+        std::lock_guard<std::mutex> lock(ctx->netq->mx);
+        ctx->netq->report = report;
+    }
     guint64 sumPacketsSent = 0;
     bool found = false;
     bool sawOutboundRtp = false;
     if (reply) {
+        // TALQ_DEBUG_STATS=1: the raw reply, the first and the 8th (~16 s in, once
+        // media flows), so a parser is written against what this build really says.
+        if (const char *dbg = std::getenv("TALQ_DEBUG_STATS"); dbg && *dbg == '1') {
+            static std::atomic<int> replies{0};
+            if (const int nth = ++replies; nth == 1 || nth == 8) {
+                gchar *s = gst_structure_to_string(reply);
+                qDebug().noquote() << "PublishPipeline: get-stats reply #" + QString::number(nth) + " ="
+                                   << s;
+                g_free(s);
+            }
+        }
         // The report is a flat structure whose fields are themselves
         // GstStructures, one per stat object. SUM packets-sent across EVERY
         // outbound-rtp entry (audio + each simulcast layer): a single layer's
@@ -5672,6 +5802,119 @@ GstPadProbeReturn PublishPipeline::onEncQueueProbe(GstPad *, GstPadProbeInfo *in
     if (n > 0)
         (c->isSrc ? c->cell->encQueueOut : c->cell->encQueueIn).fetch_add(n, std::memory_order_relaxed);
     return GST_PAD_PROBE_OK;
+}
+
+void PublishPipeline::addVidqProbe(GstElement *element, const char *padName, int point, bool cameraCaps)
+{
+    if (!element) return;
+    GstPad *pad = gst_element_get_static_pad(element, padName);
+    if (!pad) return;
+    auto *ctx = new VidqProbeCtx{m_vidq, point, cameraCaps};
+    const auto flags = GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST
+                                     | (cameraCaps ? GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM : 0));
+    if (gst_pad_add_probe(pad, flags, onVidqProbe, ctx,
+                          [](gpointer p) { delete static_cast<VidqProbeCtx *>(p); }))
+        m_vidq->installed[point].store(true, std::memory_order_relaxed);
+    else
+        delete ctx;
+    gst_object_unref(pad);
+}
+
+GstPadProbeReturn PublishPipeline::onVidqProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user)
+{
+    auto &ctx = *static_cast<VidqProbeCtx *>(user);
+    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
+        GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+        if (ctx.cameraCaps && GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
+            GstCaps *caps = nullptr;
+            gst_event_parse_caps(event, &caps);
+            gchar *shown = caps ? gst_caps_to_string(caps) : nullptr;
+            qInfo().noquote().nospace() << "[VIDQ] cameraCaps=" << (shown ? shown : "n/a");
+            g_free(shown);
+        }
+        return GST_PAD_PROBE_OK;
+    }
+    quint64 buffers = 0, bytes = 0;
+    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
+        GstBuffer *b = GST_PAD_PROBE_INFO_BUFFER(info);
+        if (b) { buffers = 1; bytes = gst_buffer_get_size(b); }
+    } else if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER_LIST) {
+        GstBufferList *list = GST_PAD_PROBE_INFO_BUFFER_LIST(info);
+        if (list) {
+            buffers = gst_buffer_list_length(list);
+            for (guint i = 0; i < buffers; ++i)
+                bytes += gst_buffer_get_size(gst_buffer_list_get(list, i));
+        }
+    }
+    if (ctx.cameraCaps && buffers && !ctx.firstBufferSeen) {
+        GstCaps *caps = gst_pad_get_current_caps(pad);
+        gchar *shown = caps ? gst_caps_to_string(caps) : nullptr;
+        qInfo().noquote().nospace() << "[VIDQ] cameraCaps=" << (shown ? shown : "n/a");
+        g_free(shown);
+        if (caps) gst_caps_unref(caps);
+        ctx.firstBufferSeen = true;
+    }
+    if (buffers) {
+        ctx.cell->counts[ctx.point].fetch_add(ctx.point >= WireL ? bytes : buffers,
+                                               std::memory_order_relaxed);
+        if (ctx.point >= WireL)
+            ctx.cell->wireTotals[ctx.point - WireL].fetch_add(bytes, std::memory_order_relaxed);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+void PublishPipeline::onVidqOverrun(GstElement *, gpointer user)
+{
+    auto &cell = **static_cast<std::shared_ptr<VidqCell> *>(user);
+    cell.overruns.fetch_add(1, std::memory_order_relaxed);
+}
+
+namespace {
+QString vidqProperty(GstElement *element, const char *name)
+{
+    if (!element) return QStringLiteral("n/a");
+    GParamSpec *spec = g_object_class_find_property(G_OBJECT_GET_CLASS(element), name);
+    if (!spec) return QStringLiteral("n/a");
+    GValue value = G_VALUE_INIT;
+    g_value_init(&value, G_PARAM_SPEC_VALUE_TYPE(spec));
+    g_object_get_property(G_OBJECT(element), name, &value);
+    QString result = QStringLiteral("n/a");
+    if (G_VALUE_HOLDS_UINT64(&value)) result = QString::number(g_value_get_uint64(&value));
+    else if (G_VALUE_HOLDS_UINT(&value)) result = QString::number(g_value_get_uint(&value));
+    g_value_unset(&value);
+    return result;
+}
+}
+
+void PublishPipeline::logVidq()
+{
+    if (!m_cameraEnabled || !m_pipeline) { m_vidqTimer.stop(); return; }
+    const qint64 elapsed = m_vidqInterval.restart();
+    auto read = [this](int point) -> QString {
+        if (!m_vidq->installed[point].load(std::memory_order_relaxed)) return QStringLiteral("n/a");
+        return QString::number(m_vidq->counts[point].exchange(0, std::memory_order_relaxed));
+    };
+    auto wire = [this, elapsed](int point) -> QString {
+        if (!m_vidq->installed[point].load(std::memory_order_relaxed) || elapsed <= 0)
+            return QStringLiteral("n/a");
+        return QString::number(m_vidq->counts[point].exchange(0, std::memory_order_relaxed)
+                               * 8.0 / elapsed, 'f', 1);
+    };
+    qInfo().noquote().nospace()
+        << "[VIDQ] sec=" << ++m_vidqSeconds
+        << " camera=" << read(CameraSrc) << " rateIn=" << read(RateIn)
+        << " rateOut=" << read(RateOut) << " rateDrop=" << vidqProperty(m_sharedRate, "drop")
+        << " rateDuplicate=" << vidqProperty(m_sharedRate, "duplicate")
+        << " tee=" << read(TeeSink) << " queueIn=" << read(QueueIn)
+        << " queueOut=" << read(QueueOut)
+        << " queueOverrun=" << (m_encQueue ? QString::number(m_vidq->overruns.exchange(0)) : QStringLiteral("n/a"))
+        << " queueLevel=" << vidqProperty(m_encQueue, "current-level-buffers")
+        << " encL=" << read(EncoderL) << " encM=" << read(EncoderM)
+        << " encH=" << read(EncoderH) << " funnel=" << read(FunnelOut)
+        << " wireLkbps=" << wire(WireL) << " wireMkbps=" << wire(WireM)
+        << " wireHkbps=" << wire(WireH);
+    if (m_vidqSeconds >= 30 && qEnvironmentVariableIntValue("TALQ_VIDQ_ALWAYS") != 1)
+        m_vidqTimer.stop();
 }
 
 PublishPipeline::EncQueueFlow PublishPipeline::encQueueFlow()

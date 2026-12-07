@@ -63,6 +63,13 @@ public:
     // inert tab rather than a broken one.
     void setCtiService(class CtiService *cti);
 
+    // The ways in to the server (#185; core/EntryController.h). Owned by main(); the
+    // dialog only reads it: the Account tab's "Connected through <host>" line, shown
+    // only while the app reaches the server through one of the organisation's doors,
+    // and the lines "Collect diagnostics" writes. Null, or an account without doors:
+    // nothing new shows.
+    void setEntryController(class EntryController *entries);
+
     // The "Keep my folders in sync" row on the General tab (spec D24). The dialog
     // holds NO state for it: it reads no setting, has no pointer to the sync
     // controller, and only REPORTS the switch (folderSyncToggled). MainWindow
@@ -79,6 +86,21 @@ public:
     // folderSyncToggled: the checkbox is set under a QSignalBlocker (spec D35), so
     // a programmatic revert cannot re-enter the disable path.
     void setFolderSyncUi(const FolderSyncUi &ui);
+
+    // The "Keep my settings in sync" row under it (settings sync, #67; spec
+    // docs/superpowers/specs/2026-12-07-settings-sync-design.md). The same contract: no state here,
+    // MainWindow pushes what to show, and the switch is only REPORTED (settingsSyncToggled).
+    struct SettingsSyncUi {
+        bool enabled = false;      // what the switch SHOWS (checked)
+        bool available = false;    // false: nobody signed in; the switch is disabled
+        bool canSyncNow = false;   // "Sync now" is offered (shown only while enabled)
+        QString statusText;        // the line under the row, already worded and translated
+    };
+    // Never emits settingsSyncToggled (QSignalBlocker inside).
+    void setSettingsSyncUi(const SettingsSyncUi &ui);
+    // Re-reads the controls of the synced settings with signals blocked: settings sync applied a
+    // value from another device while this dialog may be open.
+    void reloadSyncedSettings();
 
 protected:
     // Tear down the live BG preview pipeline (releases the camera so a
@@ -113,6 +135,12 @@ signals:
     void folderSyncToggled(bool on);
     // The user pressed "Sync now" under the folder-sync row.
     void folderSyncNowRequested();
+    // The user flipped the settings-sync switch (never emitted by setSettingsSyncUi).
+    void settingsSyncToggled(bool on);
+    // The user pressed "Sync now" under the settings-sync row.
+    void settingsSyncNowRequested();
+    // The incoming-call ringtone was picked (already saved under Calls/incomingRingtone).
+    void incomingRingtoneChanged(const QString &id);
     // #20 — fires when any Talk/Backgrounds/* QSetting is changed via
     // the Backgrounds section. CallManager listens to live-apply during
     // calls instead of waiting for the next call's pipeline rebuild.
@@ -140,6 +168,11 @@ private:
     void refreshCtiStatusLabel();
     void populateDeviceCombos();
     void populateCameraQualityCombo();  // fills from selected camera's caps
+    // Shows or hides the Account tab's "Connected through <host>" line (#185).
+    void refreshConnectedThrough();
+    // Rebuilds the Account tab's offers of the ways in the organisation added and the
+    // user has not accepted yet, one line with a Use button each (#185).
+    void refreshEntryOffers();
     void loadNotificationSettings();
     void loadGeneralSettings();
 
@@ -208,7 +241,8 @@ private:
     QCheckBox *m_countMuted = nullptr;
     QRadioButton *m_stylePopup = nullptr;
     QRadioButton *m_styleWindows = nullptr;
-    QComboBox *m_soundCombo = nullptr;   // None / System default / bundled tones
+    QComboBox *m_soundCombo = nullptr;   // the Direct sound: None / System default / bundled tones
+    QComboBox *m_groupSoundCombo = nullptr; // the Group sound: Same as direct messages / the same list
     QComboBox *m_ringtoneCombo = nullptr; // incoming-call ringtone
     QComboBox *m_outgoingRingtoneCombo = nullptr; // outgoing-call (calling…) tone
 
@@ -221,6 +255,10 @@ private:
     QCheckBox *m_folderSync = nullptr;
     QLabel *m_folderSyncStatus = nullptr;
     QPushButton *m_folderSyncNow = nullptr;
+    // Settings sync row; filled only by setSettingsSyncUi().
+    QCheckBox *m_settingsSync = nullptr;
+    QLabel *m_settingsSyncStatus = nullptr;
+    QPushButton *m_settingsSyncNow = nullptr;
     QCheckBox *m_detailedLogging = nullptr;
     QComboBox *m_themeCombo = nullptr;
     QComboBox *m_chatPatternCombo = nullptr;
@@ -246,6 +284,9 @@ private:
     // Account tab
     QLabel *m_displayNameLabel = nullptr;
     QLabel *m_serverUrlLabel = nullptr;
+    QLabel *m_connectedThroughLabel = nullptr;   // #185: only while on a door
+    QWidget *m_entryOffers = nullptr;            // #185: the offers of a way in (refreshEntryOffers)
+    QPointer<class EntryController> m_entries;   // not owned
     QLabel *m_ncVersionLabel = nullptr;
     QLabel *m_talkVersionLabel = nullptr;
     QLabel *m_talqVersionLabel = nullptr;

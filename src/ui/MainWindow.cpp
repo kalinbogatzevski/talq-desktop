@@ -23,6 +23,7 @@
 #include "core/TalkRefusalPolicy.h"
 #include "core/UpdateInstallGatePolicy.h"
 #include "core/TopicOpenPolicy.h"
+#include "core/UnreadToggleLogic.h"
 #include "core/VoiceRecorder.h"
 #include <QDir>
 #include <QFileInfo>
@@ -50,15 +51,19 @@
 #include "core/FolderStore.h"
 #include "core/FolderSyncController.h"
 #include "core/FolderSyncUiLogic.h"
+#include "core/SettingsSyncController.h"
+#include "core/SettingsSyncNative.h"
 #include "core/SidebarGroupModeLogic.h"
 #include "core/TalkToken.h"
 #include "core/ServerCapabilities.h"
 #include "core/ShutdownWatchdog.h"
 #include "core/NotificationManager.h"
+#include "core/ChatSoundLogic.h"
 #include "core/PushClient.h"
 #include "core/SignalingClient.h"
 #include "core/CallManager.h"
 #include "core/Diagnostics.h"
+#include "core/EntryController.h"
 #include "core/EncodeTier.h"
 #include "core/UserStatusManager.h"
 #include "ui/StatusPopover.h"
@@ -137,6 +142,10 @@ static_assert(talq::kSidebarGroupNone == SidebarPainter::GroupNone
               && talq::kSidebarGroupTags == SidebarPainter::GroupTags
               && talq::kSidebarGroupFolders == SidebarPainter::GroupFolders,
               "Sidebar/groupMode values must match SidebarPainter::GroupMode");
+
+// The Unread button's shortcut (#190). Checked free against every QShortcut, QAction and key
+// handler in the app when it was added; the button's tooltip shows the same sequence.
+static const char kUnreadViewKeys[] = "Ctrl+Shift+U";
 
 // A message's body as plain text, substituting a file placeholder when empty.
 //
@@ -300,6 +309,14 @@ MainWindow::~MainWindow()
     if (m_folderSync) {
         disconnect(m_folderSync, nullptr, this, nullptr);
         m_folderSync->detach();
+    }
+    // Settings sync: the same, as a quit (the sidecar is KEPT, so a change made in the last seconds
+    // is found by the diff at the next start). The focus signal goes first: tearing the window down
+    // changes the focused window, and nothing may run into a window being destroyed.
+    disconnect(qApp, &QGuiApplication::focusWindowChanged, this, nullptr);
+    if (m_settingsSync) {
+        disconnect(m_settingsSync, nullptr, this, nullptr);
+        m_settingsSync->detach(/*forgetSidecar*/ false);
     }
     if (m_noticeTimer)
         m_noticeTimer->stop();
@@ -470,6 +487,37 @@ MainWindow::MainWindow(
     connect(qApp, &QGuiApplication::commitDataRequest, this, [this]() { m_folderSyncQuitting = true; });
     connect(qApp, &QCoreApplication::aboutToQuit, this, &MainWindow::stopFolderSyncForQuit);
 
+    // Settings sync (#67, spec 2026-12-07-settings-sync-design.md). Its own controller, switch and
+    // file, independent of folder sync. It applies what another device chose through the applier
+    // below (the same setters a pick uses), and every local writer of the seven settings nudges it
+    // (noteSettingsChange); it judges everything else. Its slots here only push the Settings row and
+    // write the switch key back to off after a refused first cycle.
+    m_settingsSync = new SettingsSyncController(m_api, this);
+    m_settingsSync->setApplier([this](const talq::settingssync::LocalMap &values) { applySyncedSettings(values); });
+    connect(m_settingsSync, &SettingsSyncController::stateChanged, this, &MainWindow::pushSettingsSyncUi);
+    connect(m_settingsSync, &SettingsSyncController::enableFinished, this,
+            [this](bool ok, const QString &reasonText) {
+        if (!ok && !m_folderSyncStopped) {
+            const QString key = talq::settingssync::enabledKey(m_settingsSyncScope);
+            if (!key.isEmpty())
+                m_settings.setValue(key, false);   // the controller has already turned itself off
+        }
+        m_settingsSyncRefusal = ok ? QString() : reasonText;
+        pushSettingsSyncUi();
+    });
+    // Settings sync's "in front" (S15) is the APPLICATION's: some TalQ window is active. Judged on
+    // every change of the focused window, not on this window's own activation, so leaving TalQ from
+    // Settings or the call window stops the poll too (checkSettingsSyncFront). Cut in ~MainWindow.
+    connect(qApp, &QGuiApplication::focusWindowChanged, this, [this]() { checkSettingsSyncFront(); });
+    // The message sound's writers (Settings and the tray's Sound submenu) and "Count muted chats"
+    // all end in NotificationManager's setters.
+    if (m_notifications) {
+        connect(m_notifications, &NotificationManager::soundIdChanged, this,
+                [this]() { noteSettingsChange("message_sound"); });
+        connect(m_notifications, &NotificationManager::countMutedChatsChanged, this,
+                [this]() { noteSettingsChange("count_muted"); });
+    }
+
     buildLoginPage();
     buildChatPage();
 
@@ -535,6 +583,15 @@ MainWindow::MainWindow(
     auto *toggleDark = new QShortcut(QKeySequence("Ctrl+D"), this);
     connect(toggleDark, &QShortcut::activated, this, [this]() {
         applyThemeId(PainterTheme::cycle(m_themeId));
+    });
+
+    // Unread view on / back, the same as a tap of the search row's Unread button. Only while the
+    // chat list is on screen: on the login page there is no list to change.
+    auto *unreadView = new QShortcut(QKeySequence(QString::fromLatin1(kUnreadViewKeys)), this);
+    unreadView->setAutoRepeat(false);   // a held chord must not flip on and straight back off
+    connect(unreadView, &QShortcut::activated, this, [this]() {
+        if (m_stack && m_chatPage && m_stack->currentWidget() == m_chatPage)
+            toggleUnreadView();
     });
 
     // Start minimized: the user's setting, or a relaunch by the auto-updater
@@ -642,7 +699,7 @@ void MainWindow::buildChatPage()
     m_filterBtn->setToolTip(tr("Sort and filter conversations"));
 
     m_filterMenu = new QMenu(m_filterBtn);
-    auto *sortGroup = new QActionGroup(m_filterMenu);
+    auto *sortGroup = m_sortGroup = new QActionGroup(m_filterMenu);
     sortGroup->setExclusive(true);
     m_filterMenu->addSection(tr("Sort by"));
     struct ModeDef { const char *label; int mode; };
@@ -657,7 +714,7 @@ void MainWindow::buildChatPage()
         a->setData(d.mode);
         sortGroup->addAction(a);
     }
-    auto *filterGroup = new QActionGroup(m_filterMenu);
+    auto *filterGroup = m_filterGroup = new QActionGroup(m_filterMenu);
     filterGroup->setExclusive(true);
     m_filterMenu->addSection(tr("Show"));
     const ModeDef filterDefs[] = {
@@ -711,12 +768,26 @@ void MainWindow::buildChatPage()
             QPoint(0, m_filterBtn->height() + 2)));
     });
 
+    // One-tap "Unread" (#190): a shortcut to the menu's Unread view, not a filter of its own
+    // (core/UnreadToggleLogic.h). Checkable so a screen reader announces its state; the checked
+    // state, look and tooltip are set from the CURRENT view in restyleChrome(), so the menu,
+    // the shortcut and a synced value move it too. Mail glyph (Segoe MDL2/Fluent U+E715).
+    m_unreadBtn = new QPushButton(QStringLiteral("\uE715"), sidebarCol);
+    m_unreadBtn->setObjectName("sbIcon");
+    m_unreadBtn->setFixedSize(32, 32);
+    m_unreadBtn->setFocusPolicy(Qt::NoFocus);
+    m_unreadBtn->setCursor(Qt::PointingHandCursor);
+    m_unreadBtn->setCheckable(true);
+    m_unreadBtn->setAccessibleName(tr("Unread only"));
+    connect(m_unreadBtn, &QPushButton::clicked, this, &MainWindow::toggleUnreadView);
+
     m_searchRow = new QWidget(sidebarCol);
     auto *searchRowLayout = new QHBoxLayout(m_searchRow);
     searchRowLayout->setContentsMargins(10, 6, 10, 6);
     searchRowLayout->setSpacing(6);
     searchRowLayout->addWidget(m_homeBtn);
     searchRowLayout->addWidget(m_searchField, 1);
+    searchRowLayout->addWidget(m_unreadBtn);
     searchRowLayout->addWidget(m_filterBtn);
     auto *searchRow = m_searchRow;
 
@@ -924,21 +995,15 @@ void MainWindow::buildChatPage()
     for (QAction *a : filterGroup->actions())
         if (a->data().toInt() == savedFilter) a->setChecked(true);
 
+    // A pick in the funnel menu is a local change for settings sync (the menu and the Unread
+    // button, toggleUnreadView, are the only local writers; both nudge).
     connect(sortGroup, &QActionGroup::triggered, this, [this](QAction *a) {
-        const int m = a->data().toInt();
-        m_sidebar->setSortMode(m);
-        m_settings.beginGroup("Sidebar");
-        m_settings.setValue("sortMode", m);
-        m_settings.endGroup();
-        restyleChrome();
+        applySortMode(a->data().toInt());
+        noteSettingsChange("list_sort");
     });
     connect(filterGroup, &QActionGroup::triggered, this, [this](QAction *a) {
-        const int m = a->data().toInt();
-        m_sidebar->setFilterMode(m);
-        m_settings.beginGroup("Sidebar");
-        m_settings.setValue("filterMode", m);
-        m_settings.endGroup();
-        restyleChrome();
+        applyFilterMode(a->data().toInt());
+        noteSettingsChange("list_filter");
     });
 
     // Talk 24 tag filter, restored before the tag list arrives so the sidebar
@@ -1235,6 +1300,45 @@ void MainWindow::buildChatPage()
                 int newLevel = (notifLevel == 3) ? 0 : 3;
                 m_conversations->setNotificationLevel(modelIndex, newLevel);
             });
+        }
+
+        // A chat's own sound (#187, core/ChatSoundLogic.h). Kept on this PC only, so it needs nothing
+        // from the server and sits outside the capability gate above. Only for chats someone else
+        // writes in (one-to-one, group, public).
+        if (m_notifications && !ctxToken.isEmpty()) {
+            const int soundChatType = m_conversations->conversationTypeForToken(ctxToken);
+            if (talq::chatsound::offersChatSound(soundChatType)) {
+                QMenu *soundMenu = menu->addMenu(tr("Chat sound"));
+                // Written by a newer TalQ on this PC, or no account attached yet: shown, not changed
+                // from here (a pick would not be kept).
+                soundMenu->setEnabled(m_notifications->chatSoundsAttached()
+                                      && !m_notifications->chatSoundsReadOnly());
+                // "Default" is ticked only when the chat has no entry. An entry this build does not
+                // have (a newer TalQ's tone) ticks nothing, and picking Default removes it.
+                const QString current = m_notifications->chatSound(ctxToken);
+                auto *soundGroup = new QActionGroup(soundMenu);
+                auto addSound = [this, soundMenu, soundGroup, ctxToken, current]
+                                (const QString &id, const QString &label) {
+                    QAction *a = soundMenu->addAction(label);
+                    a->setCheckable(true);
+                    a->setChecked(id == current);
+                    a->setActionGroup(soundGroup);
+                    connect(a, &QAction::triggered, this, [this, ctxToken, current, id]() {
+                        if (id == current || !m_notifications)
+                            return;   // the one already ticked: nothing to do
+                        m_notifications->setChatSound(ctxToken, id);
+                        m_notifications->playSound(id);   // a tone auditions once; None, System default and Default stay quiet
+                    });
+                };
+                addSound(QString(), tr("Default (%1)").arg(NotificationManager::soundLabel(
+                                        m_notifications->defaultSoundForChat(soundChatType))));
+                soundMenu->addSeparator();
+                addSound(QStringLiteral("none"), tr("None"));
+                addSound(QStringLiteral("system"), tr("System default"));
+                soundMenu->addSeparator();
+                for (const auto &t : NotificationManager::bundledTones())
+                    addSound(t.first, t.second);
+            }
         }
 
         // Start a call straight from the list — TalQ's answer to Talk 24's
@@ -2470,11 +2574,26 @@ void MainWindow::buildChatPage()
         playAudioAttachment(fileId, fileName, frac, onTrack);
     });
 
-    connect(m_chatPainter, &ChatPainter::fileClicked, this, [this](int fileId, const QString &mime, const QString &fileName) {
+    connect(m_chatPainter, &ChatPainter::fileClicked, this,
+            [this](int fileId, const QString &mime, const QString &fileName, int messageId) {
         if (mime.startsWith("image/")) {
             QImage placeholder = m_chatPainter->cachedPreview(fileId);
             ImageViewerDialog *viewer = ensureImageViewer();
-            viewer->setImage(fileId, fileName, mime, placeholder);
+            // A photo of an album (core/AlbumLogic.h): the viewer steps through the
+            // album's pictures, each with the chat's thumbnail while it loads. The
+            // album of the MESSAGE clicked, opened on its picture: the same file
+            // can be in the chat twice.
+            int start = -1;
+            const QVector<talq::album::MediaItem> album =
+                m_chatPainter->albumPicturesFor(messageId, &start);
+            if (album.size() > 1 && start >= 0) {
+                const QPointer<ChatPainter> painter(m_chatPainter);
+                viewer->setAlbum(album, start, [painter](int id) {
+                    return painter ? painter->cachedPreview(id) : QImage();
+                });
+            } else {
+                viewer->setImage(fileId, fileName, mime, placeholder);
+            }
             viewer->show();
             viewer->raise();
             viewer->activateWindow();
@@ -2705,8 +2824,14 @@ void MainWindow::buildChatPage()
     // closes the call UI immediately; the revert hooks the right
     // moment server-side. Idempotent if nothing was actually stuck.
     connect(m_callManager, &CallManager::callServerLeaveAcked, this,
-            [this]() {
-        if (m_userStatus) m_userStatus->revertStuckCall();
+            [this](bool revertStatus) {
+        // CallManager decides (talq::planStatusRevertAtLeaveAck): not while a newer
+        // call of ours is running ("add to call", #183, leaves a 1:1 call and starts
+        // a group call at once, so this leave is acked with the group call already
+        // joining, and the "In a call" status Talk sets now belongs to THAT call).
+        // That revert is then owed and comes with the newer call's end, even when
+        // that call never joined.
+        if (m_userStatus && revertStatus) m_userStatus->revertStuckCall();
         // 0.40.15 — also re-poll peer user-statuses so the conversation
         // list / 1:1 header drops the "in a call" tag on the other party
         // immediately rather than waiting up to 60 s for the next poll.
@@ -2861,8 +2986,14 @@ void MainWindow::buildChatPage()
         refreshConversationTags();
     });
 
-    // Auto-upgrade: share the existing network manager used by ApiClient.
-    m_updateChecker = new UpdateChecker(m_api->networkAccessManager(), this);
+    // Auto-upgrade: a network manager of its own (#185, spec U1). ApiClient's sends
+    // every request to the server's origin through the active way in, and an
+    // organisation's update manifest and installers live on that origin: they must
+    // never be rewritten to a door, so no installer ever crosses the mesh. Nothing
+    // was lost by leaving ApiClient's manager: it sets no proxy or TLS options of
+    // its own (Qt's application-wide proxy settings apply to both alike), and update
+    // requests need none of its session cookies.
+    m_updateChecker = new UpdateChecker(new QNetworkAccessManager(this), this);
 
     // Inbound-call screen-pop. start() is a no-op until the user pairs a
     // device, so this costs an unconfigured install nothing but the object.
@@ -3438,6 +3569,8 @@ void MainWindow::sidebarSqueezedChanged()
     // In squeezed mode: hide search and settings, keep avatar only
     m_searchField->setVisible(!m_sidebarSqueezed);
     if (m_homeBtn) m_homeBtn->setVisible(!m_sidebarSqueezed);
+    // The 56 px column has room for the funnel only; Ctrl+Shift+U still works.
+    if (m_unreadBtn) m_unreadBtn->setVisible(!m_sidebarSqueezed);
     m_settingsBtn->setVisible(!m_sidebarSqueezed);
     m_profileNameLabel->setVisible(!m_sidebarSqueezed);
     if (m_statusPill) m_statusPill->setVisible(!m_sidebarSqueezed);
@@ -3913,6 +4046,17 @@ void MainWindow::relayoutWelcomeTiles()
         m_wcGrid->setColumnStretch(c, c < cols ? 1 : 0);
 }
 
+void MainWindow::setEntryController(EntryController *entries)
+{
+    // Called once, from main(), right after the window is built.
+    m_entries = entries;
+    if (entries)
+        connect(entries, &EntryController::statusChanged, this, &MainWindow::refreshWelcomeStatus);
+    if (m_settingsDialog)
+        m_settingsDialog->setEntryController(entries);
+    refreshWelcomeStatus();
+}
+
 // Repaint the Mission Control board: tile values, status LEDs, system pill.
 // Called on entry to the chat page and whenever signaling/push flip.
 void MainWindow::refreshWelcomeStatus()
@@ -3939,6 +4083,9 @@ void MainWindow::refreshWelcomeStatus()
 
     QString url = m_auth ? m_auth->serverUrl() : QString();
     url.remove(QRegularExpression(QStringLiteral("^https?://")));
+    // The tile keeps the account's own address and shows nothing new (#185, spec 5.15
+    // rule 27: "Connected through" lives in Settings only). Its tooltip is diagnostics:
+    // every way in with its last check, and empty for an account without doors.
 
     auto val = [&](const QString &big, const QString &sub) {
         return QString(
@@ -3959,10 +4106,11 @@ void MainWindow::refreshWelcomeStatus()
     // name last — which is wrong in plenty of them.
     m_welcomeNameLabel->setText(
         tr("Welcome back, %1").arg(m_auth ? m_auth->displayName() : QString()));
-    m_welcomeServerLabel->setText(val(url.isEmpty() ? QStringLiteral("offline") : url,
-                                      url.isEmpty() ? QStringLiteral("not connected")
-                                      : srvOn       ? QStringLiteral("reachable")
-                                                    : QStringLiteral("unreachable")));
+    const QString serverSub = url.isEmpty() ? QStringLiteral("not connected")
+                            : srvOn       ? QStringLiteral("reachable")
+                                          : QStringLiteral("unreachable");
+    m_welcomeServerLabel->setText(val(url.isEmpty() ? QStringLiteral("offline") : url, serverSub));
+    m_welcomeServerLabel->setToolTip(m_entries ? m_entries->statusLines().join(QLatin1Char('\n')) : QString());
     m_welcomeNcLabel->setText(val(m_auth ? m_auth->nextcloudVersion() : QStringLiteral("?"),
                                   QStringLiteral("core api")));
     m_welcomeTalkLabel->setText(val(m_auth ? m_auth->talkVersion() : QStringLiteral("?"),
@@ -4063,6 +4211,14 @@ void MainWindow::onServerReachabilityChanged(bool online)
             && talq::folderSyncHookDue(talq::FolderSyncWindowEvent::ReachabilityRestored, false,
                                        folderSyncQuitting()))
             m_folderSync->onReachabilityRestored();
+        // Settings sync's own edge: a waiting cycle or a pending change, judged there.
+        // Gated on a CERTAIN quit only, as checkSettingsSyncFront is: m_folderSyncQuitting
+        // (inside folderSyncQuitting()) is also set by a main-window close the call window
+        // outlives and by a cancelled Windows shutdown, and stays set until the main window
+        // is back, so gating on it would drop this retry and leave the cycle on its backoff.
+        if (m_settingsSync && !m_folderSyncStopped
+            && !talq::g_shutdownWatchdogArmed.load(std::memory_order_relaxed))
+            m_settingsSync->onReachabilityRestored();
     } else {
         m_offlineDots = 0;
         if (m_offlineLabel) m_offlineLabel->setText(tr("Connecting…"));
@@ -4857,6 +5013,26 @@ void MainWindow::restyleChrome()
                 .arg(hx(t.accentText), hx(t.bgHover), hx(t.bgSelected)));
     }
 
+    // Unread button (#190): mirrors the CURRENT view, whoever changed it. On = the calm accent
+    // chip pair (accentSoft fill, accentSoftInk ink, scored together in theme-conformance-test),
+    // the same on hover and press so the state never seems to drop under the pointer; off = the
+    // plain sbIcon sheet the loop above just set.
+    if (m_unreadBtn && m_sidebar) {
+        const bool on = m_sidebar->filterMode() == SidebarPainter::FilterUnread;
+        m_unreadBtn->setChecked(on);
+        const QString keys = QKeySequence(QString::fromLatin1(kUnreadViewKeys))
+                                 .toString(QKeySequence::NativeText);
+        m_unreadBtn->setToolTip((on ? tr("Show all") : tr("Show unread only"))
+                                + QStringLiteral(" (") + keys + QLatin1Char(')'));
+        if (on)
+            m_unreadBtn->setStyleSheet(QString(
+                "QPushButton{background:%1;color:%2;border:none;"
+                "border-radius:8px;font-size:14px;font-family:'Segoe Fluent Icons',"
+                "'Segoe MDL2 Assets','Segoe UI Symbol';}"
+                "QPushButton:hover,QPushButton:pressed{background:%1;color:%2;}")
+                .arg(hx(t.accentSoft), hx(t.accentSoftInk)));
+    }
+
     // m_filterMenu previously carried its own near-duplicate of the app-wide
     // QMenu sheet here (same ground/radius/padding, off by 2px on item
     // padding) plus the only item:checked rule in the app. That rule is now
@@ -5080,6 +5256,8 @@ void MainWindow::changeEvent(QEvent *event)
     // its m_conversations condition: the controller keeps its own 2-minute
     // activation gap and judges every pause, backoff and the in-flight guard
     // itself, so nothing here looks at focus, pauses or the window state.
+    // (Settings sync judges "in front" for the whole application instead:
+    // checkSettingsSyncFront.)
     if (event->type() == QEvent::ActivationChange && m_folderSync) {
         if (isActiveWindow()) {
             // Active again: a quit this window flagged did not happen. A cancelled
@@ -5122,6 +5300,9 @@ void MainWindow::hideEvent(QHideEvent *event)
     if (m_folderSync
         && talq::folderSyncHookDue(talq::FolderSyncWindowEvent::Hidden, false, folderSyncQuitting()))
         m_folderSync->onWindowDeactivated();
+    // Settings sync: a hide is leaving the front only when no other TalQ window (the call window,
+    // say) is active; the application-wide check decides.
+    checkSettingsSyncFront();
 }
 
 bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr *result)
@@ -5360,9 +5541,20 @@ void MainWindow::applyTheme(bool dark)
     applyThemeId(dark ? PainterTheme::Theme::Vivid : PainterTheme::Theme::Paper);
 }
 
-void MainWindow::applyThemeId(PainterTheme::Theme t)
+void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
 {
-    if (m_themeId == t) return;
+    if (m_themeId == t) {
+        // Settings sync's M5b: a synced theme equal to the one in effect is still STORED (an unset
+        // setting showing its default), or the store would stay unset and every cycle would apply
+        // it again.
+        if (fromSync) {
+            m_settings.beginGroup("Theme");
+            m_settings.setValue("theme", PainterTheme::themeId(t));
+            m_settings.setValue("darkMode", m_darkMode);
+            m_settings.endGroup();
+        }
+        return;
+    }
     m_themeId = t;
     m_darkMode = (t != PainterTheme::Theme::Paper);
     m_sidebar->setTheme(t);
@@ -5388,7 +5580,12 @@ void MainWindow::applyThemeId(PainterTheme::Theme t)
     m_settings.setValue("theme", PainterTheme::themeId(t));
     m_settings.setValue("darkMode", m_darkMode);
     m_settings.endGroup();
-    showThemeToast(PainterTheme::themeLabel(t));
+    // A theme another device chose is applied quietly (the change itself is the sign); a pick here
+    // (Settings, Ctrl+D, the sidebar swatch) is a local change for settings sync.
+    if (!fromSync) {
+        showThemeToast(PainterTheme::themeLabel(t));
+        noteSettingsChange("theme");
+    }
 }
 
 void MainWindow::applyDarkPalette()
@@ -6974,6 +7171,12 @@ void MainWindow::attachFolders()
         detachFolders();
         return;
     }
+    // Settings sync needs nothing from the folder store, so it attaches here, before the folder
+    // file is opened (and even when that fails). Its own guard makes a repeat a no-op.
+    attachSettingsSync(key);
+    // The chats' own sounds (#187): same key, same rule; its own guard makes a repeat a no-op too.
+    if (m_notifications)
+        m_notifications->attachChatSounds(key);
     if (m_folders->isAttached() && m_folderScopeKey == key)
         return;   // already this account's
     // A new account (or the first): the notices and the switch's memory start
@@ -7022,6 +7225,15 @@ void MainWindow::detachFolders()
     // change is a base diff and goes out at the next login.
     if (m_folderSync)
         m_folderSync->detach();
+    // Settings sync, as a sign-out: nothing is sent (logout() has cleared the credentials) and the
+    // sidecar is forgotten, so the next sign-in is a first contact where the file wins (S12).
+    if (m_settingsSync)
+        m_settingsSync->detach(/*forgetSidecar*/ true);
+    m_settingsSyncScope.clear();
+    // The chats' own sounds: forgotten in memory only, the stored value comes back at the next sign-in.
+    if (m_notifications)
+        m_notifications->detachChatSounds();
+    m_settingsSyncRefusal.clear();
     resetFolderNotices();
     onFolderSyncSwitchEvent(talq::FolderSyncSwitchEvent::Detached);   // writes nothing
     // The store detaches by the scope it captured at attach(): AuthManager::logout()
@@ -7038,6 +7250,7 @@ void MainWindow::detachFolders()
         m_sidebar->setFolders({}, false, {});
     syncGroupByMenu();   // the passive notice belongs to the account that just left
     pushFolderSyncUi();
+    pushSettingsSyncUi();
 }
 
 // ── Folder sync: the Qt plumbing around core/FolderSyncUiLogic.h ──
@@ -7171,9 +7384,198 @@ void MainWindow::stopFolderSyncForQuit()
         m_folders->flush();   // a no-op when the store is clean
     if (m_folderSync)
         m_folderSync->detach();   // no network call, no sidecar write
+    if (m_settingsSync)
+        m_settingsSync->detach(/*forgetSidecar*/ false);   // no network call; the sidecar stays
     // A fresh, empty scheduler and a stopped timer: no held or pending notice is
     // shown while the process winds down (a status change would otherwise ask again).
     resetFolderNotices();
+}
+
+// ── Settings sync (#67): the Qt plumbing around core/SettingsSyncController.h ──
+
+void MainWindow::attachSettingsSync(const QString &scopeKey)
+{
+    if (!m_settingsSync)
+        return;
+    if (m_settingsSync->isAttached() && m_settingsSyncScope == scopeKey)
+        return;   // already this account's
+    m_settingsSyncScope = scopeKey;
+    m_settingsSyncRefusal.clear();
+    // The switch is READ here and never written at attach: the key is shared by every install of
+    // TalQ on this PC. With it on, the controller arms its own sign-in pull; nothing is sent from here.
+    const QString key = talq::settingssync::enabledKey(scopeKey);
+    const bool on = !key.isEmpty() && m_settings.value(key, false).toBool();
+    m_settingsSync->attach(scopeKey, on, QApplication::activeWindow() != nullptr);
+    pushSettingsSyncUi();
+}
+
+// "In front" for settings sync (S15): some TalQ window is active. Every change of the focused window
+// and every hide of this one lands here. The answer is read one event-loop turn later (whether
+// QApplication::activeWindow() already names the new window inside the event is not verified, D36),
+// and only an EDGE reaches the controller: moving between TalQ's own windows (this one, Settings, the
+// call window, a prompt) is none. So leaving TalQ from any of them stops the poll, and hiding this
+// window while the call window is active does not.
+// Quitting (D18, no network call at quit). A quit that is certain (the shutdown watchdog's flag, or
+// the controller detached by stopFolderSyncForQuit) takes no edge at all. A real close of this window
+// only MAY quit: the call window keeps the app running, and m_folderSyncQuitting then stays set until
+// this window is shown or active again. So the edges still count while it is set, or leaving TalQ from
+// the call window would never stop the poll, but leaving sends nothing: the check the close's own
+// hide queues is posted ahead of the quit Qt posts for the last window (quitAutomatically), so it runs
+// first, and must not start a push.
+void MainWindow::checkSettingsSyncFront()
+{
+    if (!m_settingsSync)
+        return;
+    QTimer::singleShot(0, this, [this]() {
+        if (!m_settingsSync || m_folderSyncStopped
+            || talq::g_shutdownWatchdogArmed.load(std::memory_order_relaxed))
+            return;
+        const bool active = QApplication::activeWindow() != nullptr;
+        if (active == m_settingsSync->windowActive())
+            return;
+        if (active)
+            m_settingsSync->onWindowActivated();   // a pull, at most every 2 minutes; the poll starts
+        else
+            m_settingsSync->onWindowDeactivated(/*mayPush*/ !m_folderSyncQuitting);   // the poll stops
+    });
+}
+
+void MainWindow::pushSettingsSyncUi()
+{
+    if (!m_settingsDialog || !m_settingsSync)
+        return;   // the dialog is built lazily; every open pushes (openSettings)
+    if (m_folderSyncStopped)
+        return;   // stopped for a quit: the row keeps what it last showed
+    SettingsDialog::SettingsSyncUi ui;
+    ui.enabled = m_settingsSync->isEnabled();
+    ui.available = m_auth && m_auth->isLoggedIn() && m_settingsSync->isAttached();
+    QString source;
+    if (ui.enabled) {
+        source = talq::settingssync::statusLine(m_settingsSync->state(), m_settingsSync->pause(),
+                                               m_settingsSync->lastSyncedMs(),
+                                               QDateTime::currentMSecsSinceEpoch(),   // WALL clock, display only
+                                               m_settingsSync->accountNotReady());
+        ui.canSyncNow = talq::syncNowOffered(m_settingsSync->state(), m_settingsSync->pause());
+    } else {
+        source = m_settingsSyncRefusal;
+    }
+    // English source strings looked up whole, as the folder row's are ("Last synced: ..." stays
+    // English until the app's own i18n work).
+    ui.statusText = source.isEmpty() ? QString() : tr(qUtf8Printable(source));
+    m_settingsDialog->setSettingsSyncUi(ui);   // never emits (QSignalBlocker inside)
+}
+
+void MainWindow::noteSettingsChange(const char *key)
+{
+    if (m_settingsSync && !m_folderSyncStopped)
+        m_settingsSync->noteLocalChange(QString::fromLatin1(key));
+}
+
+void MainWindow::applySyncedSettings(const talq::settingssync::LocalMap &values)
+{
+    namespace ss = talq::settingssync;
+    for (auto it = values.constBegin(); it != values.constEnd(); ++it) {
+        const QString &key = it.key();
+        const ss::SettingValue &v = it.value();
+        // Defence in depth (M6): a value desktop cannot show (a phone's "Follow phone", a sound
+        // picked from a phone's list) must never reach native storage. NotificationManager rewrites
+        // an unknown sound id to chime and CallManager synthesises a ring for an unknown ringtone,
+        // so storing one would corrupt the setting.
+        if (!ss::desktopCanShow(key, v))
+            continue;
+        if (key == QLatin1String("theme")) {
+            applyThemeId(PainterTheme::themeFromId(v.token, m_themeId), /*fromSync*/ true);
+        } else if (key == QLatin1String("chat_background")) {
+            applyChatPattern(v.token, /*fromSync*/ true);
+        } else if (key == QLatin1String("list_sort")) {
+            const int mode = ss::sortModeFromWire(v.token);
+            if (mode >= 0)
+                applySortMode(mode);
+        } else if (key == QLatin1String("list_filter")) {
+            const int mode = ss::filterModeFromWire(v.token);
+            if (mode >= 0)
+                applyFilterMode(mode);
+        } else if (key == QLatin1String("message_sound")) {
+            // Stored first (M5b): setSoundId returns early on the value already in effect. Its
+            // "picked" marker (written even then) makes a synced chime read back as set, not as the
+            // first start's default. No audition: that is feedback for a person's own pick.
+            m_settings.setValue(QStringLiteral("Notifications/soundId"), v.token);
+            if (m_notifications)
+                m_notifications->setSoundId(v.token);
+        } else if (key == QLatin1String("ringtone")) {
+            // CallManager reads it at the next ring; a ring in progress is not changed.
+            m_settings.setValue(QStringLiteral("Calls/incomingRingtone"), v.token);
+        } else if (key == QLatin1String("count_muted")) {
+            // Stored first (M5b): the setter returns early on the value already in effect.
+            m_settings.setValue(QStringLiteral("Notifications/countMuted"), v.flag);
+            if (m_notifications)
+                m_notifications->setCountMutedChats(v.flag);
+        }
+    }
+    // An open Settings dialog shows the new values (its controls are re-read with signals blocked).
+    if (m_settingsDialog)
+        m_settingsDialog->reloadSyncedSettings();
+}
+
+void MainWindow::applyChatPattern(const QString &id, bool fromSync)
+{
+    m_settings.setValue(ChatPattern::settingsKey(), id);   // the same store SettingsDialog writes it to
+    if (m_chatPainter)
+        m_chatPainter->setChatPattern(ChatPattern::fromId(id));
+    if (!fromSync)
+        noteSettingsChange("chat_background");
+}
+
+void MainWindow::applySortMode(int mode)
+{
+    if (!m_sidebar)
+        return;
+    m_sidebar->setSortMode(mode);
+    if (m_sortGroup) {
+        for (QAction *a : m_sortGroup->actions()) {
+            if (a->data().toInt() == mode)
+                a->setChecked(true);
+        }
+    }
+    m_settings.beginGroup("Sidebar");
+    m_settings.setValue("sortMode", mode);
+    m_settings.endGroup();
+    restyleChrome();
+}
+
+void MainWindow::applyFilterMode(int mode)
+{
+    if (!m_sidebar)
+        return;
+    // Every change of the view forgets the Unread button's "back" (core/UnreadToggleLogic.h);
+    // toggleUnreadView() records it again after this call when the change was its own tap. Not
+    // on a re-apply of the view already on (a synced value can be the current one).
+    if (m_sidebar->filterMode() != mode)
+        m_viewBeforeUnread = SidebarPainter::FilterAll;
+    m_sidebar->setFilterMode(mode);
+    if (m_filterGroup) {
+        for (QAction *a : m_filterGroup->actions()) {
+            if (a->data().toInt() == mode)
+                a->setChecked(true);
+        }
+    }
+    m_settings.beginGroup("Sidebar");
+    m_settings.setValue("filterMode", mode);
+    m_settings.endGroup();
+    restyleChrome();
+}
+
+void MainWindow::toggleUnreadView()
+{
+    if (!m_sidebar)
+        return;
+    const talq::unreadtoggle::Tap step = talq::unreadtoggle::tap(
+        m_sidebar->filterMode(), m_viewBeforeUnread,
+        SidebarPainter::FilterUnread, SidebarPainter::FilterAll);
+    applyFilterMode(step.mode);
+    m_viewBeforeUnread = step.remembered;   // after the call: applyFilterMode forgets on a change
+    // A local pick, exactly as the menu's: settings sync must see it (list_filter).
+    noteSettingsChange("list_filter");
 }
 
 void MainWindow::pushFoldersToSidebar()
@@ -7815,6 +8217,7 @@ void MainWindow::ensureSettingsDialog()
     // its construct-a-private-engine fallback.
     m_settingsDialog->setSharedBackgroundEngine(m_callManager->backgroundEngine());
     m_settingsDialog->setCtiService(m_cti);
+    m_settingsDialog->setEntryController(m_entries.data());
     // The Settings live background preview opens a SECOND camera consumer. During
     // a call the publisher already holds the (exclusive, Windows MF) camera, so
     // the preview must not open the device or it steals it and wedges the in-call
@@ -7839,8 +8242,7 @@ void MainWindow::ensureSettingsDialog()
             });
     connect(m_settingsDialog, &SettingsDialog::chatPatternChanged,
             this, [this](const QString &id) {
-                if (m_chatPainter)
-                    m_chatPainter->setChatPattern(ChatPattern::fromId(id));
+                applyChatPattern(id, /*fromSync*/ false);
             });
     connect(m_settingsDialog, &SettingsDialog::checkForUpdatesRequested,
             this, [this]() {
@@ -7918,6 +8320,37 @@ void MainWindow::ensureSettingsDialog()
         pushFolderSyncUi();
     });
     pushFolderSyncUi();   // the row's first real state (it is built disabled and empty)
+    // Settings sync's row (#67), on the same terms: the switch key is written here, and only here
+    // (and in the refusal slot in the constructor).
+    connect(m_settingsDialog, &SettingsDialog::settingsSyncToggled, this, [this](bool on) {
+        if (m_folderSyncStopped)
+            return;   // stopped for a quit: no enable/disable, no key write
+        if (m_settingsSync && m_settingsSync->isAttached()) {
+            const QString key = talq::settingssync::enabledKey(m_settingsSyncScope);
+            if (on) {
+                m_settingsSyncRefusal.clear();
+                if (!key.isEmpty())
+                    m_settings.setValue(key, true);
+                m_settingsSync->enable();   // a first contact at once; 401/403 puts it back off
+            } else {
+                if (!key.isEmpty())
+                    m_settings.setValue(key, false);   // BEFORE disable()
+                m_settingsSync->disable();
+            }
+        }
+        pushSettingsSyncUi();   // the truth, whatever happened
+    });
+    connect(m_settingsDialog, &SettingsDialog::settingsSyncNowRequested, this, [this]() {
+        if (m_folderSyncStopped)
+            return;
+        if (m_settingsSync)
+            m_settingsSync->syncNow();   // the controller judges the in-flight guard and the pauses
+        pushSettingsSyncUi();
+    });
+    // The incoming ringtone has one writer, the Settings combo.
+    connect(m_settingsDialog, &SettingsDialog::incomingRingtoneChanged, this,
+            [this](const QString &) { noteSettingsChange("ringtone"); });
+    pushSettingsSyncUi();
 }
 
 void MainWindow::openSettings()
@@ -7927,6 +8360,7 @@ void MainWindow::openSettings()
     // After refresh(), which does not touch the row, and with the time of THIS open:
     // a cached dialog would otherwise show another account's or yesterday's line.
     pushFolderSyncUi();
+    pushSettingsSyncUi();
 }
 
 void MainWindow::openSettingsToBackgrounds()

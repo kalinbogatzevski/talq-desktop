@@ -11,6 +11,7 @@ PushClient::PushClient(ApiClient *api, QObject *parent)
     connect(&m_ws, &QWebSocket::connected, this, &PushClient::onConnected);
     connect(&m_ws, &QWebSocket::disconnected, this, &PushClient::onDisconnected);
     connect(&m_ws, &QWebSocket::textMessageReceived, this, &PushClient::onTextMessageReceived);
+    connect(m_api, &ApiClient::activeEntryChanged, this, &PushClient::onActiveEntryChanged);
 
     m_reconnectTimer.setSingleShot(true);
     connect(&m_reconnectTimer, &QTimer::timeout, this, &PushClient::start);
@@ -36,7 +37,9 @@ void PushClient::start()
     if (m_api->serverUrl().isEmpty()) return;
     m_stopped = false;
 
-    QString wsUrl = m_api->serverUrl();
+    // The active entry's origin (#185): a socket is not an HTTP request, so the
+    // request hook in ApiClient never sees it. The server URL itself on home.
+    QString wsUrl = m_api->activeServerUrl();
     wsUrl.replace("https://", "wss://").replace("http://", "ws://");
     wsUrl += "/push/ws";
     m_pushEndpoint = wsUrl;
@@ -131,6 +134,21 @@ void PushClient::onTextMessageReceived(const QString &message)
 
     qDebug() << "Push: event:" << msg;
     emit pushReceived(msg);
+}
+
+void PushClient::onActiveEntryChanged()
+{
+    // Not started (or stopped): start() reads the active entry when it runs. Signed
+    // out: the entry list empties with the credentials, before the services stop.
+    if (m_stopped || m_pushEndpoint.isEmpty() || m_api->serverUrl().isEmpty() || !m_api->isAuthenticated())
+        return;
+    qDebug() << "Push: the way in to the server changed -- reconnecting";
+    m_reconnectDelay = 2000;
+    // abort() emits disconnected() for a connected socket, which schedules the
+    // reconnect; a socket still connecting may not, so make sure one is scheduled.
+    m_ws.abort();
+    if (!m_reconnectTimer.isActive())
+        reconnect();
 }
 
 void PushClient::reconnect()

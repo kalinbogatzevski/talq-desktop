@@ -1,4 +1,5 @@
 #include "core/AuthManager.h"
+#include "core/EntryController.h"
 #include "core/InstanceProfile.h"
 #include "core/Organisation.h"
 #include "core/org/OrgLogin.h"
@@ -67,6 +68,38 @@ AuthManager::AuthManager(ApiClient *api, QObject *parent)
 {
     m_pollTimer.setInterval(2000);
     connect(&m_pollTimer, &QTimer::timeout, this, &AuthManager::pollForCredentials);
+    // The way in changed while cloud/user is undecided (#185): ask again through the
+    // new entry. It is a GET, so a second copy is harmless; the copy on the old
+    // entry stays in flight and the first answer that settles it counts. Not when an
+    // answer caused the switch (home answered while a door was provisional, or a
+    // door's 401 cleared elsewhere): that answer settles it, and a second cloud/user
+    // would only be one more request (spec 5.15 rule 19).
+    connect(m_api, &ApiClient::activeEntryChanged, this, [this]() {
+        if (m_userInfoPending && !m_api->doorAuthHold() && !(m_entries && m_entries->switchFollowsAnAnswer()))
+            sendUserInfo();
+    });
+}
+
+void AuthManager::setEntryController(EntryController *entries)
+{
+    m_entries = entries;
+    if (!entries)
+        return;
+    connect(entries, &EntryController::startRaceEnded, this, &AuthManager::resolveDeferredUserInfo);
+    // D10: a door's 401 is settled. Confirmed means home or a second entry refused
+    // the password too, which is what a 401 through home means today; otherwise the
+    // password works, so ask again. Queued: when this cloud/user's own answer settled
+    // it, that answer reaches onUserInfoAnswer first and nothing is asked twice.
+    connect(entries, &EntryController::doorAuthSettled, this, [this](bool confirmed) {
+        if (!m_userInfoPending)
+            return;
+        if (confirmed) {
+            m_userInfoPending = false;
+            failUserInfo(401);
+        } else {
+            sendUserInfo();
+        }
+    }, Qt::QueuedConnection);
 }
 
 void AuthManager::tryRestore()
@@ -268,12 +301,28 @@ void AuthManager::pollForCredentials()
             setStatus({});
             return;
         }
-        if (Organisation *org = Organisation::instance();
-            org && org->isActive() && !talq::org::sameServer(org->server(), server)) {
-            setWaiting(false);
-            setError("This server does not belong to the organisation.");
-            setStatus({});
-            return;
+        if (Organisation *org = Organisation::instance(); org && org->isActive()) {
+            // L3 (#185): a "server" on one of the organisation's accepted doors is
+            // stored as the organisation's own server. The account's address stays
+            // canonical; the door is only ever a way in, never the account.
+            QString canonical;
+            if (talq::org::sameServer(org->server(), server)) {
+                canonical = server;
+            } else {
+                for (const QString &door : org->usableEntries()) {
+                    if (talq::org::sameServer(door, server)) {
+                        canonical = org->server();
+                        break;
+                    }
+                }
+            }
+            if (canonical.isEmpty()) {
+                setWaiting(false);
+                setError("This server does not belong to the organisation.");
+                setStatus({});
+                return;
+            }
+            server = canonical;
         }
 
         // Store and apply credentials
@@ -303,42 +352,112 @@ void AuthManager::cancelLogin()
 
 void AuthManager::fetchUserInfo()
 {
-    m_api->get("cloud/user", [this](bool ok, const QJsonObject &data, int statusCode) {
-        m_restoringSession = false;
-        emit restoringChanged();
+    ++m_userInfoGen;
+    m_userInfoInFlight = 0;
+    m_userInfoPending = true;
+    m_userInfoLastStatus = 0;
+    sendUserInfo();
+    // L2 (#185): a restore with a stored app password may go through a door when home
+    // does not answer within 1.5 s. A fresh sign-in has just reached home: no race.
+    if (m_restoringSession && m_entries)
+        m_entries->beginStartRace();
+}
 
-        if (!ok) {
-            if (statusCode == 0) {
-                // Network error (DNS, timeout, no connection)
-                setError("Cannot connect to server. Check your network.");
-            } else if (statusCode == 401 || statusCode == 403) {
-                setError("Authentication failed. Please log in again.");
-                clearCredentials();
-            } else {
-                setError("Server error (" + QString::number(statusCode) + "). Try again later.");
-            }
-            setStatus({});
-            setLoggedIn(false);
-            return;
-        }
-
-        m_userId = data["id"].toString();
-        // The canonical uid, which is what WebDAV addresses a home by. Until
-        // this landed, every DAV URL in the app was built from the LOGIN NAME
-        // -- identical on a local-account server, wrong on LDAP or email
-        // login. See ApiClient::davUser().
-        m_api->setDavUserId(m_userId);
-        m_displayName = data["displayname"].toString();
-        if (m_displayName.isEmpty())
-            m_displayName = m_userId;
-
-        emit userInfoChanged();
-        setLoggedIn(true);
-        setStatus({});
-        qDebug() << "Logged in as" << m_displayName << "(" << m_userId << ")";
-
-        fetchServerInfo();
+void AuthManager::sendUserInfo()
+{
+    const int gen = m_userInfoGen;
+    // The request leaves through the entry active now (ApiClient rewrites it as it is
+    // sent), so this is the entry its answer comes from.
+    const int via = m_api->activeEntry();
+    ++m_userInfoInFlight;
+    // Marked as cloud/user: only its 2xx shows EntryController that the password gets
+    // through the entry it went to (spec 5.15 rule 9).
+    m_api->fetchCurrentUser([this, gen, via](bool ok, const QJsonObject &data, int statusCode) {
+        // A door's own refusal is no verdict on the password (D10, taken to 403 too:
+        // a door refuses some networks with 403): never a sign-out, only "cannot
+        // connect" if nothing else answers. EntryController holds that door and the
+        // start race tries the next one (rule 18). A 401 through a door reaches here
+        // as 0 while it is being confirmed (rule 8); confirming it is EntryController's.
+        if (!ok && via > 0 && statusCode == 403)
+            statusCode = 0;
+        onUserInfoAnswer(gen, ok, data, statusCode);
     });
+}
+
+void AuthManager::onUserInfoAnswer(int gen, bool ok, const QJsonObject &data, int statusCode)
+{
+    if (gen != m_userInfoGen || !m_userInfoPending)
+        return;   // an earlier attempt, or another copy has settled this one
+    if (m_userInfoInFlight > 0)
+        --m_userInfoInFlight;
+    if (ok) {
+        m_userInfoPending = false;
+        finishUserInfo(data);
+        return;
+    }
+    m_userInfoLastStatus = statusCode;
+    // D10: a door's 401, or a request held while one is unconfirmed, is no verdict.
+    // The account is kept until EntryController settles it (doorAuthSettled).
+    if (m_api->doorAuthHold())
+        return;
+    // Another copy is still out, or the start race may still find a way in: the
+    // failure is said only when nothing is left (resolveDeferredUserInfo). A 401 or
+    // 403 here came through home and is final, as today.
+    const bool refused = statusCode == 401 || statusCode == 403;
+    if (!refused && (m_userInfoInFlight > 0 || (m_entries && m_entries->startRaceRunning())))
+        return;
+    m_userInfoPending = false;
+    failUserInfo(statusCode);
+}
+
+void AuthManager::resolveDeferredUserInfo()
+{
+    if (!m_userInfoPending || m_userInfoInFlight > 0 || m_api->doorAuthHold()
+        || (m_entries && m_entries->startRaceRunning()))
+        return;
+    m_userInfoPending = false;
+    failUserInfo(m_userInfoLastStatus);
+}
+
+void AuthManager::failUserInfo(int statusCode)
+{
+    m_restoringSession = false;
+    emit restoringChanged();
+
+    if (statusCode == 0) {
+        // Network error (DNS, timeout, no connection)
+        setError("Cannot connect to server. Check your network.");
+    } else if (statusCode == 401 || statusCode == 403) {
+        setError("Authentication failed. Please log in again.");
+        clearCredentials();
+    } else {
+        setError("Server error (" + QString::number(statusCode) + "). Try again later.");
+    }
+    setStatus({});
+    setLoggedIn(false);
+}
+
+void AuthManager::finishUserInfo(const QJsonObject &data)
+{
+    m_restoringSession = false;
+    emit restoringChanged();
+
+    m_userId = data["id"].toString();
+    // The canonical uid, which is what WebDAV addresses a home by. Until
+    // this landed, every DAV URL in the app was built from the LOGIN NAME
+    // -- identical on a local-account server, wrong on LDAP or email
+    // login. See ApiClient::davUser().
+    m_api->setDavUserId(m_userId);
+    m_displayName = data["displayname"].toString();
+    if (m_displayName.isEmpty())
+        m_displayName = m_userId;
+
+    emit userInfoChanged();
+    setLoggedIn(true);
+    setStatus({});
+    qDebug() << "Logged in as" << m_displayName << "(" << m_userId << ")";
+
+    fetchServerInfo();
 }
 
 void AuthManager::fetchServerInfo()
@@ -492,6 +611,11 @@ void AuthManager::logout()
     cancelLogin();
     clearCredentials();
     m_api->cancelAll();
+    // Whatever cloud/user was still undecided has just ended with cancelAll, as before.
+    // Nothing may ask it again for the account that is leaving (#185: the entry list
+    // empties with the credentials below, which can change the active entry).
+    m_userInfoPending = false;
+    ++m_userInfoGen;
     m_api->setCredentials({}, {});
     // Clear credentials from memory (zero before releasing)
     m_password.fill(QChar(0)); m_password.clear();

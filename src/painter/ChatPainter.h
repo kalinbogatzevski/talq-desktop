@@ -16,6 +16,7 @@
 #include "painter/CodeCopyLogic.h"
 #include "painter/CodeScrollLogic.h"
 #include "painter/ClickFocusGuard.h"
+#include "core/AlbumLogic.h"
 
 class AudioPlayer;
 
@@ -135,6 +136,12 @@ public:
     QVariantMap messageAt(qreal x, qreal y);
     void setHoveredPos(qreal x, qreal y);
     QImage cachedPreview(int fileId) const { return m_previewCache.value(fileId); }
+    // The pictures of the album (core/AlbumLogic.h) the message `messageId` is in,
+    // in order, for the viewer to step through; empty when it is not in one.
+    // `position` gets where that message's picture is in the list (-1 when it is
+    // not there). By message, never by file id: the same file can be in the chat
+    // twice. Videos are left out: the viewer shows pictures only.
+    QVector<talq::album::MediaItem> albumPicturesFor(int messageId, int *position = nullptr) const;
 
     // ── Cache stats (for DebugMonitor) ──
     int avatarCacheCount() const { return m_avatarCache.size(); }
@@ -170,7 +177,9 @@ signals:
     void visibleHeightChanged();
     void hoveredIndexChanged();
     void linkActivated(const QString &url);
-    void fileClicked(int fileId, const QString &mime, const QString &fileName);
+    // `messageId` is the message the click was on: an album photo opens THAT
+    // message's album (albumPicturesFor), whatever else shares the file.
+    void fileClicked(int fileId, const QString &mime, const QString &fileName, int messageId);
     // An audio attachment was clicked. Separate from fileClicked because it is
     // a TRANSPORT gesture, not an open: it carries where along the track the
     // click landed, so the same signal serves play/pause (a hit on the button)
@@ -238,6 +247,10 @@ private:
     void updateHoverAt(const QPointF &pos);
     void refreshHoverFromCursor();
     int layoutIndexAtY(qreal viewportY) const;
+    // layoutIndexAtY, except that a point on a photo of an album gives that
+    // photo's row (the album's later rows take no height). Use it wherever the
+    // row under the pointer is acted on.
+    int rowAt(const QPointF &canvasPos) const;
     QString hitTestLink(const MessageLayout &ml, const QPointF &localPos) const;
     QString hitTestReaction(const MessageLayout &ml, const QPointF &localPos) const;
     int hitTestBodyCursor(const MessageLayout &ml, const QPointF &canvasPos) const;
@@ -374,6 +387,12 @@ private:
     // Poll card. Non-interactive by design - the dialog does the voting.
     void paintPollCard(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void paintFileAttachment(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    // Albums (core/AlbumLogic.h): the bubble behind a block that has a caption or
+    // pills, one photo's tile, and the marks of one photo (jump highlight, selection).
+    void paintAlbumFrame(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    void paintAlbumTile(QPainter *p, const MessageLayout &ml, const QRectF &fr);
+    void paintAlbumTileMarks(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    void paintSelectionCheck(QPainter *p, const QRectF &r, bool selected);
     // Audio attachment: play/pause control + progress track + clock.
     void paintAudioAttachment(QPainter *p, const MessageLayout &ml, const QRectF &fr);
     static QString formatClock(qint64 ms);
@@ -395,6 +414,24 @@ private:
     // the reader is looking at where it is (see the .cpp for why the usual
     // "content grew, so scroll" rule is wrong for this).
     void rebuildKeepingAnchor();
+    // What the view starts on, put back after a re-layout (rebuildKeepingAnchor,
+    // and the "content grew" rule when the view is on a photo of an album). On a
+    // photo it is measured from the photo's own tile or picture: a later photo of
+    // an album has no height of its own, and its totalY is the END of the block.
+    struct ViewAnchor {
+        int messageId = 0;
+        qreal offset = 0;          // from the row's top (totalY)
+        bool inAlbum = false;
+        bool onPicture = false;    // the row has a picture (fileRect)
+        qreal pictureOffset = 0;   // from the picture's top
+    };
+    ViewAnchor viewAnchor() const;
+    bool anchoredScrollY(const ViewAnchor &a, bool albumOnly, qreal *y) const;
+    // The rows' and the albums' layout caches, always together.
+    void clearLayoutCaches();
+    // The "New messages" line is going away or moving: keep the album it split
+    // apart split while this chat is open (see the .cpp for when).
+    void rememberUnreadSplit();
     void paintHoverBar(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void drawEmoji(QPainter *p, const QString &codepoints, const QRectF &rect);
     void paintMessageEmojis(QPainter *p, const MessageLayout &ml, qreal offsetY);
@@ -416,7 +453,8 @@ private:
     // exists to close — external callers (fetchFilePreview) must always use
     // the default isRetry=false.
     void requestFilePreview(int fileId, bool isRetry = false);
-    void evictPreviewCache();
+    // keepFileId: the preview just stored, never the one dropped (0 = none).
+    void evictPreviewCache(int keepFileId = 0);
 
     // ── State ──
     MessageListModel *m_model = nullptr;
@@ -498,6 +536,24 @@ private:
     // instead of re-running QTextDocument::setHtml + grapheme scan. Cleared
     // when width/theme/font changes invalidate every entry.
     QHash<int, QPair<QString, MessageLayout>> m_layoutCache;
+    // The same for albums: first message id -> (the run's key, every row's layout,
+    // without the "New messages" line). Cleared with m_layoutCache
+    // (clearLayoutCaches) except when only the line moves, and trimmed to the
+    // albums of the last layout pass.
+    QHash<int, QPair<QString, QVector<MessageLayout>>> m_albumLayoutCache;
+    // Messages the "New messages" line was above when it went away or moved: an
+    // album stays split there while this chat is open (rememberUnreadSplit).
+    // Cleared on a chat switch.
+    QSet<int> m_albumSplitIds;
+    // Messages that came in while TalQ was in front with this chat open, not read
+    // yet: the line above one is there only until its read is answered, so its
+    // split is let go (rememberUnreadSplit). Filled by rebuildAllLayouts, pruned
+    // as reads move the line, cleared on a chat switch.
+    QSet<int> m_watchedArrivals;
+    // The room's newest message when this chat was opened, as the room list knew
+    // it (0: not known). None up to it came in while the reader watched, though the
+    // chat's first fetch brings them in after the cache.
+    int m_openFloorId = 0;
 
     // Link previews. The service owns the cache and the requests; the timer
     // coalesces a burst of arriving cards (a history full of links) into one
@@ -529,7 +585,26 @@ private:
     QHash<QString, qint64> m_avatarFetchedMs; // userId -> last fetch epoch-ms (TTL)
     QHash<int, QImage> m_previewCache;      // fileId -> preview image
     QHash<int, qreal> m_previewAspect;     // fileId -> height/width ratio (0 = unknown)
+    // The same ratio for album tiles, NOT dropped with the preview's bytes: an
+    // album laid out on a forgotten shape goes back to square tiles and changes
+    // shape on screen. Cleared on a chat switch and trimmed to the files the
+    // model still holds on every layout pass (rebuildAllLayouts), like the row
+    // cache: a topic switch or the model's trim of old rows keeps the chat open.
+    QHash<int, qreal> m_albumAspect;
     QSet<int> m_previewPending;            // in-flight preview requests
+    // An album's tiles, each preview scaled and CROPPED to its tile once
+    // (paintAlbumTile), by file id: only what is painted. Redone when the preview
+    // or the tile size changes; cleared on a chat switch. Past 64 the tile drawn
+    // longest ago goes, one at a time: a tile on screen is drawn on every paint,
+    // and its copy may be all that is left once its preview was evicted.
+    struct TileImage {
+        qint64 source = 0;   // QImage::cacheKey() of the preview it was made from
+        QSize size;
+        QImage image;
+        quint64 used = 0;    // m_tileUse when last drawn
+    };
+    QHash<int, TileImage> m_tileImages;
+    quint64 m_tileUse = 0;
     QHash<int, int> m_previewAttempts;     // fileId -> retry count (NC generates previews async)
 
     // ── Selection state ──

@@ -17,6 +17,10 @@ public:
     // mirrorServer: pre-fills the optional server field (a server typed on the sign-in screen).
     OrganisationDialog(Organisation *org, const QString &mirrorServer, QWidget *parent = nullptr);
 
+    // An address's host as rich text, its registrable domain in bold so a look-alike
+    // stands out. Also Settings' offer of a door the organisation added (#185).
+    static QString hostHtml(const QString &server);
+
 private:
     void showCard();
     void setBusy(bool busy);
@@ -32,4 +36,5 @@ private:
     QLabel *m_cardName = nullptr;
     QLabel *m_cardWelcome = nullptr;
     QLabel *m_cardServer = nullptr;
+    QLabel *m_cardDoors = nullptr;   // "Also reachable through: ..." (#185)
 };

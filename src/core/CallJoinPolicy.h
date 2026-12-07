@@ -269,6 +269,33 @@ inline CallEndPlan planCallEnd(const JoinPostLedger &l, bool joinConfirmed, int6
     return p;
 }
 
+// A leave was acked (callServerLeaveAcked). The "In a call" status Talk set for
+// that call may be reverted only when no newer call of ours is running: #183 "add
+// to call" leaves a 1:1 call and starts a group call at once, so the 1:1 leave is
+// acked while the group call joins, and the status then belongs to the group call.
+// The revert is then OWED and comes when that newer call has ended, even if it never
+// sent a join POST (planCallEnd gives such an end no revert of its own, and the
+// status the 1:1 call set would otherwise stay until the next login).
+struct LeaveAckStatusPlan {
+    bool notify = false;     // emit callServerLeaveAcked (its refreshes run either way)
+    bool revertNow = false;  // ...with revertStatus = this
+    bool owedAfter = false;  // a revert still waits for the newer call to end
+};
+
+inline LeaveAckStatusPlan planStatusRevertAtLeaveAck(bool revertThisCall, bool revertOwed,
+                                                     bool newerCallRunning)
+{
+    LeaveAckStatusPlan p;
+    if (!revertThisCall && !revertOwed) return p;   // nothing of ours to revert
+    if (newerCallRunning) {
+        p.notify = revertThisCall;   // as before: refresh after the leave, no revert
+        p.owedAfter = true;
+        return p;
+    }
+    p.notify = p.revertNow = true;
+    return p;
+}
+
 enum class LateCommitAction { Nothing, Leave };
 
 // The timed check after the hold: GET call/{token} for the call that ended.

@@ -210,7 +210,8 @@ void LinkPreviewService::startResolve(const QString &url)
             it->state = Entry::Ready;
             it->data = card;
             it->thumbPath = self->m_api
-                ? talq::linkpreview::thumbPathFor(card.thumbUrl, self->m_api->serverUrl())
+                ? talq::linkpreview::thumbPathFor(card.thumbUrl, self->m_api->serverUrl(),
+                                                 self->m_api->entries())
                 : QString();
             const QString thumbPath = it->thumbPath;
             emit self->cardReady(url);

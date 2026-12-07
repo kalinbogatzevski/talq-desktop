@@ -2,9 +2,11 @@
 
 #include <QJsonObject>
 #include <QObject>
+#include <QPointer>
 #include <QSettings>
 #include <QTimer>
 #include "core/ApiClient.h"
+#include "core/EntryController.h"
 #include "core/ServerCapabilities.h"
 
 /**
@@ -107,6 +109,11 @@ public:
     bool supportsConversationPresets() const { return m_capabilities.supportsConversationPresets(); }
     bool supportsVoiceRooms() const { return m_capabilities.supportsVoiceRooms(); }
 
+    // The ways in to the server (#185): a restore races home against the doors
+    // (EntryController::beginStartRace), and a door's 401 never signs out by
+    // itself. Unset, or with no doors, the restore is exactly as before.
+    void setEntryController(EntryController *entries);
+
     Q_INVOKABLE void tryRestore();
     Q_INVOKABLE void startLogin(const QString &serverUrl);
     Q_INVOKABLE void cancelLogin();
@@ -126,6 +133,14 @@ private:
     void initiateLoginFlow();
     void pollForCredentials();
     void fetchUserInfo();
+    // One more copy of the cloud/user GET of the current fetchUserInfo, through
+    // whichever entry is active now; the first answer that settles it counts.
+    void sendUserInfo();
+    void onUserInfoAnswer(int gen, bool ok, const QJsonObject &data, int statusCode);
+    // A failure that waited for the start race or for a door's 401 to settle.
+    void resolveDeferredUserInfo();
+    void finishUserInfo(const QJsonObject &data);
+    void failUserInfo(int statusCode);
     void fetchServerInfo();
     void setError(const QString &msg);
     void setStatus(const QString &msg);
@@ -135,6 +150,13 @@ private:
     void clearCredentials();
 
     ApiClient *m_api;
+    QPointer<EntryController> m_entries;
+    // fetchUserInfo: its generation (a late answer of an earlier one is ignored),
+    // the copies still out, whether it is still undecided, and the last failure.
+    int m_userInfoGen = 0;
+    int m_userInfoInFlight = 0;
+    bool m_userInfoPending = false;
+    int m_userInfoLastStatus = 0;
     QSettings m_settings;
     QTimer m_pollTimer;
     bool m_loggedIn = false;

@@ -28,6 +28,7 @@
 #include <QResizeEvent>
 #include <QScreen>
 #include <QSettings>
+#include <QShortcut>
 #include <QShowEvent>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -182,6 +183,36 @@ ImageViewerDialog::ImageViewerDialog(ApiClient *api, ImageClipboard *clipboard, 
         menu.exec(p);
     });
 
+    // Album navigation (setAlbum): an arrow at each side of the picture, and the
+    // Left/Right keys. The arrows never take focus, so the keys keep stepping
+    // after a click on one; the keys are shortcuts of this window, so they work
+    // whichever child has focus, and are switched on only in an album.
+    auto makeNav = [&](const QString &glyph, const QString &tip) {
+        auto *b = new QPushButton(glyph, this);
+        b->setFlat(true);
+        b->setFixedSize(44, 64);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setToolTip(tip);
+        b->setAccessibleName(tip);
+        b->setStyleSheet(QStringLiteral(
+            "QPushButton { background: %1; color: %2; font-size: 28px; border: none; border-radius: 8px; }"
+            "QPushButton:hover { background: %3; }"
+        ).arg(rgba(th.bgSidebar, 0.55), ink, rgba(th.bgSidebar, 0.85)));
+        b->hide();
+        return b;
+    };
+    m_prevBtn = makeNav(QStringLiteral("\u2039"), tr("Previous picture (Left arrow)"));
+    m_nextBtn = makeNav(QStringLiteral("\u203A"), tr("Next picture (Right arrow)"));
+    connect(m_prevBtn, &QPushButton::clicked, this, [this]() { stepAlbum(-1); });
+    connect(m_nextBtn, &QPushButton::clicked, this, [this]() { stepAlbum(1); });
+    m_prevKey = new QShortcut(QKeySequence(Qt::Key_Left), this);
+    m_nextKey = new QShortcut(QKeySequence(Qt::Key_Right), this);
+    m_prevKey->setEnabled(false);
+    m_nextKey->setEnabled(false);
+    connect(m_prevKey, &QShortcut::activated, this, [this]() { stepAlbum(-1); });
+    connect(m_nextKey, &QShortcut::activated, this, [this]() { stepAlbum(1); });
+
     restoreSavedGeometry();
 }
 
@@ -314,6 +345,92 @@ void ImageViewerDialog::zoomByStep(bool zoomIn)
 void ImageViewerDialog::setImage(int fileId, const QString &fileName, const QString &mime,
                                  const QImage &placeholder)
 {
+    clearAlbum();   // one picture: nothing to step through
+    loadImage(fileId, fileName, mime, placeholder);
+}
+
+void ImageViewerDialog::setAlbum(const QVector<talq::album::MediaItem> &items, int startPos,
+                                 const std::function<QImage(int)> &placeholderFor)
+{
+    if (items.isEmpty())
+        return;
+    m_album = items;
+    m_placeholderFor = placeholderFor;
+    // A position, not a file id: the same file can be in one album twice.
+    showAlbumItem(qBound(0, startPos, int(items.size()) - 1));
+}
+
+void ImageViewerDialog::showAlbumItem(int pos)
+{
+    if (pos < 0 || pos >= m_album.size())
+        return;
+    m_albumPos = pos;
+    const talq::album::MediaItem item = m_album.at(pos);
+    const QImage placeholder = m_placeholderFor ? m_placeholderFor(item.fileId) : QImage();
+    // With no thumbnail to show, the picture stepped away from would stay up under
+    // this one's name until the full size arrives.
+    if (placeholder.isNull()) {
+        m_scene->clear();
+        m_item = nullptr;
+        m_currentImage = QImage();
+    }
+    updateAlbumNav();
+    loadImage(item.fileId, item.fileName, item.mime, placeholder);
+}
+
+// No wrap-around: the ends of the album are where it ends.
+void ImageViewerDialog::stepAlbum(int delta)
+{
+    if (m_album.size() < 2 || m_albumPos < 0)
+        return;
+    const int pos = m_albumPos + delta;
+    if (pos >= 0 && pos < m_album.size())
+        showAlbumItem(pos);
+}
+
+void ImageViewerDialog::clearAlbum()
+{
+    m_album.clear();
+    m_albumPos = -1;
+    m_placeholderFor = nullptr;
+    updateAlbumNav();
+}
+
+void ImageViewerDialog::updateAlbumNav()
+{
+    const bool on = m_album.size() > 1 && m_albumPos >= 0;
+    // Left/Right step only in an album: on a single picture they still pan it when zoomed in.
+    if (m_prevKey) m_prevKey->setEnabled(on);
+    if (m_nextKey) m_nextKey->setEnabled(on);
+    if (m_prevBtn) m_prevBtn->setVisible(on && m_albumPos > 0);
+    if (m_nextBtn) m_nextBtn->setVisible(on && m_albumPos < m_album.size() - 1);
+    positionAlbumNav();
+}
+
+// An arrow at each side of the picture, half way down.
+void ImageViewerDialog::positionAlbumNav()
+{
+    if (!m_prevBtn || !m_nextBtn || !m_view)
+        return;
+    const QRect v = m_view->geometry();
+    const int y = v.top() + (v.height() - m_prevBtn->height()) / 2;
+    m_prevBtn->move(v.left() + 12, y);
+    m_nextBtn->move(v.left() + v.width() - 12 - m_nextBtn->width(), y);
+    m_prevBtn->raise();
+    m_nextBtn->raise();
+}
+
+QString ImageViewerDialog::titleText() const
+{
+    if (m_album.size() > 1 && m_albumPos >= 0)
+        return m_currentFileName + QStringLiteral("   \u00B7   ")
+            + tr("%1 of %2").arg(m_albumPos + 1).arg(m_album.size());
+    return m_currentFileName;
+}
+
+void ImageViewerDialog::loadImage(int fileId, const QString &fileName, const QString &mime,
+                                  const QImage &placeholder)
+{
     // A photo replaces a picture: drop any picture still on its way, and take the
     // photo-sized window back (a picture's own window size is never saved).
     ++m_pictureSeq;
@@ -342,25 +459,26 @@ void ImageViewerDialog::setImage(int fileId, const QString &fileName, const QStr
         // Loading feedback: the full-res fetch can take a while on slow
         // links, during which only the upscaled thumbnail shows. Make that
         // explicit instead of looking like a "stuck on thumbnail" bug.
-        m_titleBar->setText(m_currentFileName + QStringLiteral("   ·   ") + tr("Loading full image…"));
+        m_titleBar->setText(titleText() + QStringLiteral("   ·   ") + tr("Loading full image…"));
         m_api->fetchFileImage(fileId, maxDim, this,
             [this, fileId](const QImage &img, const QString &err) {
             if (fileId != m_currentFileId) return; // user navigated away
             if (!img.isNull()) {
                 applyPixmap(img);
-                m_titleBar->setText(m_currentFileName);
+                m_titleBar->setText(titleText());
             } else {
-                m_titleBar->setText(m_currentFileName + QStringLiteral("   ·   ")
+                m_titleBar->setText(titleText() + QStringLiteral("   ·   ")
                     + (err.isEmpty() ? tr("Couldn't load full image") : err));
             }
         });
     } else {
-        m_titleBar->setText(m_currentFileName);
+        m_titleBar->setText(titleText());
     }
 }
 
 void ImageViewerDialog::showPicture(const QString &title, const QString &path)
 {
+    clearAlbum();   // a person's or a group's picture is never part of an album
     const int seq = ++m_pictureSeq;
     const bool wasHidden = !isVisible();
     // A second request while the first is still loading must not take the "may still be
@@ -472,6 +590,7 @@ void ImageViewerDialog::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     if (m_toast && m_toast->isVisible()) positionToast();
+    positionAlbumNav();
 }
 
 void ImageViewerDialog::contextMenuEvent(QContextMenuEvent *event)

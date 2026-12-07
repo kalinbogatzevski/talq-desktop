@@ -37,6 +37,18 @@
 
 namespace talq {
 
+// Set once warmCallPluginsNow() has returned, or when warm-up is switched off. The
+// ring pre-build (#130 part 2, RingPrebuildPolicy.h) waits for it: a publisher build
+// that starts while the plugins still load waits on GStreamer's plugin lock on the
+// UI thread, and the ring window would freeze for that long.
+inline std::atomic<bool> &callWarmupFinishedFlag()
+{
+    static std::atomic<bool> finished{false};
+    return finished;
+}
+
+inline bool callWarmupFinished() { return callWarmupFinishedFlag().load(); }
+
 // The hardware (or software) H.264 encoder makeWebrtcVideoEncoder() would take
 // first on this machine, or nullptr. Mirrors the gates in that loop; keep the two
 // in step.
@@ -126,13 +138,17 @@ inline void warmCallPluginsNow()
     qInfo().noquote() << "CallWarmup: loaded" << loaded << "plugin feature(s) in"
                       << total.elapsed() << "ms"
                       << (slow.isEmpty() ? QString() : QStringLiteral("— ") + slow.join(QStringLiteral(", ")));
+    callWarmupFinishedFlag().store(true);
 }
 
 // Once per process; returns at once. Cheap to call from every state change.
 inline void startCallWarmup()
 {
     static std::atomic<bool> started{false};
-    if (qEnvironmentVariableIsSet("TALQ_NO_CALL_WARMUP")) return;
+    if (qEnvironmentVariableIsSet("TALQ_NO_CALL_WARMUP")) {
+        callWarmupFinishedFlag().store(true);   // nothing to wait for
+        return;
+    }
     if (started.exchange(true)) return;
     QThreadPool::globalInstance()->start([] { warmCallPluginsNow(); });
 }

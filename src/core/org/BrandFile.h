@@ -12,6 +12,7 @@
 #include <QByteArray>
 #include <QHash>
 #include <QString>
+#include <QStringList>
 
 #include <optional>
 
@@ -58,7 +59,9 @@ std::optional<OpenedBrand> openEnvelope(const QByteArray &envelope, const QByteA
                                         const QHash<QString, QByteArray> &trusted = trustedSigningKeys());
 
 // What a refreshed file does with the held brand (held == nullptr: the first file):
-//   Accept       newer, same server and erp (a cti, hpb or updates change applies);
+//   Accept       newer, same server and erp (a cti, hpb, updates or "entries" change
+//                applies; a door the file adds is listed but not USED until the user
+//                accepts it, see acceptedEntries below);
 //   Same         the very same payload bytes;
 //   Refuse       older, or the same issued with other bytes: an old file never returns;
 //   HoldPending  newer with another server or erp: offered, never applied by itself.
@@ -73,6 +76,27 @@ ReplayDecision decideReplay(const BrandPayload *held, const BrandPayload &incomi
 // Whether the server or the ERP address differs: what makes decideReplay
 // answer HoldPending.
 bool addressChanged(const BrandPayload &held, const BrandPayload &incoming);
+
+// "entries" (#185). Every door receives the app password, so a door is used only
+// after the user has accepted it: no password goes to a new host before the user
+// has seen the change, even with a stolen signing key (spec D6). Desktop records
+// that consent as a list of accepted doors kept beside the stored brand
+// (Organisation), instead of holding the whole refreshed file. Two reasons: nothing
+// on desktop applies a held file, so a hold would also block every later cti, hpb
+// or updates change; and an older build, which does not know the key, takes a file
+// that adds a door, so after the upgrade only a record can tell which doors the
+// user has seen. The record only narrows the signed list: a door is usable only
+// when the active file lists it AND the record names it.
+//
+// The doors in fileEntries that record names, in the file's order. Hosts are compared
+// whole (sameServer: host, port with 443 when none is written, and path), never by
+// suffix: "the same domain" would need the Public Suffix List, which Qt has no public
+// API for. A door that is taken away and later listed again needs a new tap.
+QStringList acceptedEntries(const QStringList &fileEntries, const QStringList &record);
+
+// The doors in fileEntries that record does not name. They stay listed but unused
+// until the user accepts them.
+QStringList entriesAwaitingTap(const QStringList &fileEntries, const QStringList &record);
 
 // Whether a desktop-only address differs (cti, hpb, updates). Such a change is
 // not held: decideReplay accepts it with the file.

@@ -1,4 +1,5 @@
 #include "LayoutEngine.h"
+#include "core/AlbumLogic.h"
 #include "core/ClientRef.h"
 #include "BodyDoc.h"
 #include "core/EmojiData.h"
@@ -10,6 +11,70 @@
 #include <QtMath>
 
 static const QRegularExpression s_htmlTagRe(QStringLiteral("<[^>]*>"));
+
+// The message's own data, copied from the model for painting. Shared by a
+// single row and an album's rows, so the two cannot read a field differently.
+static void readModelRow(MessageLayout &ml, QAbstractListModel *model, int modelRow,
+                         const QString &myUserId)
+{
+    ml.modelRow = modelRow;
+    auto idx = model->index(modelRow);
+    ml.messageId    = model->data(idx, MessageListModel::IdRole).toInt();
+    ml.actorName    = model->data(idx, MessageListModel::ActorNameRole).toString();
+    ml.actorId      = model->data(idx, MessageListModel::ActorIdRole).toString();
+    ml.bodyHtml     = model->data(idx, MessageListModel::MessageTextRole).toString();
+    ml.timeString          = model->data(idx, MessageListModel::TimeStringRole).toString();
+    ml.timestamp           = model->data(idx, MessageListModel::TimestampRole).toLongLong();
+    ml.lastEditTimestamp   = model->data(idx, MessageListModel::LastEditTimestampRole).toLongLong();
+    ml.sentWith            = talq::clientref::label(model->data(idx, MessageListModel::ReferenceIdRole).toString());
+    ml.isSystem     = model->data(idx, MessageListModel::IsSystemRole).toBool();
+    ml.showDateSep  = model->data(idx, MessageListModel::ShowDateSeparatorRole).toBool();
+    ml.dateString   = model->data(idx, MessageListModel::DateStringRole).toString();
+    ml.isRead       = model->data(idx, MessageListModel::IsReadRole).toBool();
+    ml.sendStatus   = model->data(idx, MessageListModel::SendStatusRole).toString();
+    ml.replyToAuthor = model->data(idx, MessageListModel::ReplyToAuthorRole).toString();
+    ml.replyToId     = model->data(idx, MessageListModel::ReplyToIdRole).toInt();
+    ml.replyToText  = model->data(idx, MessageListModel::ReplyToTextRole).toString();
+    ml.reactions    = model->data(idx, MessageListModel::ReactionsRole).toString();
+    ml.reactionsSelf = model->data(idx, MessageListModel::ReactionsSelfRole).toStringList();
+    ml.pollId       = model->data(idx, MessageListModel::PollIdRole).toInt();
+    ml.pollQuestion = model->data(idx, MessageListModel::PollQuestionRole).toString();
+    ml.previewUrls  = model->data(idx, MessageListModel::LinkPreviewUrlsRole).toStringList();
+
+    // File attachment
+    ml.hasFile  = model->data(idx, MessageListModel::HasFileRole).toBool();
+    ml.fileId   = model->data(idx, MessageListModel::FileIdRole).toInt();
+    ml.fileName = model->data(idx, MessageListModel::FileNameRole).toString();
+    ml.filePath = model->data(idx, MessageListModel::FilePathRole).toString();
+    ml.fileMime = model->data(idx, MessageListModel::FileMimeRole).toString();
+    ml.fileSize = model->data(idx, MessageListModel::FileSizeRole).toLongLong();
+    ml.fileHideDownload =
+        model->data(idx, MessageListModel::FileHideDownloadRole).toBool();
+    ml.fileHasPreview = !model->data(idx, MessageListModel::FilePreviewRole).toString().isEmpty();
+
+    ml.isOwn = (ml.actorId == myUserId);
+}
+
+// Where the emoji clusters of the body are (read-only; no document mutation).
+static void collectEmojiRuns(MessageLayout &ml)
+{
+    if (!ml.bodyDoc)
+        return;
+    QString plain = ml.bodyDoc->toPlainText();
+    QTextBoundaryFinder bf(QTextBoundaryFinder::Grapheme, plain);
+    int start = 0;
+    bf.setPosition(0);
+    int next = bf.toNextBoundary();
+    while (next != -1) {
+        int end = next;
+        QString cluster = plain.mid(start, end - start);
+        if (EmojiData::isEmojiCluster(cluster)) {
+            ml.emojiRuns.append({start, cluster});
+        }
+        start = end;
+        next = bf.toNextBoundary();
+    }
+}
 
 std::pair<qreal, qreal> LayoutEngine::fileRectSize(
     const QString &mime, qreal maxWidth, qreal maxThumbW,
@@ -55,49 +120,15 @@ MessageLayout LayoutEngine::computeLayout(
     const QVector<talq::linkpreview::ReadyCard> &linkCards)
 {
     MessageLayout ml;
-    ml.modelRow = modelRow;
     ml.totalY = startY;
 
     // Fetch data from model
-    auto idx = model->index(modelRow);
-    ml.messageId    = model->data(idx, MessageListModel::IdRole).toInt();
-    ml.actorName    = model->data(idx, MessageListModel::ActorNameRole).toString();
-    ml.actorId      = model->data(idx, MessageListModel::ActorIdRole).toString();
-    ml.bodyHtml     = model->data(idx, MessageListModel::MessageTextRole).toString();
-    ml.timeString          = model->data(idx, MessageListModel::TimeStringRole).toString();
-    ml.timestamp           = model->data(idx, MessageListModel::TimestampRole).toLongLong();
-    ml.lastEditTimestamp   = model->data(idx, MessageListModel::LastEditTimestampRole).toLongLong();
-    ml.sentWith            = talq::clientref::label(model->data(idx, MessageListModel::ReferenceIdRole).toString());
-    ml.isSystem     = model->data(idx, MessageListModel::IsSystemRole).toBool();
-    ml.showDateSep  = model->data(idx, MessageListModel::ShowDateSeparatorRole).toBool();
-    ml.dateString   = model->data(idx, MessageListModel::DateStringRole).toString();
-    ml.isRead       = model->data(idx, MessageListModel::IsReadRole).toBool();
-    ml.sendStatus   = model->data(idx, MessageListModel::SendStatusRole).toString();
-    ml.replyToAuthor = model->data(idx, MessageListModel::ReplyToAuthorRole).toString();
-    ml.replyToId     = model->data(idx, MessageListModel::ReplyToIdRole).toInt();
-    ml.replyToText  = model->data(idx, MessageListModel::ReplyToTextRole).toString();
-    ml.reactions    = model->data(idx, MessageListModel::ReactionsRole).toString();
-    ml.reactionsSelf = model->data(idx, MessageListModel::ReactionsSelfRole).toStringList();
-    ml.pollId       = model->data(idx, MessageListModel::PollIdRole).toInt();
-    ml.pollQuestion = model->data(idx, MessageListModel::PollQuestionRole).toString();
-    ml.previewUrls  = model->data(idx, MessageListModel::LinkPreviewUrlsRole).toStringList();
-
-    // File attachment
-    ml.hasFile  = model->data(idx, MessageListModel::HasFileRole).toBool();
-    ml.fileId   = model->data(idx, MessageListModel::FileIdRole).toInt();
-    ml.fileName = model->data(idx, MessageListModel::FileNameRole).toString();
-    ml.filePath = model->data(idx, MessageListModel::FilePathRole).toString();
-    ml.fileMime = model->data(idx, MessageListModel::FileMimeRole).toString();
-    ml.fileSize = model->data(idx, MessageListModel::FileSizeRole).toLongLong();
-    ml.fileHideDownload =
-        model->data(idx, MessageListModel::FileHideDownloadRole).toBool();
-
-    ml.isOwn = (ml.actorId == myUserId);
+    readModelRow(ml, model, modelRow, myUserId);
 
     // Grouping: same author, within 300s, neither is system
     ml.isGrouped = !ml.isSystem && !prevIsSystem
         && !ml.actorId.isEmpty() && ml.actorId == prevActorId
-        && prevTimestamp > 0 && qAbs(model->data(idx, MessageListModel::TimestampRole).toLongLong() - prevTimestamp) < 300;
+        && prevTimestamp > 0 && qAbs(ml.timestamp - prevTimestamp) < 300;
 
     // If showing date separator, never group
     if (ml.showDateSep)
@@ -255,22 +286,7 @@ MessageLayout LayoutEngine::computeLayout(
     }
 
     // ── Detect emoji cluster runs (read-only; no document mutation) ──
-    if (ml.bodyDoc) {
-        QString plain = ml.bodyDoc->toPlainText();
-        QTextBoundaryFinder bf(QTextBoundaryFinder::Grapheme, plain);
-        int start = 0;
-        bf.setPosition(0);
-        int next = bf.toNextBoundary();
-        while (next != -1) {
-            int end = next;
-            QString cluster = plain.mid(start, end - start);
-            if (EmojiData::isEmojiCluster(cluster)) {
-                ml.emojiRuns.append({start, cluster});
-            }
-            start = end;
-            next = bf.toNextBoundary();
-        }
-    }
+    collectEmojiRuns(ml);
 
     // ── Bubble content starts here (with top padding) ──
     qreal bubbleTopY = y;
@@ -355,4 +371,144 @@ MessageLayout LayoutEngine::computeLayout(
 
     ml.totalHeight = y - startY;
     return ml;
+}
+
+QVector<MessageLayout> LayoutEngine::computeAlbumLayout(
+    QAbstractListModel *model,
+    const QVector<int> &modelRows,
+    qreal width,
+    const PainterTheme &theme,
+    qreal startY,
+    const QString &myUserId,
+    const QString &prevActorId,
+    qint64 prevTimestamp,
+    bool prevIsSystem,
+    const QVector<qreal> &imageAspectRatios)
+{
+    const int n = int(modelRows.size());
+    QVector<MessageLayout> out(n);
+    if (n == 0)
+        return out;
+    for (int k = 0; k < n; ++k) {
+        readModelRow(out[k], model, modelRows.at(k), myUserId);
+        out[k].albumIndex = k;
+        out[k].albumCount = n;
+        out[k].isGrouped = true;   // only the first row can carry the avatar and the name
+    }
+
+    MessageLayout &head = out[0];
+    MessageLayout &last = out[n - 1];
+    head.totalY = startY;
+    // Grouping as computeLayout does it, for the first row.
+    head.isGrouped = !head.isSystem && !prevIsSystem
+        && !head.actorId.isEmpty() && head.actorId == prevActorId
+        && prevTimestamp > 0 && qAbs(head.timestamp - prevTimestamp) < 300
+        && !head.showDateSep;
+
+    // The same constants as computeLayout: an album sits where a message's bubble would.
+    const qreal margin = PainterTheme::spacingNormal;
+    const qreal bubbleMaxWidth = width * 0.75;
+    const qreal bubblePadX = 10;
+    const qreal bubblePadTop = 6;
+    const qreal bubblePadBottom = 6;
+    const qreal avatarCol = PainterTheme::avatarSize + PainterTheme::avatarGap;
+    const qreal bubbleLeft = margin + avatarCol;
+    const qreal maxBubbleW = qMax(40.0, bubbleMaxWidth - avatarCol - margin);
+    qreal y = startY;
+
+    // ── Date separator (only the first row can have one: AlbumLogic splits there) ──
+    if (head.showDateSep) {
+        QFontMetrics fm(theme.dateSepFont());
+        int pillW = fm.horizontalAdvance(head.dateString) + PainterTheme::spacingXLarge;
+        head.dateSepRect = QRectF((width - pillW) / 2.0,
+                                  y + (PainterTheme::dateSepHeight - PainterTheme::datePillHeight) / 2.0,
+                                  pillW, PainterTheme::datePillHeight);
+        head.dateSepTextRect = head.dateSepRect;
+        y += PainterTheme::dateSepHeight;
+    }
+
+    y += head.isGrouped ? PainterTheme::messageSpacingGrouped
+                        : PainterTheme::messageSpacingNormal;
+
+    QFontMetrics fmName(theme.nameFont());
+    QFontMetrics fmTime(theme.timeFont());
+
+    if (!head.isGrouped)
+        head.avatarRect = QRectF(margin, y, PainterTheme::avatarSize, PainterTheme::avatarSize);
+    if (!head.isGrouped && !head.isOwn) {
+        const int nameH = fmName.height();
+        const qreal nameW = qMin((qreal)fmName.horizontalAdvance(head.actorName) + 4, maxBubbleW);
+        head.nameRect = QRectF(bubbleLeft, y, nameW, nameH);
+        y += nameH + 4;
+    }
+
+    // ── The grid ──
+    // A caption or any reaction pills need a bubble behind the block to sit on;
+    // a block of photos alone is drawn flush, like a single photo.
+    const bool captioned = model->data(model->index(modelRows.last()), MessageListModel::AlbumMediaRole).toInt()
+        == int(talq::album::Media::Captioned);
+    QVector<bool> reacts(n);
+    bool anyReactions = false;
+    for (int k = 0; k < n; ++k) {
+        reacts[k] = !out[k].reactions.isEmpty();
+        anyReactions = anyReactions || reacts[k];
+    }
+    const bool framed = captioned || anyReactions;
+    const qreal inset = framed ? 4.0 : 0.0;
+    const qreal albumW = qMin(maxBubbleW, talq::album::kMaxWidth);
+    QVector<qreal> aspects(n);   // width / height, as the grid wants it
+    for (int k = 0; k < n; ++k) {
+        const qreal hw = imageAspectRatios.value(k, 0.0);
+        aspects[k] = hw > 0.01 ? 1.0 / hw : 0.0;
+    }
+    const talq::album::Grid grid = talq::album::layoutGrid(aspects, reacts, albumW - 2 * inset);
+    const qreal blockTop = y;
+    const QPointF origin(bubbleLeft + inset, y + inset);
+    for (int k = 0; k < n && k < grid.tiles.size(); ++k) {
+        out[k].fileRect = grid.tiles.at(k).translated(origin);
+        if (!grid.strips.at(k).isNull())
+            out[k].reactBarRect = grid.strips.at(k).translated(origin);
+    }
+    y += inset + grid.height;
+
+    // ── The caption and the time: the last photo's ──
+    const qreal timeW = fmTime.horizontalAdvance(last.timeString) + (last.isOwn ? 20 : 8);
+    if (captioned) {
+        const qreal textW = qMax(40.0, albumW - 2 * bubblePadX);
+        last.bodyDoc = talq::createBodyDoc(last.bodyHtml, textW, theme);
+        collectEmojiRuns(last);
+        const qreal bodyH = last.bodyDoc->size().height();
+        y += bubblePadTop;
+        if (bodyH > 2) {
+            last.bodyRect = QRectF(bubbleLeft + bubblePadX, y, textW, bodyH);
+            y += bodyH + 2;
+        }
+        last.timeRect = QRectF(bubbleLeft + albumW - bubblePadX - timeW, y + 2, timeW, fmTime.height());
+        y += fmTime.height() + 4 + bubblePadBottom;
+    } else {
+        // Floated over the last photo on a scrim, as on a single photo (imageBubble).
+        last.imageBubble = true;
+        const QRectF t = last.fileRect;
+        const qreal pad = 8;
+        const qreal th = fmTime.height();
+        const qreal right = t.right() - pad;
+        const qreal left = qMax(t.left() + pad, right - timeW);
+        last.timeRect = QRectF(left, t.bottom() - th - pad, right - left, th);
+        y += inset;
+    }
+
+    const QRectF block(bubbleLeft, blockTop, albumW, y - blockTop);
+    for (MessageLayout &ml : out) {
+        ml.albumRect = block;
+        ml.contentRight = bubbleLeft + albumW;
+    }
+    head.albumFramed = framed;
+
+    y += 2;  // inter-message gap
+    head.totalHeight = y - startY;
+    for (int k = 1; k < n; ++k) {
+        out[k].totalY = y;          // the block's end: no row of its own to hit
+        out[k].totalHeight = 0;
+    }
+    return out;
 }

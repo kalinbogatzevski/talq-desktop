@@ -16,6 +16,7 @@
 #include "core/ConversationTagLogic.h"
 #include "core/FolderLogic.h"
 #include "core/FolderSyncNotices.h"
+#include "core/SettingsSyncLogic.h"
 #include "core/UpdateInstallGatePolicy.h"
 #include "core/VoiceRoomPolicy.h"
 #include "painter/PainterTheme.h"
@@ -35,6 +36,7 @@ class DebugMonitor;
 class AppSettings;
 class FolderStore;
 class FolderSyncController;
+class SettingsSyncController;
 class QActionGroup;
 
 namespace talq {
@@ -96,6 +98,11 @@ public:
 
     void restoreFromTray();
     void openConversation(const QString &token);
+    // The ways in to the server (#185; core/EntryController.h), owned by main(): the
+    // Home screen's SERVER tile names the door in use and lists every way in in its
+    // tooltip, and Settings shows "Connected through <host>". Nothing changes for an
+    // account without doors.
+    void setEntryController(class EntryController *entries);
     // A failure in the background that nothing on screen shows: a silent
     // notification, or the in-window toast when that is not shown
     // (notifications off, Do Not Disturb). Never a sound.
@@ -190,7 +197,9 @@ private:
     void applyDarkPalette();
     void applyFontScale(qreal scale);
     void applyTheme(bool dark);     // compat shim: dark→Vivid, light→Paper
-    void applyThemeId(PainterTheme::Theme t);  // real path: set+persist+propagate
+    // real path: set+persist+propagate. fromSync: a value settings sync brought from another
+    // device: no toast, not a local change, and stored even when already in effect (M5b).
+    void applyThemeId(PainterTheme::Theme t, bool fromSync = false);
     void openThread(int threadId, const QString &title);
     void closeThread();
     void updateTopicMode(bool active);
@@ -317,6 +326,28 @@ private:
     // then push the folder-sync row (after refresh(), with the time of THIS open).
     void openSettings();
 
+    // ── Settings sync (#67, spec docs/superpowers/specs/2026-12-07-settings-sync-design.md) ──
+    // The controller (core/SettingsSyncController.h) syncs seven settings through one hidden
+    // file in the user's own Nextcloud Files; MainWindow owns the switch key, the Settings row,
+    // the single writers it applies through, and the nudges every writer sends it.
+    void attachSettingsSync(const QString &scopeKey);
+    // Passes the application's edges of "a TalQ window is active" to the controller (its pull, push
+    // and poll); moving between TalQ's own windows is no edge.
+    void checkSettingsSyncFront();
+    void pushSettingsSyncUi();
+    // Applies values another device chose, through the same setters a pick uses (no toast, no
+    // audition). Only values desktop can show ever arrive here.
+    void applySyncedSettings(const talq::settingssync::LocalMap &values);
+    // A local writer of one of the seven settings fired: the controller judges whether it counts.
+    void noteSettingsChange(const char *key);
+    // The single writers of three of the seven (the theme's is applyThemeId).
+    void applyChatPattern(const QString &id, bool fromSync);
+    void applySortMode(int mode);
+    void applyFilterMode(int mode);
+    // The search row's "Unread" button and Ctrl+Shift+U: Unread on, or back to the view that
+    // was on before (core/UnreadToggleLogic.h). Writes through applyFilterMode, like the menu.
+    void toggleUnreadView();
+
     void openConversationInfo();
     // Every avatar surface in the app funnels here, so the card is built and
     // wired in exactly one place and behaves identically wherever it is opened
@@ -416,6 +447,10 @@ private:
     QWidget *m_searchRow = nullptr;
     QPushButton *m_homeBtn = nullptr;
     QPushButton *m_filterBtn = nullptr;     // sidebar sort/filter menu trigger
+    QPushButton *m_unreadBtn = nullptr;     // one-tap Unread view; mirrors the filter in restyleChrome
+    // The view a tap of m_unreadBtn left (SidebarPainter::FilterMode, 0 = FilterAll); "back" goes
+    // there. Reset to All by every other change of the view (applyFilterMode). In memory only.
+    int m_viewBeforeUnread = 0;
     QMenu *m_filterMenu = nullptr;          // themed in restyleChrome
     // Talk 24 tags. m_tags is the server's list in display order; the actions
     // are rebuilt into m_filterMenu each time that list changes, and tracked
@@ -433,6 +468,8 @@ private:
     // reachable on a server that has no tags at all.
     QMenu *m_groupMenu = nullptr;
     QActionGroup *m_groupModeGroup = nullptr;   // None / Tags / Folders; data() = the mode
+    QActionGroup *m_sortGroup = nullptr;        // Sort by; data() = SidebarPainter::SortMode
+    QActionGroup *m_filterGroup = nullptr;      // Show; data() = SidebarPainter::FilterMode
     QAction *m_groupNewFolderAct = nullptr;
     // A disabled one-line notice at the bottom of that submenu (and the separator
     // above it): shown only while folders are NOT working as the user would
@@ -469,6 +506,13 @@ private:
     // the switch and Sync now do nothing: no enable/disable/syncNow and no write
     // of the switch key. Cleared only by a new attach (attachFolders).
     bool m_folderSyncStopped = false;
+    // Settings sync (#67). A child of this window; ~MainWindow detaches it first (keeping its
+    // sidecar, as a quit does). The scope is its own copy: m_folderScopeKey is cleared when the
+    // folder file fails to load, and settings sync attaches anyway and needs the key at sign-out.
+    SettingsSyncController *m_settingsSync = nullptr;
+    QString m_settingsSyncScope;
+    // The "Not turned on: ..." line after a refused first cycle, shown while the switch is off.
+    QString m_settingsSyncRefusal;
     QWidget *m_welcomeWidget = nullptr;     // persistent host (shown/hidden)
     QScrollArea *m_welcomeScroll = nullptr; // vertical overflow for the board
     QWidget *m_welcomeContent = nullptr;    // themed content, rebuilt on theme change
@@ -560,6 +604,7 @@ private:
     // Screen-pop for inbound phone calls. Dormant unless the user has
     // paired a device, so an unconfigured install pays nothing for it.
     CtiService *m_cti = nullptr;
+    QPointer<class EntryController> m_entries;   // #185, not owned (setEntryController)
     // Rebuilt per open, because its PARENT has to change: the conversation-info
     // dialog is application-modal, and a card parented to the window would be
     // blocked by it. QPointer because it deletes itself on close.

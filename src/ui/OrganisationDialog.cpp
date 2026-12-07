@@ -10,10 +10,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-namespace {
-
 // The host with its registrable domain in bold, so a look-alike stands out.
-QString hostHtml(const QString &server)
+QString OrganisationDialog::hostHtml(const QString &server)
 {
     const QString host = QUrl(server).host();
     QStringList labels = host.split(QLatin1Char('.'));
@@ -29,8 +27,6 @@ QString hostHtml(const QString &server)
     const QString head = labels.mid(0, labels.size() - keep).join(QLatin1Char('.'));
     return head.toHtmlEscaped() + QStringLiteral(".<b>") + tail.toHtmlEscaped() + QStringLiteral("</b>");
 }
-
-} // namespace
 
 OrganisationDialog::OrganisationDialog(Organisation *org, const QString &mirrorServer, QWidget *parent)
     : QDialog(parent)
@@ -114,6 +110,16 @@ OrganisationDialog::OrganisationDialog(Organisation *org, const QString &mirrorS
     m_cardServer->setTextFormat(Qt::RichText);
     m_cardServer->setProperty("role", "secondary");
     kl->addWidget(m_cardServer);
+    // The organisation's other ways in to that server (#185, spec 5.15 rule 4). "Use
+    // this organisation" accepts exactly the doors shown here; each later receives the
+    // app password, so none is ever taken without the user having seen it.
+    m_cardDoors = new QLabel(cardPage);
+    m_cardDoors->setAlignment(Qt::AlignCenter);
+    m_cardDoors->setTextFormat(Qt::RichText);
+    m_cardDoors->setWordWrap(true);
+    m_cardDoors->setProperty("role", "secondary");
+    m_cardDoors->hide();
+    kl->addWidget(m_cardDoors);
     kl->addSpacing(8);
     auto *cardButtons = new QHBoxLayout();
     cardButtons->addStretch();
@@ -183,5 +189,10 @@ void OrganisationDialog::showCard()
     m_cardWelcome->setText(p->welcome);
     m_cardWelcome->setVisible(!p->welcome.isEmpty());
     m_cardServer->setText(tr("Server: %1").arg(hostHtml(p->server)));
+    QStringList doors;
+    for (const QString &door : p->entries)
+        doors << hostHtml(door);
+    m_cardDoors->setText(doors.isEmpty() ? QString() : tr("Also reachable through: %1").arg(doors.join(QStringLiteral(", "))));
+    m_cardDoors->setVisible(!doors.isEmpty());
     m_pages->setCurrentIndex(1);
 }

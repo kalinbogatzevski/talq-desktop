@@ -2,6 +2,7 @@
 
 #include "core/org/OrgCrypto.h"
 #include "core/org/OrgJson.h"
+#include "core/org/OrgLogin.h"
 #include "core/org/OrgText.h"
 
 namespace talq::org {
@@ -9,6 +10,15 @@ namespace talq::org {
 namespace {
 
 constexpr int kEnvelopeDepth = 2;
+
+bool namedIn(const QString &door, const QStringList &list)
+{
+    for (const QString &d : list) {
+        if (sameServer(door, d))
+            return true;
+    }
+    return false;
+}
 
 } // namespace
 
@@ -100,7 +110,7 @@ ReplayDecision decideReplay(const BrandPayload *held, const BrandPayload &incomi
         return ReplayDecision::Same;
     if (incoming.issued == held->issued)
         return ReplayDecision::Refuse;
-    if (addressChanged(*held, incoming))   // cti, hpb and updates apply at once: the file is signed
+    if (addressChanged(*held, incoming))   // cti, hpb, updates, entries apply at once (signed); a new door waits: acceptedEntries
         return ReplayDecision::HoldPending;
     return ReplayDecision::Accept;
 }
@@ -116,6 +126,26 @@ ReplayDecision decideReplay(const BrandPayload *held, const BrandPayload &incomi
 bool addressChanged(const BrandPayload &held, const BrandPayload &incoming)
 {
     return held.server != incoming.server || held.erp != incoming.erp;
+}
+
+QStringList acceptedEntries(const QStringList &fileEntries, const QStringList &record)
+{
+    QStringList out;
+    for (const QString &e : fileEntries) {
+        if (namedIn(e, record))
+            out.append(e);
+    }
+    return out;
+}
+
+QStringList entriesAwaitingTap(const QStringList &fileEntries, const QStringList &record)
+{
+    QStringList out;
+    for (const QString &e : fileEntries) {
+        if (!namedIn(e, record))
+            out.append(e);
+    }
+    return out;
 }
 
 bool desktopAddressChanged(const BrandPayload &held, const BrandPayload &incoming)

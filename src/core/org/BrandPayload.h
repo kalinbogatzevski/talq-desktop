@@ -27,6 +27,14 @@ struct BrandPayload {
     QString accent;      // "#RRGGBB" exactly as written in the payload
     QString theme;       // ember | warm | vivid | paper | system (Android ids); "" when none
     QByteArray logoPng;  // a PNG of at most 1024 x 1024 (by its IHDR header only)
+    // "entries" (shared with the Android app, never in "crit"): 1 to 8 other https
+    // addresses of the SAME Nextcloud (doors at other POPs, #185), each passing
+    // canonicalOrgServer, with the server's path, each on a host:port of its own.
+    // List order is the preference among the doors. Empty when absent; an invalid
+    // list is dropped whole with a qWarning naming the key, the file still applies.
+    // Listed is not usable: only the doors the user has accepted are ever used
+    // (talq::org::acceptedEntries, Organisation::usableEntries).
+    QStringList entries;
     // Desktop-only optional keys (the Android app ignores them). Never in "crit":
     // a "crit" naming one is refused on both.
     QString cti;         // "cti": https URL of the organisation's CTI service, orgErp rules

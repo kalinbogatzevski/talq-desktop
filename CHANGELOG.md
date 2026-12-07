@@ -1,5 +1,57 @@
 # Changelog
 
+## v1.1.0 "Student Day" — BETA (2026-12-08)
+
+### New
+* **Several ways in to your organisation's server.** When TalQ cannot reach your organisation's server from the
+  network you are on, it now goes on through another entry point that the organisation lists in its settings
+  file, with no sound, no message and nothing to click, and your chats, files, pictures and calls carry on. When
+  your organisation's own address answers again, TalQ goes back to it by itself. It never switches while a call
+  rings or runs, and it does not go back while an upload or a download is in progress. It is still one account:
+  your sign-in and your chats do not change, and links you copy keep the usual address. Settings
+  shows "Connected through" and the name of the entry point under the server address, only while TalQ is on one.
+  A new entry point that your organisation adds waits for your OK once, as a change of server does. Signing in
+  for the first time still needs the organisation's own address to be reachable, and updates still come from it.
+* **A run of photos is one album.** Two to ten photos or videos in a row from one person, sent within two
+  minutes of each other, with no reply among them and a caption only on the last, are drawn as one gallery: two
+  side by side, three with one big and two stacked, four as a square, more in tidy rows. Every picture keeps its own
+  reactions, menu and read state. Click one to open the viewer on it and move through the album with Left and
+  Right. Sending several photos at once (picked, pasted or dropped) puts the caption on the last one so they
+  arrive as one album. The same as in TalQ for Android.
+* **Keep my settings in sync.** Turn it on in Settings > General > Sync, here and on your phone, and your theme,
+  chat background, conversation list order and filter, message sound, call ringtone and "Count muted chats and
+  topics" follow you from one device to the next; the newest change wins. They are kept in one small hidden file
+  in your own Nextcloud Files, nothing else is uploaded, and it is off until you turn it on.
+* **A sound for direct messages, one for groups, and one for a single chat.** Settings > Notifications now has
+  "Direct messages and mentions" (one-to-one chats, and a message that names you or answers you) and "Group
+  messages" (everything else in a group, @all included), which follows the first until you pick another. To give
+  one chat a sound of its own, right-click it and choose "Chat sound".
+* **One tap for Unread.** A new button beside the chat list search, or Ctrl+Shift+U, shows only the chats with
+  something unread; tap it again to go back to the view you had. It is the same Unread view as in the filter
+  menu, so the choice is remembered and synced the same way. On a very narrow list the button is hidden and the
+  shortcut still works.
+
+### Changed
+* **The microphone is ready while a call rings.** TalQ prepares your sound while an incoming call rings, so
+  when you answer the caller hears you even sooner. If the call is declined, missed, cancelled or answered on
+  another device, the microphone is released at once. With a Bluetooth headset the microphone still opens only
+  when you answer, so music keeps playing in full quality while it rings. This sits on top of the earlier "calls
+  start sooner when you answer".
+* **Calls ask for fewer packets that were never lost.** TalQ no longer asks the media server to resend audio it
+  has not lost, which it did several times a second in every call; video keeps its own resends.
+
+### Fixed
+* **"Add to call" in a one-to-one call starts the group call.** Talk cannot add a third person to a
+  conversation of two, so TalQ makes a new group with both of the others. It then said "Started a group call"
+  but nobody had joined. Now both people are added, your one-to-one call is left, and the group call starts with
+  your microphone and camera as you had them. If anything fails on the way, your one-to-one call keeps running
+  and TalQ says so.
+
+### Good to know
+* **Beta channel only.** The stable line (1.0.14) is untouched.
+* **"Several ways in" does something only once your organisation has listed another entry point** in its
+  settings file; until then TalQ behaves as before.
+
 ## v1.0.14 "ONE" — STABLE (2026-12-07)
 
 ### New

@@ -1,0 +1,117 @@
+#include "SettingsSyncNative.h"
+
+#include <QSettings>
+#include <QStringList>
+
+namespace talq::settingssync {
+
+namespace {
+
+// The order IS the stored number: SidebarPainter::SortMode 0, 1, 2 and FilterMode 0 .. 5.
+const QStringList &sortTokens()
+{
+    static const QStringList t{QStringLiteral("recent"), QStringLiteral("unread"), QStringLiteral("name")};
+    return t;
+}
+
+const QStringList &filterTokens()
+{
+    static const QStringList t{QStringLiteral("all"),    QStringLiteral("unread"), QStringLiteral("favorites"),
+                               QStringLiteral("direct"), QStringLiteral("groups"), QStringLiteral("archived")};
+    return t;
+}
+
+// A stored string id: itself when desktop has it, else what desktop falls back to.
+std::optional<SettingValue> storedId(QSettings &s, const QString &path, const QStringList &known,
+                                     const QString &fallback)
+{
+    if (!s.contains(path))
+        return std::nullopt;
+    const QString id = s.value(path).toString();
+    return SettingValue::ofToken(known.contains(id) ? id : fallback);
+}
+
+// A stored sidebar number: its token when in range, else the first token (what MainWindow clamps to).
+std::optional<SettingValue> storedMode(QSettings &s, const QString &path, const QStringList &tokens)
+{
+    if (!s.contains(path))
+        return std::nullopt;
+    bool ok = false;
+    const int n = s.value(path).toInt(&ok);
+    if (!ok || n < 0 || n >= tokens.size())
+        return SettingValue::ofToken(tokens.first());
+    return SettingValue::ofToken(tokens.at(n));
+}
+
+} // namespace
+
+std::optional<SettingValue> readNativeKey(QSettings &s, const QString &key)
+{
+    if (key == QLatin1String("theme")) {
+        // PainterTheme::themeId's four; "system" is a phone's and never stored here.
+        static const QStringList themes{QStringLiteral("ember"), QStringLiteral("warm"), QStringLiteral("vivid"),
+                                        QStringLiteral("paper")};
+        return storedId(s, QStringLiteral("Theme/theme"), themes, QStringLiteral("vivid"));
+    }
+    if (key == QLatin1String("chat_background")) {
+        // ChatPattern::settingsKey() and ChatPattern::id(); an unknown id gives the default, Festive.
+        return storedId(s, QStringLiteral("Appearance/chatPattern"), vocabulary(key), QStringLiteral("festive"));
+    }
+    if (key == QLatin1String("list_sort"))
+        return storedMode(s, QStringLiteral("Sidebar/sortMode"), sortTokens());
+    if (key == QLatin1String("list_filter"))
+        return storedMode(s, QStringLiteral("Sidebar/filterMode"), filterTokens());
+    if (key == QLatin1String("message_sound")) {
+        // NotificationManager's none / system / bundled tones; it rewrites an unknown id to chime.
+        static const QStringList sounds{QStringLiteral("none"),  QStringLiteral("system"), QStringLiteral("chime"),
+                                        QStringLiteral("pop"),   QStringLiteral("ding"),   QStringLiteral("notify"),
+                                        QStringLiteral("soft"),  QStringLiteral("tone")};
+        const std::optional<SettingValue> v =
+            storedId(s, QStringLiteral("Notifications/soundId"), sounds, QStringLiteral("chime"));
+        // NotificationManager stores chime at its first start, which nobody picked. So a stored chime is
+        // a choice only with the marker NotificationManager::setSoundId writes (the Settings combo, the
+        // tray's Sound menu, a synced apply); without it the sound was never picked here: unset, no
+        // claim (S8), as on an install from before the marker. Any other stored sound was picked: the
+        // first start stores only chime.
+        if (v && v->token == QLatin1String("chime")
+            && !s.value(QStringLiteral("Notifications/soundPicked"), false).toBool())
+            return std::nullopt;
+        return v;
+    }
+    if (key == QLatin1String("ringtone")) {
+        // CallManager::ringtones(); the Settings combo shows Classic bell for an unknown id.
+        static const QStringList rings{QStringLiteral("classic"), QStringLiteral("bright"), QStringLiteral("soft"),
+                                       QStringLiteral("landline"), QStringLiteral("uk"), QStringLiteral("oldphone"),
+                                       QStringLiteral("trill"), QStringLiteral("default"), QStringLiteral("none")};
+        return storedId(s, QStringLiteral("Calls/incomingRingtone"), rings, QStringLiteral("classic"));
+    }
+    if (key == QLatin1String("count_muted")) {
+        const QString path = QStringLiteral("Notifications/countMuted");
+        if (!s.contains(path))
+            return std::nullopt;
+        return SettingValue::ofBool(s.value(path).toBool());
+    }
+    return std::nullopt;
+}
+
+LocalMap readNative(QSettings &s)
+{
+    LocalMap out;
+    for (const QString &key : knownKeys()) {
+        if (const std::optional<SettingValue> v = readNativeKey(s, key))
+            out.insert(key, *v);
+    }
+    return out;
+}
+
+int sortModeFromWire(const QString &token)
+{
+    return static_cast<int>(sortTokens().indexOf(token));
+}
+
+int filterModeFromWire(const QString &token)
+{
+    return static_cast<int>(filterTokens().indexOf(token));
+}
+
+} // namespace talq::settingssync

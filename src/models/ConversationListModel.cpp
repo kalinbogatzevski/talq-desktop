@@ -172,11 +172,13 @@ void ConversationListModel::refresh()
         QHash<QString, int> oldUnread;
         QHash<QString, bool> oldHasTopics;
         QHash<QString, bool> oldUnreadMention;
+        QHash<QString, bool> oldUnreadMentionDirect;
         QHash<QString, int> oldLastMessageId;
         for (const auto &c : m_conversations) {
             oldUnread[c.token] = c.unreadMessages;
             oldHasTopics[c.token] = c.hasTopics;
             oldUnreadMention[c.token] = c.unreadMention;
+            oldUnreadMentionDirect[c.token] = c.unreadMentionDirect;
             oldLastMessageId[c.token] = c.lastMessageId;
         }
 
@@ -247,6 +249,10 @@ void ConversationListModel::refresh()
                     // A mention that arrived since the last look: covers a reply to
                     // us, which the last message's own markup does not show.
                     info.newUnreadMention = c.unreadMention && !oldUnreadMention.value(c.token, false);
+                    // The same flip for the direct-only flag (sticky too): it picks the sound.
+                    info.newUnreadMentionDirect = c.unreadMentionDirect
+                        && !oldUnreadMentionDirect.value(c.token, false);
+                    info.type = c.type;
                     info.unreadMessages = c.unreadMessages;
                     info.previousUnread = prev;
                     info.lastMessageId = c.lastMessageId;
@@ -412,9 +418,13 @@ void ConversationListModel::clearUnreadForToken(const QString &token)
     m_totalUnread = qMax(0, m_totalUnread - countedUnreadOf(m_conversations[i]));
     m_conversations[i].unreadMessages = 0;
     m_conversations[i].unreadMention = false;
+    // Cleared with unreadMention: the next refresh compares against this value, and a stale true
+    // would hide the flag turning on again, so a later mention would not play the Direct sound.
+    m_conversations[i].unreadMentionDirect = false;
     m_silencedUnread.remove(token);
     m_localUnread.remove(token);
-    emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole});
+    emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole,
+                                          UnreadMentionDirectRole});
     emit totalUnreadChanged();
 }
 
@@ -435,13 +445,15 @@ void ConversationListModel::markReadAt(const QString &token, int lastReadMessage
         m_totalUnread = qMax(0, m_totalUnread - counted);
         m_conversations[i].unreadMessages = 0;
         m_conversations[i].unreadMention = false;
+        m_conversations[i].unreadMentionDirect = false;   // as in clearUnreadForToken
         m_silencedUnread.remove(token);
         m_localUnread.remove(token);
         changed = true;
         emit totalUnreadChanged();
     }
     if (changed) {
-        emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole});
+        emit dataChanged(index(i), index(i), {UnreadCountRole, MutedUnreadRole, UnreadMentionRole,
+                                              UnreadMentionDirectRole});
     }
 }
 

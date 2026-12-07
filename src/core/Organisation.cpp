@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFutureWatcher>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -119,6 +120,14 @@ QString normServer(QString s)
     return s;
 }
 
+// The applied file's doors, less those a newer file held for a server or ERP change no
+// longer lists (spec 5.15 rule 3): only these may be used or offered for a tap.
+// (entriesAwaitingTap: the doors of the first list that the second one does not name.)
+QStringList stillListed(const QStringList &fileEntries, const QStringList &withdrawn)
+{
+    return talq::org::entriesAwaitingTap(fileEntries, withdrawn);
+}
+
 } // namespace
 
 Organisation::Organisation(QNetworkAccessManager *nam, QObject *parent)
@@ -132,7 +141,7 @@ Organisation::Organisation(QNetworkAccessManager *nam, QObject *parent)
     connect(this, &Organisation::candidateReady, this, [this]() {
         if (m_autoUse) {
             m_autoUse = false;
-            useCandidate();
+            takeCandidate(false);   // nobody typed the code: its doors wait for a tap
         }
     });
     connect(this, &Organisation::lookUpFailed, this, [this](const QString &message) {
@@ -192,10 +201,29 @@ void Organisation::loadAtStart()
     h.keys = *keys;
     h.sourceUrl = st.value(QStringLiteral("source")).toString();
     h.etag = st.value(QStringLiteral("etag")).toString();
+    // The doors the user accepted. A state.json without the key was written by a build
+    // that did not know "entries", and such a build takes a file that adds a door
+    // without asking. So with no key, no door counts as accepted.
+    QStringList record;
+    const QJsonArray accepted = st.value(QStringLiteral("entriesAccepted")).toArray();
+    for (const QJsonValue &v : accepted) {
+        if (v.isString())
+            record.append(v.toString());
+    }
+    // The doors a held newer file no longer lists (rule 3). No key: none.
+    const QJsonArray withdrawn = st.value(QStringLiteral("entriesWithdrawn")).toArray();
+    for (const QJsonValue &v : withdrawn) {
+        if (v.isString())
+            h.withdrawnEntries.append(v.toString());
+    }
+    h.acceptedEntries =
+        talq::org::acceptedEntries(stillListed(h.brand.payload.entries, h.withdrawnEntries), record);
     m_nextRefreshAtMs = static_cast<qint64>(st.value(QStringLiteral("nextRefreshAt")).toDouble());
     m_active = h;
     m_activeLogo = pixmapOf(h.brand.payload.logoPng);
     qInfo() << "Organisation: using" << h.brand.payload.name << "id" << h.brand.payload.id;
+    if (const qsizetype waiting = entriesToAccept().size())
+        qInfo() << "Organisation:" << waiting << "way(s) in not accepted yet -- not used";
     m_refreshTimer->start();
     QTimer::singleShot(30 * 1000, this, &Organisation::refreshIfDue);
 }
@@ -228,6 +256,40 @@ QString Organisation::server() const
 QString Organisation::welcome() const
 {
     return m_active ? m_active->brand.payload.welcome : QString();
+}
+
+QStringList Organisation::usableEntries() const
+{
+    return m_active ? m_active->acceptedEntries : QStringList();
+}
+
+QStringList Organisation::entriesToAccept() const
+{
+    return m_active ? talq::org::entriesAwaitingTap(
+                          stillListed(m_active->brand.payload.entries, m_active->withdrawnEntries),
+                          m_active->acceptedEntries)
+                    : QStringList();
+}
+
+bool Organisation::acceptEntries(const QStringList &shown)
+{
+    if (!m_active)
+        return false;
+    // A tap accepts only the doors it showed, and only those the active file still
+    // lists. A refresh between the prompt and the tap may have taken one away, also by
+    // a newer file that is held (an offer row on screen from before it).
+    const QStringList now = talq::org::acceptedEntries(
+        stillListed(m_active->brand.payload.entries, m_active->withdrawnEntries), m_active->acceptedEntries + shown);
+    if (now == m_active->acceptedEntries)
+        return true;
+    Held h = *m_active;
+    h.acceptedEntries = now;
+    if (!store(h))
+        return false;
+    m_active = h;
+    qInfo() << "Organisation:" << now.size() << "way(s) in accepted";
+    emit changed();
+    return true;
 }
 
 QPixmap Organisation::candidateLogo() const
@@ -410,10 +472,20 @@ void Organisation::finishLookUp(Outcome outcome)
 
 bool Organisation::useCandidate()
 {
+    return takeCandidate(true);
+}
+
+// typed: the user typed the code and was shown the organisation before taking it, and
+// that accepts the doors its file lists. The handoff record of a retired branded install
+// applies its code with nobody looking (m_autoUse), so those doors wait for a tap, as
+// added doors do.
+bool Organisation::takeCandidate(bool typed)
+{
     if (!m_candidate)
         return false;
     Held h = *m_candidate;
     m_candidate.reset();
+    h.acceptedEntries = typed ? h.brand.payload.entries : QStringList();
     if (!store(h))
         return false;
     QFile::remove(orgDir() + QStringLiteral("/pending.json"));
@@ -462,6 +534,8 @@ bool Organisation::store(const Held &held)
     st.insert(QStringLiteral("source"), held.sourceUrl);
     st.insert(QStringLiteral("etag"), held.etag);
     st.insert(QStringLiteral("nextRefreshAt"), static_cast<double>(m_nextRefreshAtMs));
+    st.insert(QStringLiteral("entriesAccepted"), QJsonArray::fromStringList(held.acceptedEntries));
+    st.insert(QStringLiteral("entriesWithdrawn"), QJsonArray::fromStringList(held.withdrawnEntries));
     return writeFileAtomic(d + QStringLiteral("/state.json"), QJsonDocument(st).toJson(QJsonDocument::Compact));
 }
 
@@ -504,10 +578,15 @@ void Organisation::finishRefresh(Outcome outcome, std::optional<Held> fresh)
                 pendingIssued = held->payload.issued;
         switch (decideReplay(&m_active->brand.payload, fresh->brand.payload, pendingIssued)) {
         case ReplayDecision::Accept:
+            // Accepted doors stay accepted while the file lists them. A door the file adds
+            // waits for a tap, and one it takes away is gone at once.
+            fresh->acceptedEntries = talq::org::acceptedEntries(fresh->brand.payload.entries, m_active->acceptedEntries);
             store(*fresh);
             m_active = *fresh;
             m_activeLogo = pixmapOf(m_active->brand.payload.logoPng);
             qInfo() << "Organisation: brand updated, issued" << m_active->brand.payload.issued;
+            if (const qsizetype waiting = entriesToAccept().size())
+                qInfo() << "Organisation:" << waiting << "way(s) in not accepted yet -- not used";
             emit changed();
             break;
         case ReplayDecision::Same:
@@ -517,11 +596,42 @@ void Organisation::finishRefresh(Outcome outcome, std::optional<Held> fresh)
         case ReplayDecision::Refuse:
             qWarning() << "Organisation: refused a brand file not newer than the one held";
             break;
-        case ReplayDecision::HoldPending:
-            // A changed server or ERP address is taken only while signed out.
+        case ReplayDecision::HoldPending: {
+            // A changed server or ERP address is never applied by itself. It is kept in
+            // pending.json; desktop has nothing yet that offers it to the user.
+            // Spec 5.15 rule 3: a door this newer file no longer lists stops at once, even
+            // though the file itself is held. The record of accepted doors narrows (kept in
+            // the active file's order), and the door is no longer offered for a tap either
+            // (withdrawnEntries): the applied file still lists it, and a Use tap would
+            // otherwise send the password to it again. Both are stored before the held file
+            // is written; nothing else of the held file applies. Recomputed from the applied
+            // file each time, so a door a later held file lists again is offered again (it
+            // needs a new tap). Without "entries" nothing changes here.
+            const QStringList withdrawn =
+                talq::org::entriesAwaitingTap(m_active->brand.payload.entries, fresh->brand.payload.entries);
+            const QStringList narrowed =
+                talq::org::acceptedEntries(m_active->acceptedEntries, fresh->brand.payload.entries);
+            const qsizetype dropped = m_active->acceptedEntries.size() - narrowed.size();
+            const bool doorsChanged = dropped > 0 || withdrawn != m_active->withdrawnEntries;
+            if (doorsChanged) {
+                Held h = *m_active;
+                h.acceptedEntries = narrowed;
+                h.withdrawnEntries = withdrawn;
+                // Used no more from now on even if the disk refuses the write: the next
+                // refresh narrows the stored record again.
+                if (!store(h))
+                    qWarning() << "Organisation: could not store the narrowed list of ways in";
+                m_active = h;
+            }
             writeFileAtomic(orgDir() + QStringLiteral("/pending.json"), fresh->brand.envelope);
             qInfo() << "Organisation: a newer brand changes the server or ERP address -- held";
+            if (dropped > 0)
+                qInfo() << "Organisation: the held brand no longer lists" << dropped << "way(s) in -- no longer used";
+            // Settings rebuilds its offer rows, and the entry list follows the record.
+            if (doorsChanged)
+                emit changed();
             break;
+        }
         }
         scheduleNextRefresh();
         return;

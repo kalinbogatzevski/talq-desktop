@@ -23,6 +23,7 @@
 #include <QTimer>
 #include <QtMath>
 #include <QApplication>
+#include <QGuiApplication>
 #include <QClipboard>
 #include <QTextCursor>
 #include <QMenu>
@@ -100,6 +101,7 @@ ChatPainter::ChatPainter(QWidget *parent)
     m_unreadSepDismissTimer->setSingleShot(true);
     m_unreadSepDismissTimer->setInterval(2000);
     connect(m_unreadSepDismissTimer, &QTimer::timeout, this, [this]() {
+        rememberUnreadSplit();   // the reader scrolled past it
         m_unreadSepDismissed = true;
         rebuildAllLayouts();
         emit unreadSeparatorDismissed();
@@ -229,6 +231,7 @@ void ChatPainter::setModel(MessageListModel *mdl)
     m_previewCache.clear();
     m_previewPending.clear();
     m_previewAspect.clear();
+    m_albumAspect.clear();
     // This clear() is a no-op in practice: setModel() has exactly one call
     // site (MainWindow's one-time constructor), so it runs once on empty
     // maps and never again. The real bound on m_previewAttempts is in
@@ -236,7 +239,7 @@ void ChatPainter::setModel(MessageListModel *mdl)
     // (success, give-up, decode-failure) removes the fileId's entry there,
     // so nothing grows unbounded regardless of room switches.
     m_previewAttempts.clear();
-    m_layoutCache.clear();
+    clearLayoutCaches();
 
     // Connect new model
     if (m_model) {
@@ -249,6 +252,16 @@ void ChatPainter::setModel(MessageListModel *mdl)
         });
         connect(m_model, &MessageListModel::loadingChanged,
                 this, &ChatPainter::updateLoadingState);
+        // A chat switch (or a reopen, which is a switch away and back): what was
+        // kept for the chat that was open goes with it. Emitted after its rows are
+        // gone and before the next chat's arrive.
+        connect(m_model, &MessageListModel::conversationTokenChanged, this, [this]() {
+            m_albumSplitIds.clear();
+            m_tileImages.clear();
+            m_albumAspect.clear();    // bounded to one chat; the preview cache's copy stays
+            m_watchedArrivals.clear();
+            m_openFloorId = m_model ? m_model->roomLastMessageId() : 0;
+        });
         setUnreadBoundary(m_model->unreadBoundary());  // initial pull
     } else {
         m_modelLoading = false;
@@ -267,7 +280,7 @@ void ChatPainter::setMyUserId(const QString &id)
     m_linkPreviews->clear();
     m_reactionWho->clear();         // names fetched as the previous user are not for this one
     m_reactionTip = {};
-    m_layoutCache.clear();          // isOwn flips → all rows invalid
+    clearLayoutCaches();          // isOwn flips → all rows invalid
     rebuildAllLayouts();
 }
 
@@ -276,7 +289,7 @@ void ChatPainter::setLinkPreviewsEnabled(bool on)
     if (m_linkPreviews->enabled() == on)
         return;
     m_linkPreviews->setEnabled(on);   // off also forgets what was fetched
-    m_layoutCache.clear();            // cards take room, so every row with one is stale
+    clearLayoutCaches();            // cards take room, so every row with one is stale
     rebuildAllLayouts();
 }
 
@@ -300,45 +313,159 @@ void ChatPainter::rebuildKeepingAnchor()
         rebuildAllLayouts();
         return;
     }
-    int anchorId = 0;
-    qreal anchorOffset = 0;
-    const int idx = layoutIndexAtY(m_scrollY);
-    if (idx >= 0 && idx < m_layouts.size() && m_layouts[idx].messageId > 0) {
-        anchorId = m_layouts[idx].messageId;
-        anchorOffset = m_scrollY - m_layouts[idx].totalY;
-    }
+    const ViewAnchor anchor = viewAnchor();
 
     m_keepAnchorRebuild = true;
     rebuildAllLayouts();
     m_keepAnchorRebuild = false;
 
-    if (anchorId <= 0)
-        return;
-    for (const auto &ml : m_layouts) {
-        if (ml.messageId != anchorId)
+    qreal y = 0;
+    if (anchoredScrollY(anchor, /*albumOnly=*/false, &y))
+        setScrollY(y);
+}
+
+// The point a re-layout puts back where it was: the message at the top of the
+// view and how far into it the view starts. On an album that is the PHOTO there,
+// measured from its own tile. The row under the top of the view is always the
+// album's first (the others take no height), and after a re-layout that message
+// can be a later row of a bigger album, whose totalY is the END of the block:
+// pinning on it put the view at the end of the album.
+ChatPainter::ViewAnchor ChatPainter::viewAnchor() const
+{
+    ViewAnchor a;
+    int idx = layoutIndexAtY(m_scrollY);
+    if (idx < 0 || idx >= m_layouts.size())
+        return a;
+    if (m_layouts[idx].albumIndex == 0) {
+        // The tile that starts nearest above the top of the view; the first one
+        // when the view starts above them all (on the name, or a line).
+        const int head = idx;
+        const int n = m_layouts[head].albumCount;
+        for (int k = 1; k < n && head + k < m_layouts.size(); ++k) {
+            const MessageLayout &m = m_layouts[head + k];
+            if (m.albumIndex != k)
+                break;
+            if (!m.fileRect.isNull() && m.fileRect.top() <= m_scrollY
+                && m.fileRect.top() > m_layouts[idx].fileRect.top())
+                idx = head + k;
+        }
+    }
+    const MessageLayout &ml = m_layouts[idx];
+    if (ml.messageId <= 0)
+        return a;
+    a.messageId = ml.messageId;
+    a.offset = m_scrollY - ml.totalY;
+    a.inAlbum = ml.albumIndex >= 0;
+    if (!ml.fileRect.isNull()) {
+        a.onPicture = true;
+        a.pictureOffset = m_scrollY - ml.fileRect.top();
+    }
+    return a;
+}
+
+// Where the view goes to show `a` again after a re-layout. False when its
+// message is gone, or (albumOnly) when it neither was nor is a photo of an album:
+// the caller's own rule then stays in charge, as it always was.
+bool ChatPainter::anchoredScrollY(const ViewAnchor &a, bool albumOnly, qreal *y) const
+{
+    if (a.messageId <= 0)
+        return false;
+    for (const MessageLayout &ml : m_layouts) {
+        if (ml.messageId != a.messageId)
             continue;
-        // Never past the row's own end: if the row shrank, land on its last pixel.
-        setScrollY(ml.totalY + qMin(anchorOffset, qMax<qreal>(0, ml.totalHeight - 1)));
-        break;
+        const bool album = a.inAlbum || ml.albumIndex >= 0;
+        if (albumOnly && !album)
+            return false;
+        if (album && a.onPicture && !ml.fileRect.isNull()) {
+            // On the photo, wherever its album put it now (or where it is drawn on
+            // its own, if it left the album). Never past the end of the block (or
+            // row) it is in now: an unchanged album lands exactly where it was,
+            // the view on its pills or caption included.
+            const qreal end = ml.albumIndex >= 0 ? ml.albumRect.bottom()
+                                                 : ml.totalY + ml.totalHeight;
+            *y = qMin(ml.fileRect.top() + a.pictureOffset, end - 1);
+        } else {
+            // Never past the row's own end: if the row shrank, land on its last pixel.
+            *y = ml.totalY + qMin(a.offset, qMax<qreal>(0, ml.totalHeight - 1));
+        }
+        return true;
+    }
+    return false;
+}
+
+// Every cached layout, the rows' and the albums'. One call, so an album cannot
+// outlive a change (theme, width, font, account, a model reset) that dropped the
+// rows it is made of. The "New messages" line moving clears only the rows' cache
+// (setUnreadBoundary, dismissUnreadSeparator): an album is cached without the
+// line, which is added to each pass's copy, so it stays valid, and the read
+// answer that moves the line comes after every message that arrives.
+void ChatPainter::clearLayoutCaches()
+{
+    m_layoutCache.clear();
+    m_albumLayoutCache.clear();
+}
+
+// The "New messages" line is about to go away or move. Where it split a run of
+// photos, the run stays split for as long as this chat stays open
+// (m_albumSplitIds, forgotten on a chat switch), so the line going never merges
+// two albums in front of the reader, nor above the view, where the height the
+// merge takes away would make the view jump. Two lines are let go:
+//  - one wholly below the view: the reader never saw that split, and merging
+//    there moves nothing on screen;
+//  - one above a message that came in while TalQ was in front
+//    (m_watchedArrivals): its read is already on its way, so the line is there
+//    only for a moment, and keeping THAT split would stop photos sent one by one
+//    from ever forming an album. Unless it is above the view while the view is
+//    not held at the bottom: then the merge would move the view.
+// Whether the reader is at the bottom does not decide it otherwise: photos that
+// came while TalQ was in the background stay split when the reader comes back.
+void ChatPainter::rememberUnreadSplit()
+{
+    for (const MessageLayout &ml : std::as_const(m_layouts)) {
+        if (!ml.showUnreadSep)
+            continue;
+        if (ml.messageId <= 0)
+            return;
+        const QRectF &line = ml.unreadSepRect;
+        if (line.top() >= m_scrollY + height())
+            return;                                            // below the view
+        const bool aboveView = line.bottom() < m_scrollY;     // as the 2 s timer judges it
+        const bool heldAtBottom = atBottom() || m_forcePinBottom;
+        if (m_watchedArrivals.contains(ml.messageId) && !(aboveView && !heldAtBottom))
+            return;
+        m_albumSplitIds.insert(ml.messageId);
+        return;
     }
 }
 
 void ChatPainter::setUnreadBoundary(int id)
 {
     if (m_unreadBoundary == id) return;
+    rememberUnreadSplit();   // the line moves or goes
+    // Read up to `id` now. The line stands above one of those again only after
+    // "Mark as unread" (the boundary going back), and that line is a real one.
+    if (id < m_unreadBoundary) {
+        m_watchedArrivals.clear();
+    } else {
+        const QSet<int> watched = m_watchedArrivals;
+        for (int w : watched)
+            if (w <= id)
+                m_watchedArrivals.remove(w);
+    }
     m_unreadBoundary = id;
     m_unreadSepDismissed = false;
     if (m_unreadSepDismissTimer) m_unreadSepDismissTimer->stop();
-    m_layoutCache.clear();          // unread-sep row identity changes
+    m_layoutCache.clear();          // unread-sep row identity changes (albums: see clearLayoutCaches)
     rebuildAllLayouts();
 }
 
 void ChatPainter::dismissUnreadSeparator()
 {
     if (m_unreadSepDismissed) return;
+    rememberUnreadSplit();
     m_unreadSepDismissed = true;
     if (m_unreadSepDismissTimer) m_unreadSepDismissTimer->stop();
-    m_layoutCache.clear();
+    m_layoutCache.clear();          // albums are cached without the line (clearLayoutCaches)
     rebuildAllLayouts();
     emit unreadSeparatorDismissed();
 }
@@ -347,7 +474,11 @@ void ChatPainter::scrollToMessage(int messageId)
 {
     for (const auto &ml : m_layouts) {
         if (ml.messageId != messageId) continue;
-        qreal target = ml.totalY + ml.totalHeight / 2.0 - height() / 2.0;
+        // A photo of an album has no height of its own: its tile is where it is
+        // (the highlight goes on that tile, paintAlbumTileMarks).
+        const qreal centre = (ml.albumIndex >= 0 && !ml.fileRect.isNull())
+            ? ml.fileRect.center().y() : ml.totalY + ml.totalHeight / 2.0;
+        qreal target = centre - height() / 2.0;
         setScrollY(qBound(0.0, target, qMax(0.0, m_contentHeight - qreal(height()))));
         m_highlightMessageId = messageId;
         m_highlightTimer->start();
@@ -367,7 +498,7 @@ void ChatPainter::setDarkMode(bool dark)
     // the ink on <pre>/<code>/<a>/mentions, which Qt resolves at setHtml time.
     // Clearing the cache is what re-inks them; without it a theme switch would
     // keep the previous theme's code fill and link colour.
-    m_layoutCache.clear();
+    clearLayoutCaches();
     rebuildAllLayouts();
 }
 
@@ -377,7 +508,7 @@ void ChatPainter::setTheme(PainterTheme::Theme t)
     m_themeId = t;
     m_theme = PainterTheme(t, m_fontScale);
     m_ambientCache = QPixmap();      // theme changed → re-rasterise background
-    m_layoutCache.clear();
+    clearLayoutCaches();
     rebuildAllLayouts();
 }
 
@@ -401,7 +532,7 @@ void ChatPainter::setFontScale(qreal scale)
     // follows m_theme. Found by driving the real ChatPainter offscreen.
     m_theme = PainterTheme(m_themeId, m_fontScale);
     m_ambientCache = QPixmap();
-    m_layoutCache.clear();
+    clearLayoutCaches();
     rebuildAllLayouts();
 }
 
@@ -943,7 +1074,8 @@ QVector<QVariantMap> ChatPainter::selectedMessages() const
 QVariantMap ChatPainter::messageAt(qreal x, qreal y)
 {
     qreal canvasY = y + m_scrollY;
-    int idx = layoutIndexAtY(canvasY);
+    // The photo under the point when it is in an album: that one message's menu.
+    int idx = rowAt(QPointF(x, canvasY));
     if (idx < 0 || idx >= m_layouts.size()) return {};
     return variantMapFromLayout(m_layouts[idx]);
 }
@@ -992,7 +1124,7 @@ QString ChatPainter::hitTestAt(qreal x, qreal y)
 
     // All rects in m_layouts are canvas-absolute (y starts at startY which is cumulative)
     QPointF canvasPos(x, y + m_scrollY);
-    int idx = layoutIndexAtY(canvasPos.y());
+    int idx = rowAt(canvasPos);
     if (idx < 0 || idx >= m_layouts.size()) return {};
 
     const auto &ml = m_layouts[idx];
@@ -1089,7 +1221,10 @@ QString ChatPainter::hitTestAt(qreal x, qreal y)
                 .arg(ml.fileId).arg(qRound(frac * 1000.0))
                 .arg(onTrack ? 1 : 0).arg(ml.fileName);
         }
-        return QStringLiteral("file:%1:%2:%3").arg(ml.fileId).arg(ml.fileMime, ml.fileName);
+        // The message too: the same file can be in the chat twice (sent again,
+        // forwarded), and an album photo opens the album of the one clicked.
+        return QStringLiteral("file:%1:%2:%3:%4").arg(ml.messageId).arg(ml.fileId)
+            .arg(ml.fileMime, ml.fileName);
     }
 
     // Reaction
@@ -1119,7 +1254,7 @@ QString ChatPainter::hitTestAt(qreal x, qreal y)
 void ChatPainter::setHoveredPos(qreal x, qreal y)
 {
     QPointF canvasPos(x, y + m_scrollY);
-    int idx = layoutIndexAtY(canvasPos.y());
+    int idx = rowAt(canvasPos);
 
     // The jump-to-bottom control floats over the rows: it has its own hover
     // state, and hovering it must not raise the hover bar of the message
@@ -1170,7 +1305,7 @@ void ChatPainter::setHoveredPos(qreal x, qreal y)
     // index above, which is -1 on an unsent row whose block still scrolls.
     CodeChipKey barKey;
     if (!m_selectionMode && !onJump) {
-        const int row = layoutIndexAtY(canvasPos.y());
+        const int row = rowAt(canvasPos);
         if (row >= 0 && row < m_layouts.size()) {
             for (const CodeScroll &s : codeScrollsFor(m_layouts[row])) {
                 if (talq::codeScrollBarHit(s.bar, canvasPos.x(), canvasPos.y())) {
@@ -1230,7 +1365,7 @@ void ChatPainter::updateHoverAt(const QPointF &pos)
     }
     setHoveredPos(pos.x(), pos.y());
     const QPointF canvasPos(pos.x(), pos.y() + m_scrollY);
-    const int idx = layoutIndexAtY(canvasPos.y());
+    const int idx = rowAt(canvasPos);
 
     // IBeam cursor over body text, pointing hand over links
     const QString hit = hitTestAt(pos.x(), pos.y());
@@ -1313,6 +1448,7 @@ static void translateLayoutY(MessageLayout &ml, qreal dy)
     ml.fileRect.translate(0, dy);
     ml.pollRect.translate(0, dy);
     ml.reactBarRect.translate(0, dy);
+    ml.albumRect.translate(0, dy);
     for (auto &c : ml.linkCards)
         c.rect.translate(0, dy);
 }
@@ -1325,6 +1461,19 @@ void ChatPainter::rebuildAllLayouts()
     // Preserve scroll position when older messages are prepended at the top
     // (model appends at end; layouts reverse model, so older = top).
     qreal preH = m_contentHeight;
+    // What the view starts on, for the "content grew" rule at the end; taken
+    // before the rows go, and only when that rule can run.
+    const ViewAnchor anchor = (m_keepAnchorRebuild || atBottom() || m_forcePinBottom)
+        ? ViewAnchor() : viewAnchor();
+    // The newest message the last pass showed: what this one shows above it has
+    // just come in (m_watchedArrivals, after the layout pass).
+    int prevNewestId = 0;
+    for (int k = int(m_layouts.size()) - 1; k >= 0; --k) {
+        if (m_layouts[k].messageId > 0) {
+            prevNewestId = m_layouts[k].messageId;
+            break;
+        }
+    }
     m_layouts.clear();
 
     if (!m_model || m_model->rowCount() == 0 || width() <= 0) {
@@ -1366,7 +1515,48 @@ void ChatPainter::rebuildAllLayouts()
         }
     }
 
+    // Albums (core/AlbumLogic.h): runs of photos and videos drawn as one grid.
+    // Worked out over the whole view before the layout pass, because the first
+    // row of a run lays out the rows after it. A run never spans the "New
+    // messages" line or a new day: the line stays above the message it is for.
+    // Nor where the line WAS while this chat has been open (m_albumSplitIds,
+    // rememberUnreadSplit): the line going away must not merge two albums
+    // under the reader.
+    QVector<int> albumLen(count, 0);   // at a run's first layout index: its row count
+    {
+        QVector<talq::album::Item> items;
+        items.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            const auto mi = m_model->index(count - 1 - i);
+            talq::album::Item it;
+            if (!m_model->data(mi, MessageListModel::IsSystemRole).toBool())
+                it.media = static_cast<talq::album::Media>(
+                    m_model->data(mi, MessageListModel::AlbumMediaRole).toInt());
+            // Only a picture or a video can be in an album: any other row just ends
+            // a run, and nothing more about it is read (this runs on every rebuild).
+            if (it.media != talq::album::Media::None) {
+                it.id = m_model->data(mi, MessageListModel::IdRole).toInt();
+                it.actor = m_model->data(mi, MessageListModel::ActorTypeRole).toString()
+                    + QLatin1Char('/') + m_model->data(mi, MessageListModel::ActorIdRole).toString();
+                // Only a topic's messages carry a thread id (Message::fromJson reads it
+                // when isThread), so General's photos all compare 0.
+                it.threadId = m_model->data(mi, MessageListModel::ThreadIdRole).toInt();
+                it.timestamp = m_model->data(mi, MessageListModel::TimestampRole).toLongLong();
+                it.reply = m_model->data(mi, MessageListModel::ReplyToIdRole).toInt() > 0;
+                it.deleted = m_model->data(mi, MessageListModel::MessageTypeRole).toString()
+                    == QLatin1String("comment_deleted");
+                it.lineAbove = i == firstUnreadLayoutIdx || m_albumSplitIds.contains(it.id)
+                    || m_model->data(mi, MessageListModel::ShowDateSeparatorRole).toBool();
+            }
+            items.append(it);
+        }
+        for (const talq::album::Run &run : talq::album::findAlbums(items))
+            albumLen[run.first] = run.count;
+    }
+
     QSet<int> liveIds;
+    QSet<int> liveFiles;    // every file a row of this pass shows (m_albumAspect is trimmed to it)
+    QSet<int> albumHeads;   // the first message of every album laid out (m_albumLayoutCache)
     int cacheHits = 0;
 
     // Model is newest-first. We iterate oldest-first: row (count-1) down to row 0.
@@ -1374,11 +1564,107 @@ void ChatPainter::rebuildAllLayouts()
         int modelRow = count - 1 - i;
         auto idx = m_model->index(modelRow);
 
+        // An album: all its rows at once. Not from the rows' cache (a row's tile
+        // depends on the other photos of the run, which no row's key describes)
+        // but from the albums' own, keyed on every row's key in order with its
+        // id and file: an album whose photos, caption, reactions and preview
+        // shapes are all as they were is not laid out again, and its caption
+        // document is not rebuilt.
+        if (albumLen.at(i) >= talq::album::kMinItems) {
+            const int n = albumLen.at(i);
+            QVector<int> rows;
+            QVector<qreal> aspects;
+            QString runKey;
+            int headId = 0;
+            for (int k = 0; k < n; ++k) {
+                const int r = count - 1 - (i + k);
+                const auto mk = m_model->index(r);
+                const int rowId = m_model->data(mk, MessageListModel::IdRole).toInt();
+                const int rowFile = m_model->data(mk, MessageListModel::FileIdRole).toInt();
+                // Its own map first: the preview cache's eviction drops
+                // m_previewAspect with the bytes, and an album that forgot a
+                // shape went back to square tiles and changed shape on screen.
+                const qreal rowAspect =
+                    m_albumAspect.value(rowFile, m_previewAspect.value(rowFile, 0.0));
+                if (k == 0)
+                    headId = rowId;
+                rows.append(r);
+                liveIds.insert(rowId);
+                liveFiles.insert(rowFile);
+                aspects.append(rowAspect);
+                // Only the first row is grouped with what comes before the album
+                // (computeAlbumLayout), so only its key carries that. No link-card
+                // signature: an album draws no cards.
+                runKey += QString::number(rowId) + QLatin1Char('/') + QString::number(rowFile)
+                    + QLatin1Char('|')
+                    + makeLayoutCacheKey(m_model, r, width(), m_fontScale, m_darkMode, m_myUserId,
+                                         k == 0 ? prevActorId : QString(),
+                                         k == 0 ? prevTimestamp : 0,
+                                         k == 0 && prevIsSystem, rowAspect, QString())
+                    + QChar(0x1E);
+            }
+            albumHeads.insert(headId);
+            const bool sepRow = (i == firstUnreadLayoutIdx);
+            const qreal sepY = y;
+            if (sepRow)
+                y += PainterTheme::unreadSepHeight;
+            QVector<MessageLayout> album;
+            const auto cached = m_albumLayoutCache.constFind(headId);
+            if (cached != m_albumLayoutCache.constEnd() && cached->first == runKey
+                && cached->second.size() == n) {
+                album = cached->second;
+                const qreal dy = y - album.at(0).totalY;
+                for (int k = 0; k < n; ++k) {
+                    MessageLayout &ml = album[k];
+                    translateLayoutY(ml, dy);
+                    // Not in the key, so read again: the row moves in the model as
+                    // messages arrive, and the read tick and the send state are
+                    // paint-only (onDataChanged patches them on the rows on screen,
+                    // never in this cache).
+                    const auto mk = m_model->index(rows.at(k));
+                    ml.modelRow = rows.at(k);
+                    ml.isRead = m_model->data(mk, MessageListModel::IsReadRole).toBool();
+                    ml.sendStatus = m_model->data(mk, MessageListModel::SendStatusRole).toString();
+                }
+                cacheHits += n;
+            } else {
+                album = LayoutEngine::computeAlbumLayout(
+                    m_model, rows, width(), m_theme, y,
+                    m_myUserId, prevActorId, prevTimestamp, prevIsSystem, aspects);
+                // Kept without the "New messages" line: that is added below, to
+                // this pass's copy only.
+                m_albumLayoutCache.insert(headId, qMakePair(runKey, album));
+            }
+            if (sepRow) {
+                MessageLayout &head = album[0];
+                head.showUnreadSep = true;
+                head.unreadSepRect = QRectF(PainterTheme::spacingNormal, sepY,
+                                            width() - 2 * PainterTheme::spacingNormal,
+                                            qreal(PainterTheme::unreadSepHeight));
+                head.totalY = sepY;
+                head.totalHeight += PainterTheme::unreadSepHeight;
+            }
+            y += album.at(0).totalHeight;   // the other rows take none
+            for (const MessageLayout &ml : album)
+                m_layouts.append(ml);
+
+            const auto lastIdx = m_model->index(rows.last());
+            prevActorId = m_model->data(lastIdx, MessageListModel::ActorIdRole).toString();
+            prevTimestamp = m_model->data(lastIdx, MessageListModel::TimestampRole).toLongLong();
+            prevIsSystem = false;
+            i += n - 1;
+            continue;
+        }
+
         int messageId = m_model->data(idx, MessageListModel::IdRole).toInt();
         liveIds.insert(messageId);
 
         // Look up actual image aspect ratio if cached
         int fileId = m_model->data(idx, MessageListModel::FileIdRole).toInt();
+        // A lone photo too: it becomes an album tile when the next photo comes,
+        // and its shape must outlive the preview's eviction from then on.
+        if (fileId > 0)
+            liveFiles.insert(fileId);
         qreal aspect = m_previewAspect.value(fileId, 0.0);  // 0 = unknown, show compact placeholder
         bool isUnreadSepRow = (i == firstUnreadLayoutIdx);
 
@@ -1470,6 +1756,44 @@ void ChatPainter::rebuildAllLayouts()
                 ++it;
         }
     }
+    // ...and albums that were not laid out this time (gone, or no longer starting
+    // at that photo).
+    for (auto it = m_albumLayoutCache.begin(); it != m_albumLayoutCache.end();) {
+        if (!albumHeads.contains(it.key()))
+            it = m_albumLayoutCache.erase(it);
+        else
+            ++it;
+    }
+    // ...and the shapes of files no row shows any more. m_albumAspect outlives
+    // the preview cache on purpose, and a switch of topic or the model's 600-row
+    // trim (photos paged back to, then a new message) leaves the chat open, so
+    // nothing else bounds it. Not by size against liveFiles, as the row cache
+    // is: the map can be smaller than the files shown and still hold stale ones.
+    for (auto it = m_albumAspect.begin(); it != m_albumAspect.end();) {
+        if (!liveFiles.contains(it.key()))
+            it = m_albumAspect.erase(it);
+        else
+            ++it;
+    }
+
+    // Messages that came in just now while TalQ is in front, the state markAsRead
+    // itself waits for: each one's read is on its way, so the "New messages" line
+    // above it goes in a moment (rememberUnreadSplit lets that split go). By what
+    // was laid out, whatever brought it (a poll inserts, a refresh resets). Not
+    // after an empty pass (a chat or a topic opening: what it loads was there
+    // before), nor up to what the room had when the chat opened (m_openFloorId:
+    // its first fetch brings those in after the cache).
+    if (prevNewestId > 0 && QGuiApplication::applicationState() == Qt::ApplicationActive) {
+        for (int k = int(m_layouts.size()) - 1; k >= 0; --k) {
+            const int id = m_layouts[k].messageId;
+            if (id <= 0)
+                continue;               // still being sent
+            if (id <= prevNewestId)
+                break;
+            if (id > m_openFloorId)
+                m_watchedArrivals.insert(id);
+        }
+    }
 
     y += PainterTheme::spacingLarge; // bottom margin
 
@@ -1481,9 +1805,19 @@ void ChatPainter::rebuildAllLayouts()
     // shift scrollY by the delta so the user's viewport stays anchored to the same messages.
     // (Not for a link-preview card arriving: that grows a row wherever it is, and
     // rebuildKeepingAnchor() re-pins the row the reader is on instead.)
+    // When the view starts on a photo of an album, or on one that has just joined
+    // an album, it is put back on that photo's tile instead: the album itself can
+    // have changed shape, so not all the growth is above the view, and a later
+    // photo's row has no height of its own to shift with. Every other view keeps
+    // the shift by the growth, exactly as before.
     if (!wasAtBottom && preH > 0 && m_contentHeight > preH && m_scrollY > 0
-        && !m_keepAnchorRebuild)
-        m_scrollY += (m_contentHeight - preH);
+        && !m_keepAnchorRebuild) {
+        qreal pinned = 0;
+        if (anchoredScrollY(anchor, /*albumOnly=*/true, &pinned))
+            m_scrollY = pinned;
+        else
+            m_scrollY += (m_contentHeight - preH);
+    }
 
     clampScroll();
 
@@ -1610,7 +1944,7 @@ void ChatPainter::onDataChanged(const QModelIndex &topLeft, const QModelIndex &b
 
 void ChatPainter::onModelReset()
 {
-    m_layoutCache.clear();
+    clearLayoutCaches();
     rebuildAllLayouts();
 }
 
@@ -1623,7 +1957,7 @@ void ChatPainter::resizeEvent(QResizeEvent *event)
     QWidget::resizeEvent(event);
     if (qAbs(qreal(width()) - m_lastWidth) > 0.5) {
         m_lastWidth = width();
-        m_layoutCache.clear();      // every layout is width-dependent
+        clearLayoutCaches();      // every layout is width-dependent
     }
     // Defer the rebuild — coalesces a window-drag's worth of resize ticks.
     m_resizeDebounceTimer->start();
@@ -1654,7 +1988,7 @@ bool ChatPainter::event(QEvent *e)
         // A code block's copy chip, before the timestamp tooltip: the chip sits
         // inside the body, never on the timestamp, but it is the more specific.
         {
-            const int li = layoutIndexAtY(canvas.y());
+            const int li = rowAt(canvas);
             CodeChip chip;
             if (li >= 0 && li < m_layouts.size()
                 && codeChipAt(m_layouts[li], canvas, &chip)) {
@@ -1668,7 +2002,7 @@ bool ChatPainter::event(QEvent *e)
         // An unsent message: say what its clickable warning does, before the
         // timestamp tooltip that would otherwise sit on the same spot.
         {
-            const int li = layoutIndexAtY(canvas.y());
+            const int li = rowAt(canvas);
             if (li >= 0 && li < m_layouts.size() && isRetryTarget(m_layouts[li], canvas)) {
                 QToolTip::showText(he->globalPos(),
                     tr("Not sent. Click to retry or discard."), this);
@@ -1679,7 +2013,7 @@ bool ChatPainter::event(QEvent *e)
         // goes before the timestamp below. An unsent or system row has no
         // reactions to ask about (messageId <= 0 / isSystem).
         {
-            const int li = layoutIndexAtY(canvas.y());
+            const int li = rowAt(canvas);
             ReactionPillHit hit;
             if (li >= 0 && li < m_layouts.size()
                 && !m_layouts[li].isSystem && m_layouts[li].messageId > 0
@@ -1747,7 +2081,7 @@ void ChatPainter::wheelEvent(QWheelEvent *event)
         event->modifiers().testFlag(Qt::ShiftModifier));
     if (sideways != 0.0) {
         const QPointF canvasPos(event->position().x(), event->position().y() + m_scrollY);
-        const int idx = layoutIndexAtY(canvasPos.y());
+        const int idx = rowAt(canvasPos);
         CodeScroll s;
         if (idx >= 0 && idx < m_layouts.size() && codeScrollAt(m_layouts[idx], canvasPos, &s)) {
             setCodeScroll(m_layouts[idx].messageId, s, s.offset + sideways);
@@ -1878,7 +2212,7 @@ void ChatPainter::mousePressEvent(QMouseEvent *event)
         if (event->button() == Qt::LeftButton && !m_selectionMode
             && !(event->modifiers() & Qt::ControlModifier)) {
             QPointF canvasPos(event->position().x(), event->position().y() + m_scrollY);
-            int idx = layoutIndexAtY(canvasPos.y());
+            int idx = rowAt(canvasPos);
             if (isOnBodyText(canvasPos, idx)) {
                 // Don't start text selection if clicking a link (or a task box,
                 // which is a control like a link)
@@ -1953,7 +2287,7 @@ void ChatPainter::mouseMoveEvent(QMouseEvent *event)
                 m_textSelection.active = true;
                 setFocus(Qt::MouseFocusReason);
                 QPointF canvasPos(event->position().x(), event->position().y() + m_scrollY);
-                int idx = layoutIndexAtY(canvasPos.y());
+                int idx = rowAt(canvasPos);
 
                 // Clamp to valid range
                 if (idx < 0) idx = 0;
@@ -2030,7 +2364,7 @@ void ChatPainter::mouseMoveEvent(QMouseEvent *event)
             {
                 if (!m_selectionMode) {
                     qreal pressCanvasY = m_pressCanvasPos.y() + m_scrollY;
-                    int pressIdx = layoutIndexAtY(pressCanvasY);
+                    int pressIdx = rowAt(QPointF(m_pressCanvasPos.x(), pressCanvasY));
                     if (pressIdx >= 0 && pressIdx < m_layouts.size()) {
                         const auto &ml = m_layouts[pressIdx];
                         if (!ml.isSystem && ml.messageId > 0)
@@ -2040,7 +2374,7 @@ void ChatPainter::mouseMoveEvent(QMouseEvent *event)
 
                 if (m_selectionMode) {
                     qreal canvasY = event->position().y() + m_scrollY;
-                    int idx = layoutIndexAtY(canvasY);
+                    int idx = rowAt(QPointF(event->position().x(), canvasY));
                     if (idx >= 0 && idx < m_layouts.size()) {
                         const auto &ml = m_layouts[idx];
                         if (!ml.isSystem && ml.messageId > 0
@@ -2144,7 +2478,7 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
         // Selection mode: click toggles selection on entire row
         if (m_selectionMode) {
             qreal canvasY = event->position().y() + m_scrollY;
-            int idx = layoutIndexAtY(canvasY);
+            int idx = rowAt(QPointF(event->position().x(), canvasY));
             if (idx >= 0 && idx < m_layouts.size()) {
                 const auto &ml = m_layouts[idx];
                 if (!ml.isSystem && ml.messageId > 0)
@@ -2154,7 +2488,7 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
         // Ctrl+Click: enter selection mode with this message
         else if (event->modifiers() & Qt::ControlModifier) {
             qreal canvasY = event->position().y() + m_scrollY;
-            int idx = layoutIndexAtY(canvasY);
+            int idx = rowAt(QPointF(event->position().x(), canvasY));
             if (idx >= 0 && idx < m_layouts.size()) {
                 const auto &ml = m_layouts[idx];
                 if (!ml.isSystem && ml.messageId > 0)
@@ -2203,22 +2537,23 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
                 }
             } else if (hit.startsWith("file:")) {
                 QStringList parts = hit.mid(5).split(":");
-                if (parts.size() >= 3) {
-                    int fid = parts[0].toInt();
-                    QString mime = parts[1];
-                    QString fname = parts.mid(2).join(":");
-                    emit fileClicked(fid, mime, fname);
+                if (parts.size() >= 4) {
+                    const int msgId = parts[0].toInt();
+                    int fid = parts[1].toInt();
+                    QString mime = parts[2];
+                    QString fname = parts.mid(3).join(":");
+                    emit fileClicked(fid, mime, fname, msgId);
                 }
             } else if (hit.startsWith("reply:")) {
                 qreal canvasY = event->position().y() + m_scrollY;
-                int clickIdx = layoutIndexAtY(canvasY);
+                int clickIdx = rowAt(QPointF(event->position().x(), canvasY));
                 if (clickIdx >= 0 && clickIdx < m_layouts.size()) {
                     const auto &clickMl = m_layouts[clickIdx];
                     emit replyRequested(clickMl.messageId, clickMl.actorName, clickMl.bodyHtml);
                 }
             } else if (hit.startsWith("avatar:")) {
                 const int aMsgId = hit.mid(7).toInt();
-                const int aIdx = layoutIndexAtY(event->position().y() + m_scrollY);
+                const int aIdx = rowAt(QPointF(event->position().x(), event->position().y() + m_scrollY));
                 if (aIdx >= 0 && aIdx < m_layouts.size()) {
                     const auto &aMl = m_layouts[aIdx];
                     // The row under the cursor must still be the row that was
@@ -2235,7 +2570,7 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
                 }
             } else if (hit.startsWith("retry:")) {
                 const int tempId = hit.mid(6).toInt();
-                const int tIdx = layoutIndexAtY(event->position().y() + m_scrollY);
+                const int tIdx = rowAt(QPointF(event->position().x(), event->position().y() + m_scrollY));
                 // The row under the cursor must still be the row that was pressed
                 // (a scroll, or a delivery swapping the temp for the real message,
                 // between press and release).
@@ -2245,7 +2580,7 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
                 }
             } else if (hit.startsWith("react:")) {
                 int rMsgId = hit.mid(6).toInt();
-                int rIdx = layoutIndexAtY(event->position().y() + m_scrollY);
+                int rIdx = rowAt(QPointF(event->position().x(), event->position().y() + m_scrollY));
                 if (rIdx >= 0 && rIdx < m_layouts.size()) {
                     QRectF reactR = hoverBarReactRect(m_layouts[rIdx]);
                     QPoint btnCenter = mapToGlobal(QPoint(
@@ -2356,7 +2691,7 @@ void ChatPainter::mouseDoubleClickEvent(QMouseEvent *event)
     }
 
     QPointF canvasPos(event->position().x(), event->position().y() + m_scrollY);
-    int idx = layoutIndexAtY(canvasPos.y());
+    int idx = rowAt(canvasPos);
     if (idx < 0 || idx >= m_layouts.size()) return;
 
     const auto &ml = m_layouts[idx];
@@ -2725,6 +3060,61 @@ int ChatPainter::layoutIndexAtY(qreal viewportY) const
     return -1;
 }
 
+// The row a canvas point belongs to: layoutIndexAtY, except over an album, whose
+// rows after the first take no height. There the point goes to the photo under it
+// (its tile, its reaction pills, and on the last photo its caption and time), so
+// a click, a menu, a hover or a selection acts on that one message; anywhere else
+// in the block (the name, a gap) is the first row's, as it always was.
+int ChatPainter::rowAt(const QPointF &canvasPos) const
+{
+    const int idx = layoutIndexAtY(canvasPos.y());
+    if (idx < 0 || idx >= m_layouts.size() || m_layouts[idx].albumIndex != 0)
+        return idx;
+    const int n = m_layouts[idx].albumCount;
+    for (int k = 0; k < n && idx + k < m_layouts.size(); ++k) {
+        const MessageLayout &m = m_layouts[idx + k];
+        if (m.albumIndex != k)
+            break;
+        if (m.fileRect.contains(canvasPos) || m.reactBarRect.contains(canvasPos)
+            || m.bodyRect.contains(canvasPos) || m.timeRect.contains(canvasPos))
+            return idx + k;
+    }
+    return idx;
+}
+
+QVector<talq::album::MediaItem> ChatPainter::albumPicturesFor(int messageId, int *position) const
+{
+    QVector<talq::album::MediaItem> out;
+    if (position)
+        *position = -1;
+    if (messageId <= 0)
+        return out;
+    // By the MESSAGE, never by the file: the same file shared twice (sent again,
+    // forwarded) would otherwise open the other album, or turn a photo on its own
+    // into an album.
+    for (int i = 0; i < m_layouts.size(); ++i) {
+        const MessageLayout &ml = m_layouts[i];
+        if (ml.messageId != messageId)
+            continue;
+        const int first = i - ml.albumIndex;
+        if (ml.albumIndex < 0 || first < 0)
+            break;                          // a photo on its own
+        for (int k = 0; k < ml.albumCount && first + k < m_layouts.size(); ++k) {
+            const MessageLayout &m = m_layouts[first + k];
+            if (m.albumIndex != k)
+                break;
+            // Pictures only: the viewer cannot play a video (a video tile downloads, as before).
+            if (!m.fileMime.startsWith(QLatin1String("image/")))
+                continue;
+            if (first + k == i && position)
+                *position = int(out.size());
+            out.append(talq::album::MediaItem{m.fileId, m.fileName, m.fileMime});
+        }
+        break;
+    }
+    return out;
+}
+
 // ═══════════════════════════════════════════════════════
 // PAINT
 // ═══════════════════════════════════════════════════════
@@ -2808,7 +3198,12 @@ void ChatPainter::paintEvent(QPaintEvent *)
     for (int i = 0; i < m_layouts.size(); ++i) {
         const auto &ml = m_layouts[i];
 
-        if (ml.totalY + ml.totalHeight < vpTop || ml.totalY > vpBottom)
+        // An album's later rows take no height: they are on screen with their block.
+        const bool inAlbum = ml.albumIndex >= 0;
+        const qreal rowTop = ml.albumIndex > 0 ? ml.albumRect.top() : ml.totalY;
+        const qreal rowBottom = ml.albumIndex > 0 ? ml.albumRect.bottom()
+                                                  : ml.totalY + ml.totalHeight;
+        if (rowBottom < vpTop || rowTop > vpBottom)
             continue;
 
         // These addresses are on screen: the service decides what to ask the
@@ -2816,8 +3211,9 @@ void ChatPainter::paintEvent(QPaintEvent *)
         if (!ml.previewUrls.isEmpty())
             m_linkPreviews->observe(ml.previewUrls);
 
-        // Selection row highlight (painted as background, before message)
-        if (m_selectionMode && m_selectedIds.contains(ml.messageId)) {
+        // Selection row highlight (painted as background, before message). A
+        // photo of an album is marked on its own tile instead (paintAlbumTileMarks).
+        if (m_selectionMode && !inAlbum && m_selectedIds.contains(ml.messageId)) {
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(m_theme.accent.red(), m_theme.accent.green(),
                               m_theme.accent.blue(), 30));
@@ -2829,6 +3225,10 @@ void ChatPainter::paintEvent(QPaintEvent *)
 
         if (ml.showDateSep)
             paintDateSep(&p, ml, offsetY);
+
+        // The bubble behind an album's block, under every photo of it.
+        if (ml.albumIndex == 0)
+            paintAlbumFrame(&p, ml, offsetY);
 
         if (ml.isSystem)
             paintSystemMessage(&p, ml, offsetY);
@@ -2842,28 +3242,19 @@ void ChatPainter::paintEvent(QPaintEvent *)
         if (!ml.linkCards.isEmpty())
             paintLinkCards(&p, ml, offsetY);
 
+        // A photo of an album: the jump highlight and the selection mark go on
+        // its own tile, never on the whole block.
+        if (inAlbum)
+            paintAlbumTileMarks(&p, ml, offsetY);
+
         // Selection checkbox (painted ON TOP of message content)
-        if (m_selectionMode && !ml.isSystem) {
-            bool selected = m_selectedIds.contains(ml.messageId);
+        if (m_selectionMode && !ml.isSystem && !inAlbum) {
             qreal ckSize = 24;
             // Far right of the chat row
             qreal ckX = width() - ckSize - 12;
             qreal ckY = ml.totalY + offsetY + (ml.totalHeight - ckSize) / 2.0;
-
-            if (selected) {
-                // Filled teal circle with ink checkmark (No-Gray: not #fff)
-                p.setPen(QPen(m_theme.controlInk, 2));
-                p.setBrush(m_theme.accent);
-                p.drawEllipse(QRectF(ckX, ckY, ckSize, ckSize));
-                QPointF c(ckX + ckSize / 2.0, ckY + ckSize / 2.0);
-                p.drawLine(QPointF(c.x() - 5, c.y()), QPointF(c.x() - 1, c.y() + 4));
-                p.drawLine(QPointF(c.x() - 1, c.y() + 4), QPointF(c.x() + 5, c.y() - 4));
-            } else {
-                // Warm unselected circle (No-Gray: warm tokens, not cold gray)
-                p.setPen(QPen(m_theme.textMuted, 2));
-                p.setBrush(m_theme.bgSurface);
-                p.drawEllipse(QRectF(ckX, ckY, ckSize, ckSize));
-            }
+            paintSelectionCheck(&p, QRectF(ckX, ckY, ckSize, ckSize),
+                                m_selectedIds.contains(ml.messageId));
         }
 
         if (!m_selectionMode && i == m_hoveredIndex && !ml.isSystem
@@ -3029,10 +3420,11 @@ void ChatPainter::paintOwnMessage(QPainter *p, const MessageLayout &ml, qreal of
     if (!ml.reactions.isEmpty() && !ml.reactBarRect.isNull())
         paintReactions(p, ml, offsetY);
 
-    // Timestamp + read status (draw once, not twice)
+    // Timestamp + read status (draw once, not twice). In an album only the last
+    // photo has one.
     if (ml.imageBubble) {
         paintImageTimeOverlay(p, ml, offsetY);
-    } else {
+    } else if (!ml.timeRect.isNull()) {
         QRectF tr = ml.timeRect.translated(0, offsetY);
         QColor timeColor = m_theme.textTime;   // warm, No-Gray (was white-alpha)
 
@@ -3674,6 +4066,11 @@ void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qrea
     QRectF fr = ml.fileRect.translated(0, offsetY);
     bool isImage = ml.fileMime.startsWith(QLatin1String("image/"));
 
+    if (ml.albumIndex >= 0) {
+        paintAlbumTile(p, ml, fr);
+        return;
+    }
+
     if (ml.fileMime.startsWith(QLatin1String("audio/"))) {
         paintAudioAttachment(p, ml, fr);
         return;
@@ -3769,6 +4166,167 @@ void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qrea
             p->setFont(m_theme.timeFont());
             p->drawText(sizeR, Qt::AlignLeft | Qt::AlignTop, sizeStr);
         }
+    }
+}
+
+// ─── Albums (core/AlbumLogic.h) ─────────────────────
+
+// The round selection mark (selection mode): ticked when selected.
+void ChatPainter::paintSelectionCheck(QPainter *p, const QRectF &r, bool selected)
+{
+    if (selected) {
+        // Filled teal circle with ink checkmark (No-Gray: not #fff)
+        p->setPen(QPen(m_theme.controlInk, 2));
+        p->setBrush(m_theme.accent);
+        p->drawEllipse(r);
+        const QPointF c = r.center();
+        const qreal s = r.width() / 24.0;   // the tick was drawn for a 24 px circle
+        p->drawLine(QPointF(c.x() - 5 * s, c.y()), QPointF(c.x() - 1 * s, c.y() + 4 * s));
+        p->drawLine(QPointF(c.x() - 1 * s, c.y() + 4 * s), QPointF(c.x() + 5 * s, c.y() - 4 * s));
+    } else {
+        // Warm unselected circle (No-Gray: warm tokens, not cold gray)
+        p->setPen(QPen(m_theme.textMuted, 2));
+        p->setBrush(m_theme.bgSurface);
+        p->drawEllipse(r);
+    }
+}
+
+// The bubble behind an album that has a caption or reaction pills to sit on, in
+// the colours of a single message's bubble. A block of photos alone has none.
+void ChatPainter::paintAlbumFrame(QPainter *p, const MessageLayout &ml, qreal offsetY)
+{
+    if (!ml.albumFramed || ml.albumRect.isNull())
+        return;
+    const QRectF r = ml.albumRect.translated(0, offsetY);
+    p->setPen(Qt::NoPen);
+    p->setBrush(ml.isOwn ? m_theme.bgMessageOwn : m_theme.bgSurface);   // Ladder Rule, as the bubbles
+    p->drawRoundedRect(r, PainterTheme::radiusNormal, PainterTheme::radiusNormal);
+}
+
+// One photo of an album, cropped to fill its tile (never stretched). A video shows
+// the server's preview when the server makes one, else a plain tile, with a play
+// mark either way; a click on it downloads it, as a video always did.
+void ChatPainter::paintAlbumTile(QPainter *p, const MessageLayout &ml, const QRectF &fr)
+{
+    const bool isVideo = ml.fileMime.startsWith(QLatin1String("video/"));
+    const QSize target(qMax(1, qRound(fr.width())), qMax(1, qRound(fr.height())));
+    // Only a tile on screen (or about to be) asks for its preview. The paint loop
+    // keeps a whole album once any of it shows, and every preview is a full-size
+    // download held in a 50 MB cache: asking for the tiles nobody can see pushed
+    // the visible ones out, and they were asked for again, round and round.
+    constexpr qreal kTileFetchMargin = 120;
+    const bool nearView = fr.bottom() >= -kTileFetchMargin
+        && fr.top() <= height() + kTileFetchMargin;
+    QImage preview;
+    QImage kept;   // the tile already cut, when the full preview is no longer cached
+    if (!(isVideo && !ml.fileHasPreview)) {
+        const auto cachedIt = m_previewCache.constFind(ml.fileId);
+        const auto keptIt = m_tileImages.find(ml.fileId);
+        if (cachedIt != m_previewCache.constEnd()) {
+            preview = cachedIt.value();
+        } else if (keptIt != m_tileImages.end() && keptIt->size == target
+                   && !keptIt->image.isNull()) {
+            kept = keptIt->image;   // evicted, but the tile is all we draw: no new download
+            keptIt->used = ++m_tileUse;
+        } else if (nearView) {
+            preview = fetchFilePreview(ml.fileId);
+        }
+    }
+    const qreal radius = PainterTheme::radiusSmall;
+
+    p->save();
+    QPainterPath clip;
+    clip.addRoundedRect(fr, radius, radius);
+    p->setClipPath(clip);
+    if (!kept.isNull()) {
+        p->drawImage(fr, kept);
+    } else if (!preview.isNull()) {
+        // Scaled and cropped to the tile once and kept, not on every paint: an
+        // album puts up to ten photos on screen, and a scroll repaints them all.
+        // Only what is painted is kept: a panorama scaled to cover its tile is
+        // many times the tile's size.
+        // Bounded by dropping the copy drawn longest ago, never by wiping them
+        // all: a visible tile whose preview was evicted has only its copy, and
+        // a wipe sent every such tile back to its name and a new download.
+        if (m_tileImages.size() >= 64 && !m_tileImages.contains(ml.fileId)) {
+            auto oldest = m_tileImages.begin();
+            for (auto it = m_tileImages.begin(); it != m_tileImages.end(); ++it) {
+                if (it->used < oldest->used)
+                    oldest = it;
+            }
+            m_tileImages.erase(oldest);
+        }
+        TileImage &cached = m_tileImages[ml.fileId];
+        cached.used = ++m_tileUse;
+        if (cached.source != preview.cacheKey() || cached.size != target) {
+            cached.source = preview.cacheKey();
+            cached.size = target;
+            const QImage cover = preview.scaled(target, Qt::KeepAspectRatioByExpanding,
+                                                Qt::SmoothTransformation);
+            cached.image = cover.copy((cover.width() - target.width()) / 2,
+                                      (cover.height() - target.height()) / 2,
+                                      target.width(), target.height());
+        }
+        p->drawImage(fr, cached.image);
+    } else {
+        // Placeholder until the preview arrives (or for good, when there is none).
+        p->setPen(Qt::NoPen);
+        p->setBrush(m_theme.bgSurface);
+        p->drawRect(fr);
+        if (!isVideo) {
+            const QFontMetrics fm(m_theme.timeFont());
+            p->setPen(m_theme.textSecondary);
+            p->setFont(m_theme.timeFont());
+            p->drawText(fr.adjusted(6, 0, -6, 0), Qt::AlignCenter,
+                        fm.elidedText(ml.fileName, Qt::ElideMiddle, qMax(0, qRound(fr.width()) - 12)));
+        }
+    }
+    p->restore();
+
+    if (isVideo) {
+        // The dark scrim and near-white ink of the time over a photo
+        // (paintImageTimeOverlay): legible over any picture, in any theme.
+        const qreal d = qBound(20.0, qMin(fr.width(), fr.height()) * 0.35, 44.0);
+        const QRectF disc(fr.center().x() - d / 2.0, fr.center().y() - d / 2.0, d, d);
+        p->save();
+        p->setPen(Qt::NoPen);
+        p->setBrush(QColor(0, 0, 0, 150));
+        p->drawEllipse(disc);
+        const qreal s = d * 0.36;
+        const QPointF c = disc.center() + QPointF(s * 0.15, 0);   // a play triangle looks centred a little right
+        QPainterPath tri;
+        tri.moveTo(c.x() - s * 0.5, c.y() - s * 0.6);
+        tri.lineTo(c.x() + s * 0.6, c.y());
+        tri.lineTo(c.x() - s * 0.5, c.y() + s * 0.6);
+        tri.closeSubpath();
+        p->setBrush(QColor(248, 248, 248));
+        p->drawPath(tri);
+        p->restore();
+    }
+}
+
+// What marks ONE photo of an album: the highlight of a jump to it (a quote
+// clicked, a search hit) and, in selection mode, its own tint and tick. A single
+// message marks its whole bubble or row; here that would mark every photo.
+void ChatPainter::paintAlbumTileMarks(QPainter *p, const MessageLayout &ml, qreal offsetY)
+{
+    const QRectF tile = ml.fileRect.translated(0, offsetY);
+    if (tile.isEmpty())
+        return;
+    const qreal radius = PainterTheme::radiusSmall;
+    const bool jumpedTo = ml.messageId == m_highlightMessageId && m_highlightTimer
+        && m_highlightTimer->isActive();
+    const bool selected = m_selectionMode && m_selectedIds.contains(ml.messageId);
+    if (jumpedTo || selected) {
+        p->setPen(jumpedTo ? QPen(m_theme.accent, 2) : QPen(Qt::NoPen));
+        p->setBrush(QColor(m_theme.accent.red(), m_theme.accent.green(), m_theme.accent.blue(),
+                           selected ? 90 : 60));
+        p->drawRoundedRect(tile.adjusted(1, 1, -1, -1), radius, radius);
+    }
+    if (m_selectionMode && !ml.isSystem) {
+        const qreal ck = qMin(22.0, qMin(tile.width(), tile.height()) - 8.0);
+        if (ck >= 12.0)
+            paintSelectionCheck(p, QRectF(tile.left() + 6, tile.top() + 6, ck, ck), selected);
     }
 }
 
@@ -3879,6 +4437,16 @@ QRectF ChatPainter::hoverBarReactRect(const MessageLayout &ml) const
 {
     const qreal btnSize = 28;
     const qreal gap = 8;
+
+    // A photo of an album: the buttons sit inside its own tile, top right. Beside
+    // the block they would be shared by every photo of a row, and the pointer on
+    // its way to them would cross (and so hover) another photo.
+    if (ml.albumIndex >= 0 && !ml.fileRect.isNull()) {
+        const int buttons = ml.isOwn ? 1 : 2;
+        const qreal x = qMax(ml.fileRect.left() + 2,
+                             ml.fileRect.right() - 6 - buttons * btnSize - (buttons - 1) * 4);
+        return QRectF(x, ml.fileRect.top() + 6, btnSize, btnSize);
+    }
 
     // Right of bubble
     qreal x = ml.contentRight + gap;
@@ -4161,20 +4729,46 @@ void ChatPainter::requestFilePreview(int fileId, bool isRetry)
 
         m_previewCache[fileId] = img;
         qreal aspect = img.width() > 0 ? (qreal)img.height() / img.width() : 0.5;
-        qreal oldAspect = m_previewAspect.value(fileId, 0.0);
-        bool aspectChanged = qAbs(oldAspect - aspect) > 0.01;
+        bool albumTile = false;
+        bool plainRow = false;   // the same file shown as a lone photo too (sent twice)
+        for (const MessageLayout &ml : std::as_const(m_layouts)) {
+            if (ml.fileId != fileId)
+                continue;
+            if (ml.albumIndex >= 0)
+                albumTile = true;
+            else
+                plainRow = true;
+        }
+        // An album tile is laid out on m_albumAspect, which eviction keeps: a
+        // preview downloaded again after eviction is not a new shape, and a
+        // full re-layout for it would be wasted. A lone photo of the same file is
+        // laid out on m_previewAspect, which eviction drops, so it keeps the old
+        // rule and still re-lays out from its placeholder.
+        const bool previewChanged = qAbs(m_previewAspect.value(fileId, 0.0) - aspect) > 0.01;
+        const bool albumChanged =
+            qAbs(m_albumAspect.value(fileId, m_previewAspect.value(fileId, 0.0)) - aspect) > 0.01;
+        const bool aspectChanged = (albumTile && !plainRow) ? albumChanged : previewChanged;
         m_previewAspect[fileId] = aspect;
+        m_albumAspect[fileId] = aspect;
+        // An album tile's preview is never the one dropped on arrival (see
+        // evictPreviewCache); every other picture is evicted as it always was.
+        evictPreviewCache(albumTile ? fileId : 0);
 
-        evictPreviewCache();
-
-        if (aspectChanged)
+        // A photo of an album: the album changes shape, and it SHRINKS for a
+        // landscape photo (it was laid out square), which the "content grew,
+        // shift the scroll" rule never corrects. Keep the reader's place instead,
+        // the row or photo at the top of the view, for growth and shrink alike.
+        // Every other picture keeps the old rule.
+        if (albumTile && aspectChanged)
+            rebuildKeepingAnchor();
+        else if (aspectChanged)
             rebuildAllLayouts();  // aspect ratio now known — recalculate heights
         else
             update();  // just repaint with the loaded preview
     });
 }
 
-void ChatPainter::evictPreviewCache()
+void ChatPainter::evictPreviewCache(int keepFileId)
 {
     // Called from every terminal state (success, give-up, decode-failure),
     // not just success, so a run of permanently-broken previews gets capped
@@ -4216,7 +4810,14 @@ void ChatPainter::evictPreviewCache()
     for (auto it = m_previewCache.begin(); it != m_previewCache.end(); ++it)
         totalBytes += it.value().sizeInBytes();
     while (totalBytes > 50 * 1024 * 1024 && m_previewCache.size() > 1) {
+        // Never the preview that has just arrived (keepFileId): dropped before it
+        // was ever painted, it was asked for again on the next paint, arrived,
+        // and was dropped again, the same QHash order picking it every time.
         auto victim = m_previewCache.begin();
+        if (victim.key() == keepFileId && keepFileId != 0)
+            ++victim;
+        if (victim == m_previewCache.end())
+            break;
         const int evictedId = victim.key();
         totalBytes -= victim.value().sizeInBytes();
         m_previewCache.erase(victim);

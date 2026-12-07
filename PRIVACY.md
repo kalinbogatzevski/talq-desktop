@@ -51,6 +51,29 @@ your messages, calls, contacts, account details, or usage statistics.
   Files; to remove it, turn sync off on every computer, then delete
   `.talq-folders.json` in your Files (show hidden files first).
 
+- **Settings sync (off by default).** With **Settings → Keep my settings in
+  sync** on, TalQ keeps seven of your settings in one small hidden file,
+  `.talq-settings.json`, at the top of **your own Nextcloud Files**, next to the
+  folders file, over the connection and sign-in it already uses, so that your
+  other computers and phones with the same switch on can use them. The file
+  holds only those seven: your theme, chat background, conversation list order,
+  conversation list filter, message sound, call ringtone and "Count muted chats
+  and topics", each with the time it was last changed and a random id that TalQ
+  made for this computer, used only to tell its changes from other devices' in
+  that one file. The id is not made from anything about your computer, your
+  account or you, and it is made new whenever sync is turned on again, you sign
+  in again or you change accounts, so the same id never appears in the files of
+  two accounts. A sound picked on a phone from the phone's own sounds is written
+  only as "custom", never by its name. The file is never sent to the TalQ developers
+  or anyone else. While sync is on, TalQ reads the file when you come back to it
+  and every ten minutes while one of its windows is active, and writes it after
+  you change one of those settings. On your computer, sync keeps that random id
+  and a note of what it last agreed with the file, both for that account only.
+  Turning sync off, or signing out, stops syncing and leaves the file in your
+  Files; the random id and the note on your computer go. Your server's trash
+  or file versions may keep copies of the file. To remove it, turn sync off on
+  every computer and phone, then delete `.talq-settings.json` in your Files (show hidden files first).
+
 - **Update check.** TalQ periodically asks GitHub whether a newer version exists
   by fetching a public release manifest from
   `https://api.github.com/repos/kalinbogatzevski/talq-desktop`. This is an
@@ -62,9 +85,10 @@ your messages, calls, contacts, account details, or usage statistics.
 
 - **On-device only.** Your login credentials / session token, your settings, any
   cached chat history and avatars, and the local debug log (`talq_debug.log`)
-  are stored **on your computer**. They are never uploaded by TalQ (the one
-  exception is opt-in: your chat-list folders, to your own Nextcloud Files, when
-  you turn on folder sync, above). The optional
+  are stored **on your computer**. They are never uploaded by TalQ (the
+  exceptions are opt-in, and go only to your own Nextcloud Files: your chat-list
+  folders when you turn on folder sync, and the seven settings listed above when
+  you turn on settings sync). The optional
   "Collect diagnostics" feature writes a `.txt` file locally for you to inspect
   or share manually — TalQ does not transmit it anywhere on its own.
 

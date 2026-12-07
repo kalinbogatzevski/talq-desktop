@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.0.14 LANGUAGES CXX)
+project(talq VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,7 @@ qt_add_executable(talq
     src/core/MessagePoller.cpp
     src/core/NotificationManager.cpp
     src/core/PushClient.cpp
+    src/core/EntryController.cpp
     src/core/SignalingClient.cpp
     src/core/CtiClient.cpp
     src/core/WebSocketProxy.cpp
@@ -94,6 +95,8 @@ qt_add_executable(talq
     src/core/FolderStore.cpp
     src/core/FolderSyncController.cpp
     src/core/FolderSyncMeta.cpp
+    src/core/SettingsSyncController.cpp
+    src/core/SettingsSyncNative.cpp
     src/models/Conversation.cpp
     src/models/Message.cpp
     src/models/ConversationListModel.cpp
@@ -436,6 +439,13 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # 1.0.x IS "ONE" -- Metallica's "One" (...And Justice for All, 1988): their first music video
 # and, in 1990, their first Grammy. The first official version: one app for everyone, an
 # organisation applied from its invite code. Kalin's pick, 2026-11-29. Even minor: stable.
+#
+# 1.1.x IS "Student Day" -- 8 December, the Day of Bulgarian university students. It began in
+# 1903 (some sources say 1902) at Sofia University as the feast of its patron St Kliment Ohridski (25 November old
+# style, 8 December since the calendar change of 1916), and since 1994 the Council of Rectors
+# makes it a holiday from classes for every university student in the country. Kalin's pick,
+# 2026-12-07; the line was released on the day itself. Odd minor: beta. Sources:
+# novinite.com/articles/212611 and uni-sofia.bg (university holidays).
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -444,7 +454,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"ONE\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Student Day\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

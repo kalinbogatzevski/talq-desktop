@@ -15,10 +15,13 @@ constexpr int kNameMax = 40;
 constexpr int kWelcomeMax = 80;
 constexpr int kLogoMaxSide = 1024;
 constexpr int kHpbMax = 16;         // desktop-only "hpb"
+constexpr int kEntriesMax = 8;      // "entries" (doors to the same server)
 constexpr int kMaxDepth = 4;
 
 // The keys v1 understands; a "crit" entry outside them refuses the file.
-// Deliberately WITHOUT the desktop-only keys.
+// Deliberately WITHOUT the desktop-only keys, and without "entries": older builds
+// refuse a file whose "crit" names it, so it must never be named there, and a new
+// build refusing it too keeps every desktop version reading such a file alike.
 bool isKnownKey(QStringView key)
 {
     static const QStringView known[] = {u"v", u"id", u"issued", u"name", u"welcome",
@@ -140,6 +143,21 @@ void dropDesktopKey(const char *key, const char *why)
 {
     // The key and the reason only: payload values stay out of logs.
     qWarning("org: brand payload: desktop key \"%s\" %s, ignored", key, why);
+}
+
+// As dropDesktopKey, for an optional key both apps read.
+void dropSharedKey(const char *key, const char *why)
+{
+    qWarning("org: brand payload: key \"%s\" %s, ignored", key, why);
+}
+
+// The path of a canonicalOrgServer address: everything from the first '/' after
+// the host, "" when none.
+QString orgPathOf(const QString &canonical)
+{
+    const QString rest = canonical.mid(8);
+    const qsizetype slash = rest.indexOf(u'/');
+    return slash < 0 ? QString() : rest.mid(slash);
 }
 
 } // namespace
@@ -351,6 +369,35 @@ std::optional<BrandPayload> parseBrandPayload(const QByteArray &payloadBytes)
     if (!size || size->first > kLogoMaxSide || size->second > kLogoMaxSide)
         return std::nullopt;
     p.logoPng = *logoBytes;
+
+    // ---- "entries": dropped whole when invalid, never a refusal (as "hpb"), so a
+    // door can never go missing from the list unnoticed and a bad list never costs
+    // the rest of the brand. Every entry receives the app password, hence the
+    // strict address rules.
+    if (const JsonValue *en = o.member(u"entries")) {
+        QStringList list;
+        bool ok = en->kind == JsonValue::Kind::Array && !en->items.empty() && en->items.size() <= size_t(kEntriesMax);
+        if (ok) {
+            const QString serverPath = orgPathOf(p.server);
+            for (const JsonValue &e : en->items) {
+                const QString url = e.isString() ? canonicalOrgServer(e.text) : QString();
+                // With equal paths, sameServer says "same host and port" (443 when
+                // none is written), so ":443" cannot pass as another door.
+                bool own = !url.isEmpty() && orgPathOf(url) == serverPath && !sameServer(url, p.server);
+                for (const QString &prev : std::as_const(list))
+                    own = own && !sameServer(url, prev);
+                if (!own) {
+                    ok = false;
+                    break;
+                }
+                list.append(url);
+            }
+        }
+        if (ok)
+            p.entries = list;
+        else
+            dropSharedKey("entries", "is not a list of 1 to 8 other addresses of the server");
+    }
 
     // ---- desktop-only keys: dropped when invalid, never a refusal
     if (const JsonValue *c = o.member(u"cti")) {

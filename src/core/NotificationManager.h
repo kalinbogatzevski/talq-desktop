@@ -4,7 +4,10 @@
 #include <QSystemTrayIcon>
 #include <QMenu>
 #include <QByteArray>
+#include <QHash>
+#include <QMap>
 #include <QPixmap>
+#include <QStringList>
 #include <QVector>
 
 class QWidget;
@@ -21,6 +24,17 @@ struct ITaskbarList3;
  * - "system"   — Windows system notification sound (PlaySoundW SND_ALIAS)
  * - "<tone>"   — one of the bundled tones from bundledTones() (default
  *               "chime"); bytes loaded from :/sounds/<tone>.wav
+ * The first start stores "chime" without anyone picking it; setSoundId (every
+ * pick, and settings sync's apply) also stores Notifications/soundPicked = true,
+ * which is how settings sync tells a picked chime from that default. The first
+ * pick of the sound already in effect emits soundIdChanged too: the marker
+ * turns an unset sound into chime, a change settings sync must hear of.
+ *
+ * Chat sounds (#187, core/ChatSoundLogic.h): that sound is the DIRECT sound
+ * ("Direct messages and mentions"). Notifications/groupSoundId is the Group
+ * sound: absent or "same" = follow the Direct sound, so nothing changes until
+ * someone picks one. A chat's own sound lives in ChatSounds/<scopeKey> (one
+ * JSON value per account, local to this PC, never synced).
  */
 class NotificationManager : public QObject
 {
@@ -42,6 +56,37 @@ public:
     static QVector<QPair<QString, QString>> bundledTones();
     // Play the currently-selected sound once (for the Settings audition).
     void playCurrentSound();
+    // Play a bundled tone once (the auditions of the Group combo and the chat's
+    // "Chat sound" menu). Quiet for none, system, "same" and an id this build lacks.
+    void playSound(const QString &id);
+    // Every sound id this build can play: none, system and the bundled tones.
+    static QStringList knownSoundIds();
+    // The name shown for a sound id ("None", "System default", a tone's label).
+    static QString soundLabel(const QString &id);
+
+    // The Group sound as stored: empty (never picked), "same", or a sound id
+    // (one this build may not have; it is then read as "same" and left alone).
+    QString groupSoundId() const { return m_groupSoundId; }
+    // Its only writer (the Settings combo). Never syncs: no soundIdChanged.
+    void setGroupSoundId(const QString &id);
+
+    // A chat's own sound, per account. Attached with the account's scope key
+    // (next to settings sync's attach); detaching forgets the map in memory only.
+    void attachChatSounds(const QString &scopeKey);
+    void detachChatSounds();
+    // Empty = the chat has none (also while the stored value is read-only).
+    QString chatSound(const QString &token) const;
+    // An empty id is "Default": the entry goes. Written at once, nowhere else.
+    void setChatSound(const QString &token, const QString &soundId);
+    // Written by a newer TalQ on this PC: no chat sound plays, the menu is disabled.
+    bool chatSoundsReadOnly() const { return m_chatSoundsReadOnly; }
+    // No account attached (no scope key yet): a pick would have nowhere to go.
+    bool chatSoundsAttached() const { return !m_chatSoundsScope.isEmpty(); }
+    // The sound a chat message (or a popup's batch of them) plays; `direct` is its
+    // kind (ChatSoundLogic.h). Passed to notify().
+    QString soundForChat(const QString &token, int chatType, bool direct) const;
+    // What a chat plays without a sound of its own (the menu's "Default (%1)").
+    QString defaultSoundForChat(int chatType) const;
     bool isNotificationsEnabled() const { return m_notificationsEnabled; }
     void setNotificationsEnabled(bool v);
     // "Count unread messages from muted chats" (Settings > Notifications). Off by
@@ -58,7 +103,10 @@ public:
     // Something arrived from OUTSIDE (a message, a second caller, a server
     // notice). Silent in Do Not Disturb: no popup and no sound. This is the
     // default on purpose -- a new caller is quiet in DND unless it opts out.
-    Q_INVOKABLE void notify(const QString &title, const QString &message, bool alwaysSound = false, const QString &token = QString());
+    // `soundId`: the sound to play (soundForChat); empty = the Direct sound, as for
+    // every notice that is not a chat message.
+    Q_INVOKABLE void notify(const QString &title, const QString &message, bool alwaysSound = false,
+                            const QString &token = QString(), const QString &soundId = QString());
     // Feedback about something the user is doing RIGHT NOW (their own outgoing
     // call, a screen share they started, a reminder they just set). Do Not
     // Disturb must not swallow it -- a share that silently failed is worse than
@@ -94,6 +142,7 @@ public:
 
 signals:
     void soundIdChanged();
+    void groupSoundIdChanged();
     void notificationsEnabledChanged();
     void countMutedChatsChanged();
     void notifStyleChanged();
@@ -105,13 +154,15 @@ private:
     // The single writer of the tray icon + tooltip: composites the unread
     // badge and the fault disc in one pass so neither can erase the other.
     void refreshTrayIcon();
-    void loadSoundForId(const QString &id);  // fills m_wavData from :/sounds/<id>.wav
-    void playInternalSound();
+    // Rewrites an unknown Direct sound id to chime (the bytes come from m_toneCache).
+    void loadSoundForId(const QString &id);
+    void loadToneCache();
+    void playTone(const QString &id);   // a bundled tone from m_toneCache; nothing for any other id
     void playSystemSound();
     // The one body behind notify() and notifyFeedback(); `feedback` is the only
     // difference (whether Do Not Disturb still lets the popup through).
     void deliver(const QString &title, const QString &message, bool alwaysSound,
-                 const QString &token, bool feedback);
+                 const QString &token, bool feedback, const QString &soundId);
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
 
     QSystemTrayIcon *m_trayIcon = nullptr;
@@ -123,7 +174,14 @@ private:
     bool m_countMutedChats = false;
     bool m_doNotDisturb = false;
     int m_unreadCount = 0;
-    QByteArray m_wavData;  // bytes of the currently-selected tone (empty for none/system)
+    // Every bundled tone's bytes, loaded once in the constructor and never changed or freed while
+    // the app runs: PlaySoundA(SND_MEMORY | SND_ASYNC) reads them WHILE it plays, so a buffer that
+    // is replaced (a new pick mid-sound) would be read after it was freed.
+    QHash<QString, QByteArray> m_toneCache;
+    QString m_groupSoundId;               // as stored; see groupSoundId()
+    QString m_chatSoundsScope;            // the attached account's scope key, empty = none
+    QMap<QString, QString> m_chatSounds;  // token -> sound id (as stored)
+    bool m_chatSoundsReadOnly = false;
     QPixmap m_baseIcon;
     bool m_connectionAlarm = false;
     QString m_alarmReason;

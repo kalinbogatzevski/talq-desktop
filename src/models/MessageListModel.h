@@ -81,6 +81,8 @@ public:
         ReferenceIdRole,        // #80 -- client referenceId (machine marker, e.g. "talq/busy")
         ReplyToIdRole,          // parent message id, so a click on the quote can jump to it
         LinkPreviewUrlsRole,    // QStringList: addresses that may get a preview card (<= 2)
+        ActorTypeRole,          // "users", "guests", "bots"...: an album is one actor's (core/AlbumLogic.h)
+        AlbumMediaRole,         // int talq::album::Media: a single picture/video, with or without a caption
     };
 
     explicit MessageListModel(ApiClient *api, MessageCache *cache, QObject *parent = nullptr);
@@ -97,6 +99,8 @@ public:
     bool isConnected() const { return m_connected; }
     bool hasMoreHistory() const { return m_hasMoreHistory; }
     QString conversationToken() const { return m_token; }
+    // The open room's newest message as the room list knows it; 0 when not known.
+    int roomLastMessageId() const;
     void setConversationToken(const QString &token);
 
     // #26 - in a one_to_one room that has exactly one bot enabled, the
@@ -236,6 +240,9 @@ public:
     // m_uploadGen and never writes the progress, so it neither ends nor holds the next file's state.
     // (Such a late share is not counted by this gate: the file is on the server by then.)
     bool hasQueuedUploads() const { return m_fileQueueRunning || !m_fileQueue.isEmpty(); }
+    // A file being saved from the server (download, Save as, the voice-note cache).
+    // Like an upload, it holds a planned return to the server's own address (#185).
+    bool hasDownloadsInFlight() const { return m_downloadsInFlight > 0; }
     // The room the file in flight goes to (for the update gate's log line); empty when none.
     QString uploadRoom() const { return m_uploadRoom; }
     // The file in flight's id for the update gate (its "upload:<id>" hold key); empty when none.
@@ -362,6 +369,9 @@ signals:
     void threadIdChanged();
     void hideThreadMessagesChanged();
     void uploadProgressChanged();
+    // A download started or ended (hasDownloadsInFlight). A switch back to the
+    // server's own address waits for downloads too (#185).
+    void downloadsInFlightChanged();
     void hasMoreHistoryChanged();
     // An attachment finished writing to disk. `opened` says whether the file
     // was also handed to the OS, so a listener can tell the user where it went
@@ -564,6 +574,7 @@ private:
     };
     QVector<FileSend> m_fileQueue;
     bool m_fileQueueRunning = false;
+    int m_downloadsInFlight = 0;   // fetchDavFile replies not yet deleted (hasDownloadsInFlight)
     QString m_uploadRoom;          // the room of the file in flight (uploadRoom())
     QString m_uploadHoldId;        // the file in flight's holdId: stable across name checks and the share
     qint64 m_uploadHoldSinceMs = 0;
@@ -602,6 +613,13 @@ private:
     void postUploadShare(const QJsonObject &body, const QString &token, const QString &referenceId,
                          qint64 fileId, const QString &path, int knownNewestId, quint64 gen,
                          const std::function<void(bool ok, int status)> &finish);
+    // After a failed share POST: the history check, and the one re-share it allows. Waits while a
+    // door's 401 is being confirmed (#185, spec 5.15 rule 8). stopped: that check stopped the
+    // failed POST, so it was no attempt.
+    void checkUploadShare(const QJsonObject &body, const QString &token, const QString &referenceId,
+                          qint64 fileId, const QString &path, int knownNewestId, quint64 gen,
+                          const std::function<void(bool ok, int status)> &finish, int status,
+                          bool slow, bool stopped, int waitMs);
     void uploadFileChunked(const QString &readPath, const QString &fileName,
                            const QString &token, const FileShareMeta &share,
                            const QString &tempCopy, quint64 gen);

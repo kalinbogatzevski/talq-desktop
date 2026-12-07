@@ -40,6 +40,9 @@ private:
     void onDisconnected();
     void onTextMessageReceived(const QString &message);
     void reconnect();
+    // The way in to the server changed (#185): the socket rides the entry the app
+    // has left, so it connects again through the new one.
+    void onActiveEntryChanged();
 
     ApiClient *m_api;
     QWebSocket m_ws;

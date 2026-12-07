@@ -131,7 +131,9 @@ QString httpClass(int status)
 // decided before this is consulted.
 DavOutcome outcomeOf(const QNetworkReply *reply, int *statusOut)
 {
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    // A 401 through one of the organisation's other ways in, while it is being
+    // confirmed, reads as no answer (#185, spec 5.15 rule 8): it never turns the switch off.
+    const int status = ApiClient::httpStatusOf(reply);
     if (statusOut)
         *statusOut = status;
     DavOutcome o = talq::classifyDav(status, false);
@@ -1019,7 +1021,7 @@ void FolderSyncController::onGetFinished(QNetworkReply *reply, quint64 gen)
     if (m_reply == reply)
         m_reply = nullptr;
     // Read here, before the redirect and the size abort return: their status is the answer too.
-    m_cycleLog.lastStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    m_cycleLog.lastStatus = ApiClient::httpStatusOf(reply);
     if (!storeIsOurs()) {
         endQuietly("the folder store left this account while the download was out; nothing is used");
         return;

@@ -25,6 +25,8 @@
 #include <gst/webrtc/webrtc.h>
 #include <gst/app/gstappsink.h>
 #include "core/FrameHandoff.h"
+#include "core/SubscriberNackPolicy.h"
+#include "core/WebrtcStatsLogic.h"
 #include "SignalingClient.h"
 
 class VideoFrameProvider;
@@ -215,6 +217,19 @@ public:
         GWeakRef             depaySink;
     };
 
+    // Retransmission requests (#172; SubscriberNackPolicy.h, onNewJitterbuffer in the .cpp).
+    // The offer's NACK plan is written on the main thread (feedOfferToSignaller) and read by
+    // rtpbin's "new-jitterbuffer" handler on a streaming thread, which holds its own shared_ptr
+    // and never touches `this` (the LossPliCell discipline). start() makes a fresh one per
+    // pipeline. Public only so the .cpp's file-scope callback can name it.
+    struct NackCell {
+        std::atomic<bool>    stopped{false};      // set first thing in cleanup(); the handler then does nothing
+        bool                 keepAll = false;     // TALQ_NACK_ALL non-zero: switch no stream off; set before PLAYING
+        QByteArray           tag;                 // log prefix (remote session id); set before PLAYING, then read-only
+        std::mutex           mx;                  // guards offer
+        std::vector<talq::OfferMediaNack> offer;  // the sender's offer, per m-section; empty until it arrives
+    };
+
     // Number of REMOTE participants in the call. CallManager sets it whenever its participant
     // set changes, and back to 1 when the call ends. Every subscriber has its own throttle, and
     // Janus delays a keyframe request that comes within 1 s of the previous one instead of
@@ -352,6 +367,12 @@ private:
     bool               m_lossPliOn = false;             // false when TALQ_NO_LOSS_PLI switched it off
     gulong             m_deepAddedId = 0;               // deep-element-added handler on m_pipeline
     quint64            m_lossPliLogged = 0;             // m_lossPli->plis at the last [RXSTATS] video line
+    // Retransmission requests (NackCell above). Never null; start() makes a fresh one.
+    std::shared_ptr<NackCell> m_nack{std::make_shared<NackCell>()};
+    // The retransmission receiver's totals at the last "[RXSTATS] rtxreceive" line, and whether
+    // its absence was logged. Main thread only (logReceiveStats).
+    guint              m_rtxRecvReq = 0, m_rtxRecvPkts = 0, m_rtxRecvAssoc = 0;
+    bool               m_rtxRecvMissingLogged = false;
     // A keyframe request sent outside onDepayEvent (ICE-connected, bootstrap and liveness
     // watchdogs) at monotonic time atUs: stamps the loss throttle so a loss right after it does
     // not ask the sender again. Main thread (start() replaces m_lossPli there).
@@ -419,6 +440,9 @@ private:
     // reply races teardown. Same discipline as PublishPipeline's
     // m_outboundPacketsSent cell.
     std::shared_ptr<InboundStatsCell> m_inboundStats{std::make_shared<InboundStatsCell>()};
+    std::shared_ptr<talq::webrtcStats::Shared> m_netq{std::make_shared<talq::webrtcStats::Shared>()};
+    talq::webrtcStats::Report m_netqPrevious; // Qt thread, one sample per [RXSTATS] interval
+    QElapsedTimer m_netqElapsed;
     QString m_videoCodec;
     bool m_running = false;
     bool m_offerDelivered = false;     // session-started+session-description emitted

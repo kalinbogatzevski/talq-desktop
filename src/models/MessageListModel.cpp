@@ -1,3 +1,4 @@
+#include "core/AlbumLogic.h"
 #include "core/ClientRef.h"
 #include "core/DownloadMark.h"
 #include "core/ForwardLogic.h"
@@ -54,6 +55,10 @@ constexpr int kUploadAssembleMs = 20 * 60 * 1000;
 // An own post outside the outbox whose answer never came stops counting as still out after this
 // long (beginOwnPost). Its answer comes well within it: a 30 s transfer timeout, one retry.
 constexpr qint64 kOwnPostOutMaxMs = 120 * 1000;
+// How often an upload's share step looks whether a door's 401 check has ended (#185, spec 5.15
+// rule 8; checkUploadShare). Only a flag is read, no request: often enough that the upload goes
+// on at once when the server answers again.
+constexpr int kShareHoldPollMs = 1000;
 } // namespace
 
 // ============================================================================
@@ -338,6 +343,12 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
             return m.referenceId;
         case LinkPreviewUrlsRole:
             return m.previewUrls;
+        case ActorTypeRole:
+            return m.actorType;
+        case AlbumMediaRole:
+            // From the RAW text: Message::message is rendered, and a video's {file} is its name there.
+            return int(talq::album::mediaOf(m.rawJson.value(QStringLiteral("message")).toString(),
+                                            m.messageParameters));
         default:
             return {};
     }
@@ -379,6 +390,8 @@ QHash<int, QByteArray> MessageListModel::roleNames() const
         {LastEditTimestampRole, "lastEditTimestamp"},
         {SilentRole,            "silent"},
         {LinkPreviewUrlsRole,   "linkPreviewUrls"},
+        {ActorTypeRole,         "actorType"},
+        {AlbumMediaRole,        "albumMedia"},
     };
 }
 
@@ -2079,6 +2092,13 @@ void MessageListModel::onAttemptFinished(int tempId, quint64 seq, const QString 
     e->lastStatus = status;
     e->lastActivityMs = outboxNowMs();
     e->needFreshConnection = (status == 0);
+    // A POST stopped while a 401 through one of the organisation's other ways in is
+    // being confirmed never left the device, and one that such a door answered 401
+    // never reached Nextcloud with the password (#185, spec 5.15 rule 8): neither
+    // stored the message, so neither uses an attempt of the give-up budget. The next
+    // step is still the history check, never a blind POST.
+    if (status == 0 && m_api && m_api->doorAuthHold() && e->postAttempts > 0)
+        --e->postAttempts;
     // How long it hung before failing: a slow failure means the server may still be
     // working on it, so the first check waits longer (SendRetryPolicy::kSlowFailureMs).
     const qint64 hungMs = qMax<qint64>(0, e->lastActivityMs - e->inFlightSinceMs);
@@ -2301,7 +2321,7 @@ void MessageListModel::probeToken(const QString &token)
         reply->deleteLater();
         const qint64 now = outboxNowMs();
         const int httpStatus =
-            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            ApiClient::httpStatusOf(reply);   // 0 for a door's unconfirmed 401 (#185)
 
         // An empty history is HTTP 304 with no body (ChatController.php:1109) --
         // a real, conclusive answer. Anything else that is not a clean 200 with a
@@ -3239,20 +3259,26 @@ void MessageListModel::sendFilesWithCaption(const QStringList &filePaths, const 
 
     // The names the engine would derive (from the junction-resolved path), made distinct.
     QStringList names;
+    QStringList mimes;
     for (const QString &p : paths) {
         QString local = p;
         if (local.startsWith(QLatin1String("file:///")))
             local = QUrl(local).toLocalFile();
         names.append(talq::multifile::uploadNameFor(talq::resolveJunctionsInPath(local)));
+        mimes.append(talq::multifile::mimeForName(local));
     }
     const QStringList unique = talq::multifile::uniqueUploadNames(names);
+    // One caption: on the LAST file of a batch that arrives as an album (2 to 10 pictures and videos,
+    // not a reply: the reply below goes on every file, and a reply is never in an album), whose caption
+    // is its last message's (core/AlbumLogic.h); on the first of anything else.
+    const int captionAt = talq::multifile::captionIndexFor(mimes, replyToId > 0);
 
     QVector<FileSend> batch;
     for (int i = 0; i < paths.size(); ++i) {
         FileSend fs;
         fs.path = paths.at(i);
-        fs.share.caption = i == 0 ? caption : QString();     // one caption, on the first file
-        fs.owned = i == 0 && firstDeleteWhenShared;
+        fs.share.caption = i == captionAt ? caption : QString();
+        fs.owned = i == 0 && firstDeleteWhenShared;   // the pasted image is the first file, wherever the caption goes
         fs.name = unique.at(i);
         fs.token = m_token;
         fs.share.threadId = m_threadId;
@@ -3548,7 +3574,7 @@ void MessageListModel::startFileSend(const FileSend &fs)
             return;
         }
 
-        int status = uploadReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        int status = ApiClient::httpStatusOf(uploadReply);   // 0 for a door's unconfirmed 401 (#185)
         if (status != 201 && status != 204) {
             qWarning() << "File upload failed:" << status << uploadReply->errorString();
             m_uploadProgress = -1;
@@ -3890,15 +3916,9 @@ void MessageListModel::postUploadShare(const QJsonObject &body, const QString &t
                                        const QString &path, int knownNewestId, quint64 gen,
                                        const std::function<void(bool ok, int status)> &finish)
 {
-    // The share step makes no upload progress: keep the queue's stall watchdog from reading the
-    // wait for the check as a hung transfer.
-    const auto keepAlive = [this, gen]() {
-        if (gen == m_uploadGen && m_fileQueueRunning)
-            m_fileQueueWatchdog.start(kUploadStallMs);
-    };
     const qint64 postedAtMs = QDateTime::currentMSecsSinceEpoch();
     m_api->post("apps/files_sharing/api/v1/shares", body,
-        [this, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive, postedAtMs]
+        [this, body, token, referenceId, fileId, path, knownNewestId, gen, finish, postedAtMs]
         (bool ok, const QJsonObject &, int status) {
         if (ok || gen != m_uploadGen
             || talq::sendretry::classifyFailure(status) == talq::sendretry::Failure::Permanent) {
@@ -3906,73 +3926,143 @@ void MessageListModel::postUploadShare(const QJsonObject &body, const QString &t
             return;
         }
         const bool slow = QDateTime::currentMSecsSinceEpoch() - postedAtMs >= talq::sendretry::kSlowFailureMs;
-        qInfo().nospace() << "Upload: share failed token=" << token << " http=" << status
-                          << " -- checking the room's history before "
-                          << (slow ? "deciding (no second share after a slow failure)" : "sharing again");
+        // Stopped while a 401 through one of the organisation's other ways in is being confirmed
+        // (#185, spec 5.15 rule 8): held before it left, or refused by a door that may drop the
+        // password. Either way Nextcloud did not store it with the password, so it spends nothing
+        // and the upload is not given up because of it: the share step waits for the check to end.
+        const bool stopped = status == 0 && m_api && m_api->doorAuthHold();
+        if (stopped)
+            qInfo().nospace() << "Upload: share stopped token=" << token
+                              << " -- a 401 through another way in is being confirmed; checking the room's"
+                                 " history once that has ended";
+        else
+            qInfo().nospace() << "Upload: share failed token=" << token << " http=" << status
+                              << " -- checking the room's history before "
+                              << (slow ? "deciding (no second share after a slow failure)" : "sharing again");
+        checkUploadShare(body, token, referenceId, fileId, path, knownNewestId, gen, finish, status, slow,
+                         stopped, int(talq::sendretry::retryDelayMs(1)));
+    });
+}
+
+// The share step after a failed share POST (postUploadShare): wait waitMs, then read the room's
+// history and share once more only when the share is provably absent. While a door's 401 is being
+// confirmed (#185, spec 5.15 rule 8) every authenticated request is held, the history check too,
+// so the step waits for the check to end instead of ending the upload as failed. It looks again
+// every second: the check's end is the "server answers again" edge, and the upload should go on
+// at once. The check always ends (cleared, confirmed, or its door taken off the list), and the
+// queue's watchdog is kept from reading the wait as a hung transfer. stopped: the failure that
+// led here was stopped by such a check, so it was no attempt; an absent share then starts the
+// whole step again, with its own one re-share after it.
+void MessageListModel::checkUploadShare(const QJsonObject &body, const QString &token,
+                                        const QString &referenceId, qint64 fileId,
+                                        const QString &path, int knownNewestId, quint64 gen,
+                                        const std::function<void(bool ok, int status)> &finish,
+                                        int status, bool slow, bool stopped, int waitMs)
+{
+    // The share step makes no upload progress: keep the queue's stall watchdog from reading the
+    // wait for the check as a hung transfer.
+    const auto keepAlive = [this, gen]() {
+        if (gen == m_uploadGen && m_fileQueueRunning)
+            m_fileQueueWatchdog.start(kUploadStallMs);
+    };
+    keepAlive();
+    QTimer::singleShot(waitMs, this,
+        [this, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive, status, slow,
+         stopped]() {
+        if (gen != m_uploadGen) { finish(false, status); return; }
+        // Signed out meanwhile (a confirmed 401 ends that way): no account to ask for.
+        if (!m_api || !m_api->isAuthenticated()) { finish(false, status); return; }
+        if (m_api->doorAuthHold()) {
+            // The history check would be held too: wait for the 401 check to end.
+            checkUploadShare(body, token, referenceId, fileId, path, knownNewestId, gen, finish, status, slow,
+                             stopped, kShareHoldPollMs);
+            return;
+        }
         keepAlive();
-        QTimer::singleShot(int(talq::sendretry::retryDelayMs(1)), this,
-            [this, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive, status, slow]() {
+        // Same flags as the outbox's check: never move the read marker or clear notifications.
+        QUrlQuery params;
+        params.addQueryItem("lookIntoFuture", "0");
+        params.addQueryItem("markNotificationsAsRead", "0");
+        params.addQueryItem("limit", "100");
+        params.addQueryItem("setReadMarker", "0");
+        QNetworkReply *probe = m_api->getRaw("apps/spreed/api/v1/chat/" + token, params);
+        connect(probe, &QNetworkReply::finished, this,
+            [this, probe, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive,
+             status, slow, stopped]() {
+            probe->deleteLater();
             if (gen != m_uploadGen) { finish(false, status); return; }
-            keepAlive();
-            // Same flags as the outbox's check: never move the read marker or clear notifications.
-            QUrlQuery params;
-            params.addQueryItem("lookIntoFuture", "0");
-            params.addQueryItem("markNotificationsAsRead", "0");
-            params.addQueryItem("limit", "100");
-            params.addQueryItem("setReadMarker", "0");
-            QNetworkReply *probe = m_api->getRaw("apps/spreed/api/v1/chat/" + token, params);
-            connect(probe, &QNetworkReply::finished, this,
-                [this, probe, body, token, referenceId, fileId, path, knownNewestId, gen, finish, keepAlive,
-                 status, slow]() {
-                probe->deleteLater();
-                if (gen != m_uploadGen) { finish(false, status); return; }
-                const int http = probe->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                // As in probeToken: 304 is an empty room; anything but a clean 200 with an
-                // envelope tells nothing (a captive portal answers 200 with HTML).
-                QJsonArray page;
-                bool answered = false;
-                if (probe->error() == QNetworkReply::NoError) {
-                    if (http == 304) {
+            const int http = ApiClient::httpStatusOf(probe);   // 0 for a door's unconfirmed 401 (#185)
+            // As in probeToken: 304 is an empty room; anything but a clean 200 with an
+            // envelope tells nothing (a captive portal answers 200 with HTML).
+            QJsonArray page;
+            bool answered = false;
+            if (probe->error() == QNetworkReply::NoError) {
+                if (http == 304) {
+                    answered = true;
+                } else {
+                    const QJsonDocument doc = QJsonDocument::fromJson(probe->readAll());
+                    const QJsonObject ocs = doc.object().value(QStringLiteral("ocs")).toObject();
+                    if (!doc.isNull() && ocs.value(QStringLiteral("data")).isArray()) {
+                        page = ocs.value(QStringLiteral("data")).toArray();
                         answered = true;
-                    } else {
-                        const QJsonDocument doc = QJsonDocument::fromJson(probe->readAll());
-                        const QJsonObject ocs = doc.object().value(QStringLiteral("ocs")).toObject();
-                        if (!doc.isNull() && ocs.value(QStringLiteral("data")).isArray()) {
-                            page = ocs.value(QStringLiteral("data")).toArray();
-                            answered = true;
-                        }
                     }
                 }
-                if (!answered) {
-                    qInfo().nospace() << "Upload: history check failed token=" << token << " http=" << http
-                                      << " -- not sharing again (could duplicate)";
-                    finish(false, status);
+            }
+            if (!answered) {
+                // Stopped by a door's 401 check that opened meanwhile (rule 8): no answer either
+                // way, so wait for it to end and read the history then.
+                if (http == 0 && m_api && m_api->doorAuthHold()) {
+                    checkUploadShare(body, token, referenceId, fileId, path, knownNewestId, gen, finish,
+                                     status, slow, stopped, kShareHoldPollMs);
                     return;
                 }
-                const qint64 lastGiven = probe->rawHeader("X-Chat-Last-Given").toLongLong();
-                const bool emptyHistory = http == 304 || (page.isEmpty() && lastGiven == 0);
-                const bool found = talq::multifile::sharePostedInPage(page, referenceId, fileId, path,
-                                                                      knownNewestId);
-                const auto verdict = talq::sendretry::probeVerdict(found, emptyHistory, lastGiven,
-                                                                   knownNewestId);
-                if (verdict == talq::sendretry::ProbeVerdict::Delivered) {
-                    qInfo().nospace() << "Upload: the share is already in the room token=" << token
-                                      << " -- not sharing again";
-                    finish(true, 200);
-                    return;
-                }
-                if (verdict != talq::sendretry::ProbeVerdict::Absent || slow) {
-                    qInfo().nospace() << "Upload: the share is not provably absent token=" << token
-                                      << " page=" << page.size() << " lastGiven=" << lastGiven
-                                      << " -- not sharing again (could duplicate)";
-                    finish(false, status);
-                    return;
-                }
+                qInfo().nospace() << "Upload: history check failed token=" << token << " http=" << http
+                                  << " -- not sharing again (could duplicate)";
+                finish(false, status);
+                return;
+            }
+            const qint64 lastGiven = probe->rawHeader("X-Chat-Last-Given").toLongLong();
+            const bool emptyHistory = http == 304 || (page.isEmpty() && lastGiven == 0);
+            const bool found = talq::multifile::sharePostedInPage(page, referenceId, fileId, path,
+                                                                  knownNewestId);
+            const auto verdict = talq::sendretry::probeVerdict(found, emptyHistory, lastGiven,
+                                                               knownNewestId);
+            if (verdict == talq::sendretry::ProbeVerdict::Delivered) {
+                qInfo().nospace() << "Upload: the share is already in the room token=" << token
+                                  << " -- not sharing again";
+                finish(true, 200);
+                return;
+            }
+            if (verdict != talq::sendretry::ProbeVerdict::Absent || slow) {
+                qInfo().nospace() << "Upload: the share is not provably absent token=" << token
+                                  << " page=" << page.size() << " lastGiven=" << lastGiven
+                                  << " -- not sharing again (could duplicate)";
+                finish(false, status);
+                return;
+            }
+            if (stopped) {
+                // The failed share was no attempt (rule 8): the step starts again, so it still
+                // has its one re-share after this POST.
                 qInfo().nospace() << "Upload: the share is not in the room token=" << token
-                                  << " -- sharing once more";
+                                  << " -- sharing again (the 401 check had stopped it)";
                 keepAlive();
-                m_api->post("apps/files_sharing/api/v1/shares", body,
-                    [finish](bool again, const QJsonObject &, int againStatus) { finish(again, againStatus); });
+                postUploadShare(body, token, referenceId, fileId, path, knownNewestId, gen, finish);
+                return;
+            }
+            qInfo().nospace() << "Upload: the share is not in the room token=" << token
+                              << " -- sharing once more";
+            keepAlive();
+            m_api->post("apps/files_sharing/api/v1/shares", body,
+                [this, body, token, referenceId, fileId, path, knownNewestId, gen, finish]
+                (bool again, const QJsonObject &, int againStatus) {
+                // Stopped by a door's 401 check that opened meanwhile: it spent nothing either
+                // (rule 8), so wait for the check to end and look again.
+                if (!again && againStatus == 0 && gen == m_uploadGen && m_api && m_api->doorAuthHold()) {
+                    checkUploadShare(body, token, referenceId, fileId, path, knownNewestId, gen, finish,
+                                     againStatus, false, true, kShareHoldPollMs);
+                    return;
+                }
+                finish(again, againStatus);
             });
         });
     });
@@ -4040,7 +4130,7 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
     connect(mkParent, &QNetworkReply::finished, this, [this, mkParent, st]() {
         mkParent->deleteLater();
         if (st->gen != m_uploadGen) { dropStaleChunkedUpload(st); return; }
-        const int ps = mkParent->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int ps = ApiClient::httpStatusOf(mkParent);
         if (ps != 201 && ps != 405) {
             qWarning() << "Chunked upload: destination-parent MKCOL failed:" << ps;
             failChunkedUpload(st, tr("the server could not prepare the upload destination"));
@@ -4051,7 +4141,7 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
         connect(mk, &QNetworkReply::finished, this, [this, mk, st]() {
             mk->deleteLater();
             if (st->gen != m_uploadGen) { dropStaleChunkedUpload(st); return; }
-            const int status = mk->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const int status = ApiClient::httpStatusOf(mk);
             if (status != 201 && status != 405) {
                 qWarning() << "Chunked upload MKCOL failed:" << status << mk->errorString();
                 failChunkedUpload(st, tr("the server could not start the upload"));
@@ -4101,7 +4191,7 @@ void MessageListModel::uploadNextChunk(std::shared_ptr<ChunkUploadState> st)
         connect(mv, &QNetworkReply::finished, this, [this, st, mv]() {
             mv->deleteLater();
             if (st->gen != m_uploadGen) { dropStaleChunkedUpload(st); return; }
-            const int status = mv->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const int status = ApiClient::httpStatusOf(mv);
             if (status != 201 && status != 204) {
                 qWarning() << "Chunked upload MOVE failed:" << status << mv->errorString();
                 failChunkedUpload(st, uploadRefusalReason(
@@ -4139,7 +4229,7 @@ void MessageListModel::uploadNextChunk(std::shared_ptr<ChunkUploadState> st)
     connect(put, &QNetworkReply::finished, this, [this, st, put, thisLen]() {
         put->deleteLater();
         if (st->gen != m_uploadGen) { dropStaleChunkedUpload(st); return; }
-        const int status = put->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int status = ApiClient::httpStatusOf(put);
         if (status != 201 && status != 204 && status != 200) {
             qWarning() << "Chunk PUT failed:" << status << put->errorString();
             failChunkedUpload(st, uploadRefusalReason(status, tr("an upload chunk failed")));
@@ -4413,6 +4503,16 @@ void MessageListModel::fetchDavFile(const QString &davPath, int fileId,
     const QString url = QStringLiteral("/remote.php/dav/files/") + m_api->davUser()
                         + QLatin1Char('/') + ApiClient::encodeDavPath(davPath);
     auto *reply = m_api->getAbsoluteUrl(url);
+    // A download in flight holds a planned return to the server's own address
+    // (#185, spec 5.5: hasDownloadsInFlight). Every way out of here deletes the reply.
+    // Both edges are signalled: the gate is read at the start too, else its end
+    // would look like no change.
+    ++m_downloadsInFlight;
+    emit downloadsInFlightChanged();
+    connect(reply, &QObject::destroyed, this, [this]() {
+        --m_downloadsInFlight;
+        emit downloadsInFlightChanged();
+    });
 
     // Choose the destination BEFORE the bytes arrive and stream into it. The
     // previous implementation buffered the whole reply with readAll(), which
@@ -4489,7 +4589,9 @@ void MessageListModel::fetchDavFile(const QString &davPath, int fileId,
         // because the check behind it can take seconds. A failure to mark
         // keeps the file; only a file Windows refused, the antivirus flagged
         // or the check removed is not used.
-        talq::markDownloadedFileAsync(savePath, reply->url(), this,
+        // reply->url() is the address the bytes really came from, which may be one of
+        // the organisation's doors (#185); the Mark-of-the-Web names the server.
+        talq::markDownloadedFileAsync(savePath, m_api->canonicalUrl(reply->url()), this,
             [this, savePath, fileName, openWhenDone, destPath](talq::DownloadMarkOutcome mark) {
             if (mark == talq::DownloadMarkOutcome::Blocked) {
                 reportSaveFailed(destPath);
@@ -4549,6 +4651,15 @@ void MessageListModel::setConversationListModel(ConversationListModel *c)
         // A put-back of the read marker still due in any room is tried again with the fresh list.
         retryPendingReadHolds();
     });
+}
+
+int MessageListModel::roomLastMessageId() const
+{
+    Conversation room;
+    if (m_token.isEmpty() || !m_conversations
+        || !m_conversations->conversationForToken(m_token, &room))
+        return 0;
+    return room.lastMessageId;
 }
 
 void MessageListModel::markAsRead()
@@ -4848,7 +4959,7 @@ void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
 
     // 304 means nothing after the floor. Anything that is not a clean answer posts nothing;
     // the next trigger tries again (a put-back: its retry).
-    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const int httpStatus = ApiClient::httpStatusOf(reply);   // 0 for a door's unconfirmed 401 (#185)
     QJsonArray page;
     bool answered = false;
     if (reply->error() == QNetworkReply::NoError) {

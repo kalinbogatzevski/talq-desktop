@@ -96,6 +96,10 @@ struct MessageLayout
     // into the layout so the context menu can drop the entry without having
     // to reach back into the model.
     bool fileHideDownload = false;
+    // The server said it can make a preview of the file ("preview-available").
+    // An album's video tile asks for one only then: most servers make none for
+    // videos, and every ask would be answered 404 four times over.
+    bool fileHasPreview = false;
 
     // ── Geometry (absolute Y in document space) ──
     qreal totalY = 0;
@@ -144,6 +148,19 @@ struct MessageLayout
 
     // Reactions bar
     QRectF reactBarRect;
+
+    // ── Album (core/AlbumLogic.h) ──
+    // A run of photos/videos drawn as one grid. Every row of the run keeps its
+    // OWN layout -- its data, its tile in fileRect, its pills in reactBarRect,
+    // and on the last row the caption (bodyRect) and the time -- so a click, a
+    // menu, a reaction or a jump acts on that one photo. Only the FIRST row
+    // takes height (totalHeight covers the whole block); the others sit at the
+    // block's end with totalHeight 0, so layoutIndexAtY never lands on them and
+    // ChatPainter::rowAt finds them by their tile.
+    int albumIndex = -1;        // place in the album, 0 = the row with the height; -1 = not in one
+    int albumCount = 0;         // rows in the album (on every row of it)
+    QRectF albumRect;           // the whole block (grid, pills, caption, time), on every row of it
+    bool albumFramed = false;   // first row: a bubble behind the block (a caption or reactions need one)
 
     // ── Cached rich-text document for body ──
     std::shared_ptr<QTextDocument> bodyDoc;
