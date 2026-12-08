@@ -340,7 +340,11 @@ as it did before they existed:
   integers: when the break started and when it is due to end. While `until` is
   still ahead, TalQ adds it to the words — "On break until 12:30", in the
   viewer's local time and the system's own 12/24-hour style — and when `until`
-  has passed it drops the time again by itself. `since` is read but not shown.
+  has passed it drops the time again by itself. A label with details after
+  " - " or " · " keeps them as their own part after the time. A clock-in or
+  clock-out written as "- in 07:02" or "- out 16:05" (any state) is shown as
+  "· clocked in 07:02" or "· clocked out 16:05", so a break reads
+  "On break until 12:30 · clocked in 07:02". `since` is read but not shown.
   A value that is missing, not an integer, zero or negative is ignored, so is a
   pair where `until` is not after `since`, and both keys are ignored on any
   other state.

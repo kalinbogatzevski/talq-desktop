@@ -39,9 +39,10 @@ public:
     talq::ShiftState stateFor(const QString &userId) const;
     QString          labelFor(const QString &userId) const;
 
-    // `text` (the chip's words) with " until HH:MM" added while the colleague is on a break the
-    // server gave an end time for and that end is still ahead; otherwise `text` unchanged, which
-    // is all an answer without a time ever gets. The time is local, in the system's own 12/24 h
+    // `text` (the chip's words) with " until HH:MM" added to its first part while the colleague
+    // is on a break the server gave an end time for and that end is still ahead; details after a
+    // separator in the label follow as their own part ("On break until 14:08 · clocked in 07:02").
+    // Otherwise `text` unchanged, which is all an answer without a time ever gets. The time is local, in the system's own 12/24 h
     // style. Sync and paint-safe, like the two above.
     QString          withBreakEnd(const QString &userId, const QString &text) const;
 

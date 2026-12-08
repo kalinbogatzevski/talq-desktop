@@ -621,9 +621,12 @@ int ConversationListModel::countedUnreadOf(const Conversation &c) const
     int newer = 0;
     if (localUnreadOf(c, &lu, &newer)) {
         // Only what is from others and not seen here (and what came after it, as counted). The
-        // muted part is the silenced topics' share, as silencedUnreadOf is otherwise.
+        // muted part is the silenced topics' share, as silencedUnreadOf is otherwise. What came after
+        // the local figure (often while the chat was closed) is split by the silenced messages' ids;
+        // without that it all stayed in the coloured number until the chat was opened again.
+        const int newerSilenced = newer > 0 ? qMin(newer, silencedNewerThan(c, lu.upTo)) : 0;
         return talq::toastgate::countedUnread(c.notificationLevel, lu.unseen + lu.muted + newer,
-                                              m_countMutedChats, lu.muted);
+                                              m_countMutedChats, lu.muted + newerSilenced);
     }
     return talq::toastgate::countedUnread(c.notificationLevel, c.unreadMessages, m_countMutedChats,
                                           silencedUnreadOf(c));
@@ -788,6 +791,18 @@ int ConversationListModel::silencedUnreadOf(const Conversation &c) const
     return qMin(it->silenced, c.unreadMessages);
 }
 
+int ConversationListModel::silencedNewerThan(const Conversation &c, int afterId) const
+{
+    if (silencedUnreadOf(c) <= 0)          // its validity rules
+        return 0;
+    const auto it = m_silencedUnread.constFind(c.token);
+    int n = 0;
+    for (int id : it->ids)
+        if (id > afterId)
+            ++n;
+    return n;
+}
+
 QSet<int> ConversationListModel::silencedTopicsFor(const QString &token) const
 {
     const auto it = m_silencedTopicsCache.constFind(token);
@@ -866,13 +881,15 @@ void ConversationListModel::reclassifySilenced()
                            && guard->m_conversations[i].lastReadMessage == lastRead;
                 };
                 // `keyIds` is the silenced set the figure is keyed by (what the next refresh compares).
-                auto apply = [guard, token, unread, lastRead, lastMsg](const QSet<int> &keyIds, int silenced) {
+                auto apply = [guard, token, unread, lastRead, lastMsg](const QSet<int> &keyIds, int silenced,
+                                                                       const QVector<int> &ids) {
                     SilencedUnread su;
                     su.forUnread = unread;
                     su.lastRead = lastRead;
                     su.lastMsg = lastMsg;
                     su.topicsKey = talq::topiclevels::topicsKey(keyIds);
                     su.silenced = silenced;
+                    su.ids = ids;
                     su.verifiedAtMs = QDateTime::currentMSecsSinceEpoch();
                     guard->m_silencedUnread.insert(token, su);
                     const int i = guard->indexOfToken(token);
@@ -884,7 +901,7 @@ void ConversationListModel::reclassifySilenced()
                 const int n = talq::toastgate::silencedUnreadCount(page, me, wanted, topics, lastMsg);
                 if (n == 0) {
                     guard->m_silencedInFlight.remove(token);
-                    if (stillCurrent()) apply(topics, 0);
+                    if (stillCurrent()) apply(topics, 0, {});
                     return;
                 }
                 // Something would be left out of the chat's number, and the level that says so was
@@ -912,8 +929,12 @@ void ConversationListModel::reclassifySilenced()
                         for (auto it = listed.constBegin(); it != listed.constEnd(); ++it)
                             if (it.value() == 3)
                                 confirmed.insert(it.key());
-                        if (stillCurrent())
-                            apply(ids, talq::toastgate::silencedUnreadCount(page, me, wanted, confirmed, lastMsg));
+                        if (stillCurrent()) {
+                            QVector<int> silencedIds;
+                            const int n2 = talq::toastgate::silencedUnreadCount(page, me, wanted, confirmed,
+                                                                                lastMsg, &silencedIds);
+                            apply(ids, n2, silencedIds);
+                        }
                     });
             });
     }

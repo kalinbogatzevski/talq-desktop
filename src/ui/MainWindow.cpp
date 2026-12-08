@@ -780,6 +780,8 @@ void MainWindow::buildChatPage()
     m_unreadBtn->setCheckable(true);
     m_unreadBtn->setAccessibleName(tr("Unread only"));
     connect(m_unreadBtn, &QPushButton::clicked, this, &MainWindow::toggleUnreadView);
+    if (m_conversations)
+        connect(m_conversations, &ConversationListModel::totalUnreadChanged, this, &MainWindow::styleUnreadButton);
 
     m_searchRow = new QWidget(sidebarCol);
     auto *searchRowLayout = new QHBoxLayout(m_searchRow);
@@ -1185,6 +1187,26 @@ void MainWindow::buildChatPage()
                     showPicture(true, ctxToken, convName);
             });
             menu->addSeparator();
+        }
+
+        // Mark as read: up to the last message the list shows (one that came since stays unread).
+        {
+            Conversation room;
+            if (m_api && m_conversations->conversationForToken(ctxToken, &room) && room.lastMessageId > 0
+                && (room.unreadMessages > 0 || room.unreadMention)) {
+                const int lastId = room.lastMessageId;
+                QAction *readAct = menu->addAction(tr("Mark as read"));
+                connect(readAct, &QAction::triggered, this, [this, ctxToken, lastId]() {
+                    QJsonObject body;
+                    body["lastReadMessage"] = lastId;
+                    m_api->post("apps/spreed/api/v1/chat/" + ctxToken + "/read", body,
+                        [this, ctxToken, lastId](bool ok, const QJsonObject &data, int) {
+                            if (ok && m_conversations)
+                                m_conversations->applyReadAnswer(ctxToken, data, lastId);
+                        });
+                });
+                menu->addSeparator();
+            }
         }
 
         // Favourite. TalQ already sorts favourites to the top, paints the dot,
@@ -3309,6 +3331,7 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
 
     m_searchResults = new QListWidget(this);
     m_searchResults->setWindowFlags(Qt::Popup);
+    m_searchResults->installEventFilter(this);   // typing goes back to the field (eventFilter)
     // Themed in restyleChrome() (called once during construction and again on
     // every theme switch) so Ctrl+D doesn't leave this popup on the old theme.
 
@@ -3452,6 +3475,9 @@ void MainWindow::runSearchQuery()
     m_api->searchInConversation(token, q, this,
         [this, token, q](bool ok, const QVector<SearchHit> &hits) {
             if (!m_messages || m_messages->conversationToken() != token) return;
+            // A late answer for a query that was changed, erased or closed since must not open the
+            // list: as a Qt::Popup it holds the keyboard and the mouse while it is open.
+            if (!m_searchBar->isVisible() || m_searchInput->text().trimmed() != q) return;
             if (!ok) { m_searchResults->hide(); return; }
             m_searchResults->clear();
             int limit = qMin(30, int(hits.size()));
@@ -3489,7 +3515,8 @@ void MainWindow::runSearchQuery()
                 [this, token, q](bool gok, const QVector<SearchHit> &others) {
                     if (!gok || others.isEmpty()) return;
                     if (!m_messages || m_messages->conversationToken() != token) return;
-                    if (m_searchInput->text().trimmed() != q) return;   // user moved on
+                    if (!m_searchBar->isVisible() || m_searchInput->text().trimmed() != q)
+                        return;   // user moved on
                     // Drop the "No matches" placeholder now that there ARE some.
                     if (m_searchResults->count() == 1
                         && m_searchResults->item(0)->flags() == Qt::NoItemFlags)
@@ -3544,6 +3571,23 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         break;
     }
 
+    // The results list holds the keyboard while it is open (Qt::Popup). Its own keys (arrows,
+    // page, Enter) stay with it, Escape closes it, and anything else closes it and goes on to the
+    // search field, so typing and erasing never stop at the list.
+    if (obj == m_searchResults && event->type() == QEvent::KeyPress && m_searchInput) {
+        switch (static_cast<QKeyEvent*>(event)->key()) {
+        case Qt::Key_Up: case Qt::Key_Down: case Qt::Key_PageUp: case Qt::Key_PageDown:
+        case Qt::Key_Return: case Qt::Key_Enter:
+            break;
+        case Qt::Key_Escape:
+            m_searchResults->hide();
+            return true;
+        default:
+            m_searchResults->hide();
+            QCoreApplication::sendEvent(m_searchInput, event);
+            return true;
+        }
+    }
     // Escape in search input — close search bar
     if (obj == m_searchInput && event->type() == QEvent::KeyPress) {
         auto *k = static_cast<QKeyEvent*>(event);
@@ -4943,6 +4987,40 @@ void MainWindow::sayVoiceRoute(talq::voice::Route route)
 // this, the search field, sidebar icon buttons (incl. their hover/pressed
 // states), profile name, avatar, and splitter handle keep their build-time
 // colours after a theme switch.
+// Unread button (#190): mirrors the CURRENT view, whoever changed it. On = the calm accent
+// chip pair (accentSoft fill, accentSoftInk ink, scored together in theme-conformance-test),
+// the same on hover and press so the state never seems to drop under the pointer. Off = the
+// plain sbIcon look, lit (accent ink) while anything counted is unread anywhere.
+void MainWindow::styleUnreadButton()
+{
+    if (!m_unreadBtn || !m_sidebar)
+        return;
+    PainterTheme t(m_themeId, m_fontScale);
+    auto hx = [](const QColor &c) { return c.name(QColor::HexRgb); };
+    const bool on = m_sidebar->filterMode() == SidebarPainter::FilterUnread;
+    const bool lit = m_conversations && m_conversations->totalUnread() > 0;
+    m_unreadBtn->setChecked(on);
+    const QString keys = QKeySequence(QString::fromLatin1(kUnreadViewKeys))
+                             .toString(QKeySequence::NativeText);
+    m_unreadBtn->setToolTip((on ? tr("Show all") : tr("Show unread only"))
+                            + QStringLiteral(" (") + keys + QLatin1Char(')'));
+    const QString font = QStringLiteral(
+        "border-radius:8px;font-size:14px;font-family:'Segoe Fluent Icons',"
+        "'Segoe MDL2 Assets','Segoe UI Symbol';");
+    if (on)
+        m_unreadBtn->setStyleSheet(QString(
+            "QPushButton{background:%1;color:%2;border:none;%3}"
+            "QPushButton:hover,QPushButton:pressed{background:%1;color:%2;}")
+            .arg(hx(t.accentSoft), hx(t.accentSoftInk), font));
+    else
+        m_unreadBtn->setStyleSheet(QString(
+            "QPushButton{background:transparent;color:%1;border:none;%5}"
+            "QPushButton:hover{background:%2;color:%3;}"
+            "QPushButton:pressed{background:%4;}")
+            .arg(hx(lit ? t.accentText : t.textSecondary), hx(t.bgHover),
+                 hx(lit ? t.accentText : t.textPrimary), hx(t.bgSelected), font));
+}
+
 void MainWindow::restyleChrome()
 {
     PainterTheme t(m_themeId, m_fontScale);
@@ -5013,25 +5091,7 @@ void MainWindow::restyleChrome()
                 .arg(hx(t.accentText), hx(t.bgHover), hx(t.bgSelected)));
     }
 
-    // Unread button (#190): mirrors the CURRENT view, whoever changed it. On = the calm accent
-    // chip pair (accentSoft fill, accentSoftInk ink, scored together in theme-conformance-test),
-    // the same on hover and press so the state never seems to drop under the pointer; off = the
-    // plain sbIcon sheet the loop above just set.
-    if (m_unreadBtn && m_sidebar) {
-        const bool on = m_sidebar->filterMode() == SidebarPainter::FilterUnread;
-        m_unreadBtn->setChecked(on);
-        const QString keys = QKeySequence(QString::fromLatin1(kUnreadViewKeys))
-                                 .toString(QKeySequence::NativeText);
-        m_unreadBtn->setToolTip((on ? tr("Show all") : tr("Show unread only"))
-                                + QStringLiteral(" (") + keys + QLatin1Char(')'));
-        if (on)
-            m_unreadBtn->setStyleSheet(QString(
-                "QPushButton{background:%1;color:%2;border:none;"
-                "border-radius:8px;font-size:14px;font-family:'Segoe Fluent Icons',"
-                "'Segoe MDL2 Assets','Segoe UI Symbol';}"
-                "QPushButton:hover,QPushButton:pressed{background:%1;color:%2;}")
-                .arg(hx(t.accentSoft), hx(t.accentSoftInk)));
-    }
+    styleUnreadButton();
 
     // m_filterMenu previously carried its own near-duplicate of the app-wide
     // QMenu sheet here (same ground/radius/padding, off by 2px on item

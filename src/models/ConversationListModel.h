@@ -305,8 +305,9 @@ private:
     // `lastMsg`: the newest message of the room list it was worked out for. `verifiedAtMs`: when the
     // server last confirmed the silenced topics; a figure above 0 is only believed for a few minutes
     // (a topic may be switched back on from another device at any time) and then asked again.
+    // `ids`: the silenced messages themselves, so messages newer than a local figure can be split too.
     struct SilencedUnread { int forUnread = 0; int lastRead = 0; int lastMsg = 0; QString topicsKey;
-                            int silenced = 0; qint64 verifiedAtMs = 0; };
+                            int silenced = 0; qint64 verifiedAtMs = 0; QVector<int> ids; };
     QHash<QString, SilencedUnread> m_silencedUnread;
     // Per-topic seen points can leave unread topics after the room's unread reaches zero.
     QHash<QString, int> m_topicMutedUnread;
@@ -324,6 +325,8 @@ private:
     QString m_selfUserId;
     int m_silencedGen = 0;          // bumped on an account change: older answers are dropped
     int silencedUnreadOf(const Conversation &c) const;
+    // Of those, how many are newer than `afterId` (0 while the figure does not apply).
+    int silencedNewerThan(const Conversation &c, int afterId) const;
     void reclassifySilenced();
     // See setLocalUnread.
     struct LocalUnread { int lastRead = 0; int upTo = 0; int serverCounted = 0; int unseen = 0;

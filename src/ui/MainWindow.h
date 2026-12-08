@@ -347,6 +347,7 @@ private:
     // The search row's "Unread" button and Ctrl+Shift+U: Unread on, or back to the view that
     // was on before (core/UnreadToggleLogic.h). Writes through applyFilterMode, like the menu.
     void toggleUnreadView();
+    void styleUnreadButton();   // the Unread button: on, lit (unread anywhere) or plain
 
     void openConversationInfo();
     // Every avatar surface in the app funnels here, so the card is built and

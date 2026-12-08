@@ -528,7 +528,7 @@ void SettingsDialog::refreshConnectedThrough()
     // this names the door only while one carries the traffic. On home, and for every
     // account without doors, the line is not there at all.
     const QString door = m_entries ? m_entries->activeDoorHost() : QString();
-    m_connectedThroughLabel->setText(door.isEmpty() ? QString() : tr("Connected through %1").arg(door));
+    m_connectedThroughLabel->setText(door.isEmpty() ? QString() : tr("via %1").arg(door));
     m_connectedThroughLabel->setVisible(!door.isEmpty());
 }
 
@@ -560,7 +560,7 @@ void SettingsDialog::refreshEntryOffers()
         auto *rowLayout = new QHBoxLayout(row);
         rowLayout->setContentsMargins(0, 0, 0, 0);
         rowLayout->setSpacing(8);
-        auto *text = new QLabel(tr("Your organisation added another way in: %1").arg(OrganisationDialog::hostHtml(door)), row);
+        auto *text = new QLabel(tr("Another way in: %1").arg(OrganisationDialog::hostHtml(door)), row);
         text->setTextFormat(Qt::RichText);
         text->setWordWrap(true);
         text->setProperty("role", "muted");
@@ -1620,8 +1620,7 @@ QWidget *SettingsDialog::buildNotificationsTab()
     });
     layout->addWidget(makeSettingRow(
         tr("Direct messages and mentions"),
-        tr("One-to-one chats, and a message in a group that names you or answers you. Other notices "
-           "use it too, such as a second caller during a call."),
+        tr("One-to-one chats and mentions."),
         m_soundCombo));
 
     // The Group sound (#187). Its first item is what an unset sound means, so nothing changes for
@@ -1641,8 +1640,7 @@ QWidget *SettingsDialog::buildNotificationsTab()
     });
     layout->addWidget(makeSettingRow(
         tr("Group messages"),
-        tr("Every other message in a group chat, @all included. To give one chat a sound of its "
-           "own, right-click it in the list and choose Chat sound."),
+        tr("Other group messages."),
         m_groupSoundCombo));
 
     // Incoming-call ringtone — loops while a call is ringing. Roster from
@@ -1886,16 +1884,7 @@ QWidget *SettingsDialog::buildGeneralTab()
     connect(m_settingsSync, &QCheckBox::toggled, this, &SettingsDialog::settingsSyncToggled);
     layout->addWidget(makeSettingRow(
         tr("Keep my settings in sync"),
-        tr("Use the same theme, chat background, conversation list order and filter, the sound for "
-           "direct messages and mentions, call ringtone and \"Count muted chats and topics\" on "
-           "every computer and phone "
-           "where you turn this on, for this account. They are saved in one small hidden file, "
-           ".talq-settings.json, in your own Nextcloud Files, and nothing else. While this is off, "
-           "none of them leave this computer. Turning it on takes the settings already in that "
-           "file, if there is one; if not, the file starts with this computer's. A setting this "
-           "computer cannot use, such as a phone's \"Follow phone\" theme, stays in the file and "
-           "is not changed here. The sound for group messages and a chat's own sound stay on this "
-           "computer. Turning it off stops syncing and leaves the file in place."),
+        tr("Theme, chat background, list order and filter, message sound and ringtone, on all your devices."),
         m_settingsSync));
 
     m_settingsSyncStatus = new QLabel;

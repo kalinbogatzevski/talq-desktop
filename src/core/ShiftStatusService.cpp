@@ -11,6 +11,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QRegularExpression>
 #include <QUrl>
 
 #include <string>
@@ -92,7 +93,24 @@ QString ShiftStatusService::withBreakEnd(const QString &userId, const QString &t
     // a clock time ("14:30" or "2:30 PM").
     const QString clock = QLocale::system().toString(
         QDateTime::fromSecsSinceEpoch(until).time(), QLocale::ShortFormat);
-    return tr("%1 until %2").arg(text, clock);
+    // The label can carry details of its own after a separator ("On break · clocked in 07:02").
+    // The end time belongs to the state's words and the details follow as their own part,
+    // "On break until 14:08 · clocked in 07:02"; the time added at the very end read as one
+    // muddle ("On break - in 07:02 until 14:08").
+    static const QString seps[] = {QStringLiteral(" - "), QStringLiteral(" · "),
+                                   QStringLiteral(" – "), QStringLiteral(" — ")};
+    qsizetype cut = -1, sepLen = 0;
+    for (const QString &s : seps) {
+        const qsizetype i = text.indexOf(s);
+        if (i > 0 && (cut < 0 || i < cut)) {
+            cut = i;
+            sepLen = s.size();
+        }
+    }
+    const QString words = cut > 0 ? text.left(cut).trimmed() : text;
+    const QString details = cut > 0 ? text.mid(cut + sepLen).trimmed() : QString();
+    const QString withEnd = tr("%1 until %2").arg(words, clock);
+    return details.isEmpty() ? withEnd : withEnd + QStringLiteral(" · ") + details;
 }
 
 void ShiftStatusService::armBreakExpiry()
@@ -236,8 +254,22 @@ void ShiftStatusService::applyReply(const QByteArray &body, const QStringList &a
         const QJsonObject o = statuses.value(id).toObject();
         entry.state = talq::shiftStateFromWire(
             o.value(QStringLiteral("state")).toString().toStdString());
-        entry.label = QString::fromStdString(talq::sanitizeShiftLabel(
-            o.value(QStringLiteral("label")).toString().toStdString()));
+        const QString rawLabel = o.value(QStringLiteral("label")).toString();
+        entry.label = QString::fromStdString(talq::sanitizeShiftLabel(rawLabel.toStdString()));
+        // The shift server adds the colleague's clock-in or clock-out (the fingerprint punch) as
+        // "- in 07:02" or "- out 16:05", which reads as nothing on its own; it becomes a part of
+        // its own: "On break · clocked in 07:02". Matched on the label as sent: the length cap
+        // applies to the words before it, never to the time.
+        static const QRegularExpression punchRe(
+            QStringLiteral("^(.*\\S)\\s+-\\s+(in|out)\\s+(\\d{1,2}:\\d{2})$"),
+            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpressionMatch punch = punchRe.match(rawLabel);
+        if (punch.hasMatch())
+            entry.label = (punch.captured(2).compare(QLatin1String("in"), Qt::CaseInsensitive) == 0
+                               ? tr("%1 \u00B7 clocked in %2") : tr("%1 \u00B7 clocked out %2"))
+                              .arg(QString::fromStdString(talq::sanitizeShiftLabel(
+                                       punch.captured(1).toStdString())),
+                                   punch.captured(3));
         // Optional break times: absent, mistyped or on any other state they are 0 and ignored.
         const QJsonValue since = o.value(QStringLiteral("since"));
         const QJsonValue until = o.value(QStringLiteral("until"));

@@ -321,8 +321,9 @@ inline int countedUnread(int roomLevel, int unread, bool countMuted, int silence
 // a little high rather than hiding a message that is not silenced.
 // `upTo`: rows with a higher id are newer than the room list the `unread` came from (a message that
 // arrived while the page was being fetched) and are not looked at (0 = no bound), as in catchUpMessages.
+// `ids`, when given, receives the ids of the messages counted as silenced.
 inline int silencedUnreadCount(const QJsonArray &chatMessages, const QString &me, int unread,
-                               const QSet<int> &silencedTopics, int upTo = 0)
+                               const QSet<int> &silencedTopics, int upTo = 0, QVector<int> *ids = nullptr)
 {
     if (unread <= 0 || silencedTopics.isEmpty())
         return 0;
@@ -352,8 +353,10 @@ inline int silencedUnreadCount(const QJsonArray &chatMessages, const QString &me
             break;
         ++inspected;
         if (m.value(QLatin1String("isThread")).toBool()
-            && silencedTopics.contains(m.value(QLatin1String("threadId")).toInt()))
+            && silencedTopics.contains(m.value(QLatin1String("threadId")).toInt())) {
             ++silenced;
+            if (ids) ids->append(id);
+        }
     }
     return silenced;
 }

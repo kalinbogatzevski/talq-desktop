@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.1.1 "Student Day" — BETA (2026-12-08)
+
+### New
+* **Mark as read from the list.** Right-click a chat with unread messages and choose "Mark as read".
+
+### Changed
+* **The Unread button lights up** while any chat has unread messages.
+* **Shorter texts in Settings.** Sync and the two message sounds say less. The server line shows "via" and the
+  name of the entry point while TalQ goes through another one.
+* **A colleague's shift status reads plainly**: "On break until 14:08 · clocked in 07:02". Before, it read
+  "On break - in 07:02 until 14:08".
+
+### Fixed
+* **Unread messages in muted topics stay grey.** Messages that came into a chat's muted topics after you last had
+  the chat open were counted in the coloured number, as if they were not muted, until you opened the chat again.
+  They now count in the grey number.
+* **Search in a conversation no longer gets stuck.** After you typed and then erased, a late "No matches" could
+  open again and hold the keyboard and the mouse for a few seconds, so you could neither type nor close the
+  search. Typing now always reaches the search field.
+
 ## v1.1.0 "Student Day" — BETA (2026-12-08)
 
 ### New
