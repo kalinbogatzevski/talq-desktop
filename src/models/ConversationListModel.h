@@ -236,6 +236,10 @@ public:
     void noteTopicLevelsChanged(const QString &token);
     // Exact unread counts from the open room's topic strip. A negative count releases its override.
     void setTopicMutedUnread(const QString &token, int count);
+    // The topics' seen points of `token` moved (Mark as read): its muted figure is worked out again.
+    void topicsSeenChanged(const QString &token);
+    // The grey (muted) number the list shows for `token`.
+    int mutedUnreadForToken(const QString &token) const;
     // What the server says is unread in this room, whatever is SHOWN (UnreadCountRole
     // is 0 for a muted chat that is not counted). For "is there something to read".
     int rawUnreadAt(int index) const;

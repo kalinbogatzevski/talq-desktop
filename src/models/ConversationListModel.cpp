@@ -814,6 +814,25 @@ QSet<int> ConversationListModel::silencedTopicsFor(const QString &token) const
     return ids;
 }
 
+void ConversationListModel::topicsSeenChanged(const QString &token)
+{
+    // The background figure was counted from the old seen points; an answer still on its way reads
+    // the new ones when it lands (seenFloors is asked then).
+    m_backgroundTopicMutedUnread.remove(token);
+    if (!m_backgroundInFlight.contains(token))
+        m_backgroundChecked.remove(token);
+    const int i = indexOfToken(token);
+    if (i >= 0)
+        emit dataChanged(index(i), index(i), {MutedUnreadRole});
+    refreshBackgroundTopicMuted();
+}
+
+int ConversationListModel::mutedUnreadForToken(const QString &token) const
+{
+    const int i = indexOfToken(token);
+    return i < 0 ? 0 : mutedUnreadOf(m_conversations[i]);
+}
+
 void ConversationListModel::noteTopicLevelsChanged(const QString &token)
 {
     m_silencedTopicsCache.remove(token);

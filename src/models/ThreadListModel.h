@@ -77,6 +77,8 @@ public:
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void markTopicRead(int threadId);
+    // Every topic of `token` seen here up to `upTo` (the conversation's "Mark as read").
+    void markAllSeen(const QString &token, int upTo);
     Q_INVOKABLE void selectTopic(int threadId);
     // The user looked at `bucket` (a topic id, 0 for General) of room `token` up to message
     // `id`. Only raises the seen point; for a topic it also clears that chip's count. Nothing

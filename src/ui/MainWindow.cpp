@@ -1190,10 +1190,12 @@ void MainWindow::buildChatPage()
         }
 
         // Mark as read: up to the last message the list shows (one that came since stays unread).
+        // Offered while either number shows: the grey one can outlive the server's (muted topics).
         {
             Conversation room;
             if (m_api && m_conversations->conversationForToken(ctxToken, &room) && room.lastMessageId > 0
-                && (room.unreadMessages > 0 || room.unreadMention)) {
+                && (room.unreadMessages > 0 || room.unreadMention
+                    || m_conversations->mutedUnreadForToken(ctxToken) > 0)) {
                 const int lastId = room.lastMessageId;
                 QAction *readAct = menu->addAction(tr("Mark as read"));
                 connect(readAct, &QAction::triggered, this, [this, ctxToken, lastId]() {
@@ -1201,8 +1203,13 @@ void MainWindow::buildChatPage()
                     body["lastReadMessage"] = lastId;
                     m_api->post("apps/spreed/api/v1/chat/" + ctxToken + "/read", body,
                         [this, ctxToken, lastId](bool ok, const QJsonObject &data, int) {
-                            if (ok && m_conversations)
-                                m_conversations->applyReadAnswer(ctxToken, data, lastId);
+                            if (!ok || !m_conversations)
+                                return;
+                            m_conversations->applyReadAnswer(ctxToken, data, lastId);
+                            // The muted topics' unread is counted from this device's seen points.
+                            if (m_threads)
+                                m_threads->markAllSeen(ctxToken, lastId);
+                            m_conversations->topicsSeenChanged(ctxToken);
                         });
                 });
                 menu->addSeparator();

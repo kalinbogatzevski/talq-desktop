@@ -37,6 +37,15 @@ QHash<int, int> savedTopicSeen(const QString &token)
     return out;
 }
 
+void writeTopicSeen(const QString &token, const QHash<int, int> &seen)
+{
+    QStringList pairs;
+    for (auto it = seen.cbegin(); it != seen.cend(); ++it)
+        pairs << QStringLiteral("%1:%2").arg(it.key()).arg(it.value());
+    QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
+    s.setValue(QStringLiteral("Topics/seen/") + token, pairs);
+}
+
 QSet<int> savedHiddenTopics(const QString &token)
 {
     QSet<int> out;
@@ -268,6 +277,46 @@ void ThreadListModel::markTopicRead(int threadId)
         }
         break;
     }
+}
+
+void ThreadListModel::markAllSeen(const QString &token, int upTo)
+{
+    if (token.isEmpty() || upTo <= 0) return;
+    // "Mark as read" on the whole conversation: every topic is seen here up to the message the list
+    // showed, General too. The room's grey (muted) number is counted from these points, so without
+    // this it stayed after the server's own number went to 0. A room this model does not hold is
+    // changed in what was saved for it; its topics never seen here count from the room marker.
+    const bool held = token == m_token;
+    QHash<int, int> seen = held ? m_topicSeen : savedTopicSeen(token);
+    if (held) {
+        for (const ThreadInfo &t : m_threads)
+            if (t.threadId > 0 && !seen.contains(t.threadId))
+                seen.insert(t.threadId, 0);
+    }
+    bool raised = false;
+    for (auto it = seen.begin(); it != seen.end(); ++it) {
+        if (it.value() < upTo) {
+            it.value() = upTo;
+            raised = true;
+        }
+    }
+    if (!held) {
+        if (raised) writeTopicSeen(token, seen);
+        return;
+    }
+    m_seenLowered = false;
+    m_topicSeen = seen;
+    if (raised) saveTopicSeen();
+    bool counts = false;
+    for (int i = 0; i < m_threads.size(); ++i) {
+        if (m_threads[i].threadId > 0 && m_threads[i].unreadCount > 0
+            && m_threads[i].lastMessageId <= upTo) {
+            m_threads[i].unreadCount = 0;
+            emit dataChanged(index(i), index(i), {UnreadCountRole});
+            counts = true;
+        }
+    }
+    if (counts) publishMutedUnread();
 }
 
 void ThreadListModel::selectTopic(int threadId)

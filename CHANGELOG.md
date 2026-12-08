@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.2 "Student Day" — BETA (2026-12-08)
+
+### Fixed
+* **Mark as read clears the grey number too.** In a chat with muted topics, "Mark as read" in the conversation
+  list left the grey number as it was, and the menu item was gone afterwards. It now marks the muted topics as
+  read as well, and the item is there while either number shows.
+
 ## v1.1.1 "Student Day" — BETA (2026-12-08)
 
 ### New
