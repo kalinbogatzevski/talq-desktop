@@ -3291,13 +3291,27 @@ void MessageListModel::sendFilesWithCaption(const QStringList &filePaths, const 
     enqueueFileSends(batch);
 }
 
+QString MessageListModel::sendFileQuietly(const QString &filePath, const QString &token)
+{
+    if (token.isEmpty() || filePath.isEmpty()) return QString();
+    FileSend fs;
+    fs.path = filePath;
+    fs.token = token;
+    fs.quiet = true;
+    // Named here: the queue may start it before enqueueFileSends returns.
+    fs.holdId = QUuid::createUuid().toString(QUuid::Id128);
+    enqueueFileSends({fs});
+    return fs.holdId;
+}
+
 void MessageListModel::enqueueFileSends(const QVector<FileSend> &items)
 {
     // Every file, batch and voice note goes through here, with the room it was started in.
-    if (!items.isEmpty() && !items.first().token.isEmpty())
+    if (!items.isEmpty() && !items.first().token.isEmpty() && !items.first().quiet)
         emit userSentTo(items.first().token);
     for (FileSend fs : items) {
-        fs.holdId = QUuid::createUuid().toString(QUuid::Id128);
+        if (fs.holdId.isEmpty())
+            fs.holdId = QUuid::createUuid().toString(QUuid::Id128);
         fs.holdSinceMs = outboxNowMs();
         m_fileQueue.append(fs);
     }
@@ -3324,6 +3338,7 @@ void MessageListModel::pumpFileQueue()
         m_uploadRoom = fs.token;
         m_uploadHoldId = fs.holdId;
         m_uploadHoldSinceMs = fs.holdSinceMs;
+        m_uploadQuiet = fs.quiet;
         // The watchdog is NOT armed here: it starts with the first progress emission (the name
         // check). A file that cannot even be opened ends that with the end-of-upload edge, which
         // stops the watchdog, BEFORE it reports its error (possibly a modal box): a timer running
@@ -3336,6 +3351,8 @@ void MessageListModel::pumpFileQueue()
         if (m_uploadFileName.isEmpty()) {
             m_fileQueueRunning = false;
             m_fileQueueWatchdog.stop();
+            if (fs.quiet)
+                emit quietFileSendFinished(fs.holdId, false, tr("there was nothing to send"), false);
         }
     }
     if (!m_fileQueueRunning && m_fileQueue.isEmpty()) {
@@ -3344,17 +3361,24 @@ void MessageListModel::pumpFileQueue()
         m_uploadRoom.clear();
         m_uploadHoldId.clear();
         m_uploadHoldSinceMs = 0;
+        m_uploadQuiet = false;
         flushBatchFailures();     // a batch says what failed ONCE, when it is over
     }
 }
 
 void MessageListModel::reportUploadFailure(const QString &name, const QString &reason,
-                                           const QString &singleText)
+                                           const QString &singleText, bool noConnection)
 {
     // One file on its own says so at once. The files of a BATCH collect their failures and say them
     // together when the batch is over (flushBatchFailures): a refusal that hits every file (quota,
     // a proxy limit, the server down) used to stack one modal box per file, because the next upload
     // started inside the first box's event loop -- and none of them said which file it was about.
+    // A quiet send's failure goes to its owner only. Still the failed send's state: the next file
+    // is pumped from the event loop, after this.
+    if (m_uploadQuiet) {
+        emit quietFileSendFinished(m_uploadHoldId, false, reason, noConnection);
+        return;
+    }
     if (m_uploadBatchTotal > 1) {
         m_batchFailures.append({name, reason});
         return;
@@ -3583,7 +3607,7 @@ void MessageListModel::startFileSend(const FileSend &fs)
             forgetPendingUpload(gen);   // the share step that consumes it will never run
             reportUploadFailure(fileName, uploadRefusalReason(status, status > 0
                 ? tr("the server refused the upload (HTTP %1)").arg(status)
-                : tr("the upload failed")));
+                : tr("the upload failed")), QString(), status <= 0);
             return;
         }
 
@@ -3871,14 +3895,18 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
                 }
                 // The share moved the read marker to its message.
                 holdBackAfterOwnPost(token, shareThread, markerBefore);
+                if (m_uploadQuiet)
+                    emit quietFileSendFinished(m_uploadHoldId, true, QString(), false);
             } else {
                 m_tempUploadSources.remove(gen);
                 // files_sharing sends no Talk code: the status alone (TalkRefusalPolicy.h ShareFile).
                 // The file itself is on the server by now; only its message is missing.
                 QString why;
+                bool noConnection = false;
                 switch (talq::classifyTalkRefusal(talq::TalkRequest::ShareFile, status, std::string())) {
                 case talq::TalkRefusal::NoConnection:
                     why = tr("it was uploaded, but TalQ could not reach the server to share it into the conversation");
+                    noConnection = true;
                     break;
                 case talq::TalkRefusal::CannotPostThere:
                     why = tr("the conversation is gone or read-only, or you may no longer post in it");
@@ -3897,7 +3925,7 @@ void MessageListModel::shareUploadedFile(const QString &fileName, const QString 
                     why = tr("the server refused to share it into the conversation");
                     break;
                 }
-                reportUploadFailure(fileName, why);
+                reportUploadFailure(fileName, why, QString(), noConnection);
             }
         };
     postUploadShare(body, token, referenceId, fileId, body.value(QStringLiteral("path")).toString(),
@@ -4133,7 +4161,7 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
         const int ps = ApiClient::httpStatusOf(mkParent);
         if (ps != 201 && ps != 405) {
             qWarning() << "Chunked upload: destination-parent MKCOL failed:" << ps;
-            failChunkedUpload(st, tr("the server could not prepare the upload destination"));
+            failChunkedUpload(st, tr("the server could not prepare the upload destination"), ps <= 0);
             return;
         }
         auto *mk = m_api->davRequest("MKCOL", st->uploadFolder);
@@ -4144,7 +4172,7 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
             const int status = ApiClient::httpStatusOf(mk);
             if (status != 201 && status != 405) {
                 qWarning() << "Chunked upload MKCOL failed:" << status << mk->errorString();
-                failChunkedUpload(st, tr("the server could not start the upload"));
+                failChunkedUpload(st, tr("the server could not start the upload"), status <= 0);
                 return;
             }
             uploadNextChunk(st);   // keeps st alive only via the in-flight reply
@@ -4160,7 +4188,7 @@ void MessageListModel::dropStaleChunkedUpload(const std::shared_ptr<ChunkUploadS
 }
 
 void MessageListModel::failChunkedUpload(const std::shared_ptr<ChunkUploadState> &st,
-                                         const QString &reason)
+                                         const QString &reason, bool noConnection)
 {
     if (st->gen != m_uploadGen) { dropStaleChunkedUpload(st); return; }
     st->file.close();
@@ -4169,7 +4197,7 @@ void MessageListModel::failChunkedUpload(const std::shared_ptr<ChunkUploadState>
     // for the rest of the session (shareUploadedFile is what consumes it).
     forgetPendingUpload(st->gen);
     m_uploadProgress = -1; m_uploadFileName.clear(); emit uploadProgressChanged();
-    reportUploadFailure(st->fileName, reason);
+    reportUploadFailure(st->fileName, reason, QString(), noConnection);
 }
 
 void MessageListModel::uploadNextChunk(std::shared_ptr<ChunkUploadState> st)
@@ -4195,7 +4223,7 @@ void MessageListModel::uploadNextChunk(std::shared_ptr<ChunkUploadState> st)
             if (status != 201 && status != 204) {
                 qWarning() << "Chunked upload MOVE failed:" << status << mv->errorString();
                 failChunkedUpload(st, uploadRefusalReason(
-                    status, tr("the server could not assemble the uploaded file")));
+                    status, tr("the server could not assemble the uploaded file")), status <= 0);
                 return;
             }
             st->file.close();
@@ -4232,7 +4260,7 @@ void MessageListModel::uploadNextChunk(std::shared_ptr<ChunkUploadState> st)
         const int status = ApiClient::httpStatusOf(put);
         if (status != 201 && status != 204 && status != 200) {
             qWarning() << "Chunk PUT failed:" << status << put->errorString();
-            failChunkedUpload(st, uploadRefusalReason(status, tr("an upload chunk failed")));
+            failChunkedUpload(st, uploadRefusalReason(status, tr("an upload chunk failed")), status <= 0);
             return;
         }
         st->offset += thisLen;

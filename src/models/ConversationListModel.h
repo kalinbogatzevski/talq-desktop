@@ -7,6 +7,7 @@
 #include <QTimer>
 #include "models/Conversation.h"
 #include "core/ApiClient.h"
+#include "core/DebugLogLogic.h"
 
 class ThreadListModel;
 
@@ -240,6 +241,13 @@ public:
     void topicsSeenChanged(const QString &token);
     // The grey (muted) number the list shows for `token`.
     int mutedUnreadForToken(const QString &token) const;
+    // The user's own debug-log room (#193, core/DebugLogLogic.h) never enters the list: refresh()
+    // drops it where the server's list becomes the model's, so every view, filter, count, badge,
+    // popup, ring and picker that reads this model is spared it. A changed rule reloads the list.
+    void setDebugRoomRule(const talq::debuglog::HideRule &rule);
+    // Whether refresh() held `token` back, for lists the server sends apart from this model
+    // (search hits).
+    bool isHiddenRoom(const QString &token) const { return m_hiddenTokens.contains(token); }
     // What the server says is unread in this room, whatever is SHOWN (UnreadCountRole
     // is 0 for a muted chat that is not counted). For "is there something to read".
     int rawUnreadAt(int index) const;
@@ -327,6 +335,8 @@ private:
     QSet<int> silencedTopicsFor(const QString &token) const;
     QSet<QString> m_silencedInFlight;
     QString m_selfUserId;
+    talq::debuglog::HideRule m_debugRoomRule;
+    QSet<QString> m_hiddenTokens;   // what the last refresh held back (setDebugRoomRule)
     int m_silencedGen = 0;          // bumped on an account change: older answers are dropped
     int silencedUnreadOf(const Conversation &c) const;
     // Of those, how many are newer than `afterId` (0 while the figure does not apply).

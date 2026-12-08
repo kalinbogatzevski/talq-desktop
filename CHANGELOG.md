@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.3 "Student Day" — BETA (2026-12-08)
+
+### New
+* **Send debug log.** When your organisation names someone to receive logs, Settings > General has a
+  "Send debug log" button. The log goes into your own private conversation with them; TalQ does not show you
+  that conversation.
+
 ## v1.1.2 "Student Day" — BETA (2026-12-08)
 
 ### Fixed

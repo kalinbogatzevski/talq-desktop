@@ -53,6 +53,7 @@
 #include "core/FolderSyncUiLogic.h"
 #include "core/SettingsSyncController.h"
 #include "core/SettingsSyncNative.h"
+#include "core/DebugLogSender.h"
 #include "core/SidebarGroupModeLogic.h"
 #include "core/TalkToken.h"
 #include "core/ServerCapabilities.h"
@@ -505,6 +506,10 @@ MainWindow::MainWindow(
         m_settingsSyncRefusal = ok ? QString() : reasonText;
         pushSettingsSyncUi();
     });
+    // "Send debug log" (#193). Created here, not with the Settings dialog: it also keeps the
+    // user's own debug-log room out of the conversation list, from the first list on.
+    m_debugLog = new DebugLogSender(m_api, m_auth, m_conversations, m_messages, this);
+    connect(m_debugLog, &DebugLogSender::changed, this, &MainWindow::pushDebugLogUi);
     // Settings sync's "in front" (S15) is the APPLICATION's: some TalQ window is active. Judged on
     // every change of the focused window, not on this window's own activation, so leaving TalQ from
     // Settings or the call window stops the poll too (checkSettingsSyncFront). Cut in ~MainWindow.
@@ -1773,7 +1778,8 @@ void MainWindow::buildChatPage()
 
     connect(m_messages, &MessageListModel::uploadProgressChanged, this, [this, percentLabel]() {
         double progress = m_messages->uploadProgress();
-        if (progress < 0) {
+        // A file the app sends by itself (the debug log) shows nothing in any chat.
+        if (progress < 0 || m_messages->uploadIsQuiet()) {
             m_uploadBar->hide();
             return;
         }
@@ -3536,6 +3542,8 @@ void MainWindow::runSearchQuery()
                     int added = 0;
                     for (const SearchHit &h : others) {
                         if (h.conversationToken == token) continue;   // already listed above
+                        // The user's own debug-log room is in no list (#193): its hits neither.
+                        if (m_conversations && m_conversations->isHiddenRoom(h.conversationToken)) continue;
                         if (++added > 20) break;
                         const QString room = m_conversations
                             ? m_conversations->displayNameForToken(h.conversationToken)
@@ -7532,6 +7540,17 @@ void MainWindow::pushSettingsSyncUi()
     m_settingsDialog->setSettingsSyncUi(ui);   // never emits (QSignalBlocker inside)
 }
 
+void MainWindow::pushDebugLogUi()
+{
+    if (!m_settingsDialog || !m_debugLog)
+        return;   // the dialog is built lazily; ensureSettingsDialog and every open push
+    SettingsDialog::DebugLogUi ui;
+    ui.visible = m_debugLog->available();
+    ui.busy = m_debugLog->isSending();
+    ui.status = m_debugLog->statusText();
+    m_settingsDialog->setDebugLogUi(ui);
+}
+
 void MainWindow::noteSettingsChange(const char *key)
 {
     if (m_settingsSync && !m_folderSyncStopped)
@@ -8414,6 +8433,9 @@ void MainWindow::ensureSettingsDialog()
             m_settingsSync->syncNow();   // the controller judges the in-flight guard and the pauses
         pushSettingsSyncUi();
     });
+    // "Send debug log" (#193): the click goes to the sender, which says what to show.
+    connect(m_settingsDialog, &SettingsDialog::sendDebugLogRequested, m_debugLog, &DebugLogSender::send);
+    pushDebugLogUi();
     // The incoming ringtone has one writer, the Settings combo.
     connect(m_settingsDialog, &SettingsDialog::incomingRingtoneChanged, this,
             [this](const QString &) { noteSettingsChange("ringtone"); });
@@ -8428,6 +8450,7 @@ void MainWindow::openSettings()
     // a cached dialog would otherwise show another account's or yesterday's line.
     pushFolderSyncUi();
     pushSettingsSyncUi();
+    pushDebugLogUi();
 }
 
 void MainWindow::openSettingsToBackgrounds()

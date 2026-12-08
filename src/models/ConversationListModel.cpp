@@ -190,6 +190,18 @@ void ConversationListModel::refresh()
         }
         std::sort(newConversations.begin(), newConversations.end());
 
+        // The user's own debug-log room (#193) goes no further: dropped before anything below
+        // counts, announces or shows a room. The only place it is hidden.
+        QSet<QString> hidden;
+        newConversations.erase(std::remove_if(newConversations.begin(), newConversations.end(),
+            [this, &hidden](const Conversation &c) {
+                if (!talq::debuglog::isHiddenRoom(m_debugRoomRule, c.token, c.type, c.name, c.participantType, c.archived))
+                    return false;
+                hidden.insert(c.token);
+                return true;
+            }), newConversations.end());
+        m_hiddenTokens = hidden;
+
         // A read answered while this list was out: the server may have built the list before
         // that read, so its marker and unread numbers are older than the ones the read brought.
         // Keep those; the next list brings the server's numbers again.
@@ -327,6 +339,15 @@ void ConversationListModel::refresh()
         m_backgroundFailed.clear();
         refreshBackgroundTopicMuted();
     });
+}
+
+void ConversationListModel::setDebugRoomRule(const talq::debuglog::HideRule &rule)
+{
+    if (rule == m_debugRoomRule)
+        return;
+    m_debugRoomRule = rule;
+    if (m_api && m_api->isAuthenticated())
+        refresh();
 }
 
 void ConversationListModel::fetchUserStatuses()

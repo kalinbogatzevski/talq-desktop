@@ -37,6 +37,7 @@ class AppSettings;
 class FolderStore;
 class FolderSyncController;
 class SettingsSyncController;
+class DebugLogSender;
 class QActionGroup;
 
 namespace talq {
@@ -335,6 +336,8 @@ private:
     // and poll); moving between TalQ's own windows is no edge.
     void checkSettingsSyncFront();
     void pushSettingsSyncUi();
+    // "Send debug log" (#193): what the Settings row shows, from m_debugLog.
+    void pushDebugLogUi();
     // Applies values another device chose, through the same setters a pick uses (no toast, no
     // audition). Only values desktop can show ever arrive here.
     void applySyncedSettings(const talq::settingssync::LocalMap &values);
@@ -514,6 +517,8 @@ private:
     QString m_settingsSyncScope;
     // The "Not turned on: ..." line after a refused first cycle, shown while the switch is off.
     QString m_settingsSyncRefusal;
+    // "Send debug log" (#193). A child of this window; Settings only shows it (pushDebugLogUi).
+    DebugLogSender *m_debugLog = nullptr;
     QWidget *m_welcomeWidget = nullptr;     // persistent host (shown/hidden)
     QScrollArea *m_welcomeScroll = nullptr; // vertical overflow for the board
     QWidget *m_welcomeContent = nullptr;    // themed content, rebuilt on theme change

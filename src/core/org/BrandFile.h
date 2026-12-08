@@ -59,9 +59,9 @@ std::optional<OpenedBrand> openEnvelope(const QByteArray &envelope, const QByteA
                                         const QHash<QString, QByteArray> &trusted = trustedSigningKeys());
 
 // What a refreshed file does with the held brand (held == nullptr: the first file):
-//   Accept       newer, same server and erp (a cti, hpb, updates or "entries" change
-//                applies; a door the file adds is listed but not USED until the user
-//                accepts it, see acceptedEntries below);
+//   Accept       newer, same server and erp (a cti, hpb, updates, "entries", "logTo" or
+//                "logRoom" change applies; a door the file adds is listed but not USED
+//                until the user accepts it, see acceptedEntries below);
 //   Same         the very same payload bytes;
 //   Refuse       older, or the same issued with other bytes: an old file never returns;
 //   HoldPending  newer with another server or erp: offered, never applied by itself.

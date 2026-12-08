@@ -225,6 +225,13 @@ public:
     Q_INVOKABLE void sendFilesWithCaption(const QStringList &filePaths, const QString &caption,
                                           bool firstDeleteWhenShared = false,
                                           bool silent = false, int replyToId = 0);
+    // A file the app sends by itself (the debug log, DebugLogSender): the same upload and share as
+    // any attachment, into `token`, with no caption. Nothing on screen shows it (no upload bar, no
+    // error box) and the room is not taken out of the archive (no userSentTo). Returns the send's
+    // id; its outcome comes back once as quietFileSendFinished. The file is never removed here.
+    QString sendFileQuietly(const QString &filePath, const QString &token);
+    // The upload in flight is such a send: the upload bar stays hidden.
+    bool uploadIsQuiet() const { return m_fileQueueRunning && m_uploadQuiet; }
     // Where the upload in flight stands within its batch (1-based; both 0 when nothing is queued).
     int uploadBatchIndex() const { return m_uploadBatchIndex; }
     int uploadBatchTotal() const { return m_uploadBatchTotal; }
@@ -395,6 +402,9 @@ signals:
     // this (ConversationListModel::unarchiveIfArchived), so a chat the user is talking in is never
     // hidden from them.
     void userSentTo(const QString &token);
+    // How a sendFileQuietly send ended; `reason` is the failure, translated; `noConnection` when
+    // the engine found the server unreached (status 0).
+    void quietFileSendFinished(const QString &id, bool ok, const QString &reason, bool noConnection);
     void messageScheduled(qint64 sendAt);
     // A scheduled message that did not go: the server refused it, or it never left because the
     // send time had already passed. The composer cleared its box the moment it asked, so `text`
@@ -567,6 +577,7 @@ private:
         qint64 holdSinceMs = 0;               // when it was queued: its hold ceiling counts from here
         bool owned = false;                   // a temp file TalQ made: removed after its share
         bool voice = false;                   // a voice message (sendVoiceMessage)
+        bool quiet = false;                   // sendFileQuietly: no bar, no box, no userSentTo
         bool nameChecked = false;             // the server-side name is settled (startFileSend)
         int nameNumber = 1;                   // the "name (n).ext" being checked
         FileShareMeta share;                  // caption, topic, reply, silent
@@ -577,6 +588,7 @@ private:
     int m_downloadsInFlight = 0;   // fetchDavFile replies not yet deleted (hasDownloadsInFlight)
     QString m_uploadRoom;          // the room of the file in flight (uploadRoom())
     QString m_uploadHoldId;        // the file in flight's holdId: stable across name checks and the share
+    bool m_uploadQuiet = false;    // the file in flight is a sendFileQuietly send
     qint64 m_uploadHoldSinceMs = 0;
     int m_uploadBatchIndex = 0, m_uploadBatchTotal = 0;
     // An upload that makes no progress for this long is given up on, so one hung transfer cannot
@@ -594,8 +606,9 @@ private:
     // at once). Without this a refusal that hits every file stacked one modal box per file.
     struct UploadFailure { QString name, reason; };
     QVector<UploadFailure> m_batchFailures;
+    // noConnection: the step never reached the server (status 0); only a quiet send uses it.
     void reportUploadFailure(const QString &name, const QString &reason,
-                             const QString &singleText = QString());
+                             const QString &singleText = QString(), bool noConnection = false);
     void flushBatchFailures();
     void enqueueFileSends(const QVector<FileSend> &items);
     void pumpFileQueue();
@@ -627,7 +640,8 @@ private:
     // from each chunk's finished() callback — no self-referential std::function,
     // so the state is released cleanly when the last reply completes.
     void uploadNextChunk(std::shared_ptr<ChunkUploadState> st);
-    void failChunkedUpload(const std::shared_ptr<ChunkUploadState> &st, const QString &reason);
+    void failChunkedUpload(const std::shared_ptr<ChunkUploadState> &st, const QString &reason,
+                           bool noConnection = false);
     // A chunked upload that was given up on (stale generation): release what it holds, touch nothing shared.
     void dropStaleChunkedUpload(const std::shared_ptr<ChunkUploadState> &st);
     // Lightweight pull just to refresh X-Chat-Last-Common-Read.

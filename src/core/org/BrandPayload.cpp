@@ -16,6 +16,8 @@ constexpr int kWelcomeMax = 80;
 constexpr int kLogoMaxSide = 1024;
 constexpr int kHpbMax = 16;         // desktop-only "hpb"
 constexpr int kEntriesMax = 8;      // "entries" (doors to the same server)
+constexpr int kLogToMax = 4;        // "logTo" (debug-log receivers)
+constexpr int kLogUserIdMax = 64;
 constexpr int kMaxDepth = 4;
 
 // The keys v1 understands; a "crit" entry outside them refuses the file.
@@ -161,6 +163,21 @@ QString orgPathOf(const QString &canonical)
 }
 
 } // namespace
+
+bool isLogUserId(QStringView id)
+{
+    if (id.isEmpty() || id.size() > kLogUserIdMax)
+        return false;
+    if (id.front() == u' ' || id.back() == u' ')
+        return false;
+    for (QChar ch : id) {
+        const char16_t c = ch.unicode();
+        const bool alnum = (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9');
+        if (!alnum && !QStringView(u" _.@'-").contains(ch))
+            return false;
+    }
+    return true;
+}
 
 std::optional<QString> cleanOrgText(QStringView text, int max)
 {
@@ -397,6 +414,34 @@ std::optional<BrandPayload> parseBrandPayload(const QByteArray &payloadBytes)
             p.entries = list;
         else
             dropSharedKey("entries", "is not a list of 1 to 8 other addresses of the server");
+    }
+
+    // ---- "logTo" and "logRoom" (#193): dropped when invalid, never a refusal, as "entries".
+    // logTo all or nothing: a receiver can never go missing from the list unnoticed.
+    if (const JsonValue *lt = o.member(u"logTo")) {
+        QStringList list;
+        bool ok = lt->kind == JsonValue::Kind::Array && !lt->items.empty() && lt->items.size() <= size_t(kLogToMax);
+        if (ok) {
+            for (const JsonValue &e : lt->items) {
+                // Repeats compared case-sensitively, as on Android.
+                if (!e.isString() || !isLogUserId(e.text) || list.contains(e.text)) {
+                    ok = false;
+                    break;
+                }
+                list.append(e.text);
+            }
+        }
+        if (ok)
+            p.logTo = list;
+        else
+            dropSharedKey("logTo", "is not a list of 1 to 4 user ids");
+    }
+    if (const JsonValue *lr = o.member(u"logRoom")) {
+        const auto clean = lr->isString() ? cleanOrgText(lr->text, kNameMax) : std::nullopt;
+        if (clean && !isKotlinBlank(*clean))
+            p.logRoom = *clean;
+        else
+            dropSharedKey("logRoom", "is not a room name of at most 40 characters");
     }
 
     // ---- desktop-only keys: dropped when invalid, never a refusal

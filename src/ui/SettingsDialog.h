@@ -102,6 +102,16 @@ public:
     // value from another device while this dialog may be open.
     void reloadSyncedSettings();
 
+    // "Send debug log" (#193) beside the log controls on the General tab. No state here either:
+    // MainWindow pushes what to show from DebugLogSender, and a click is only REPORTED
+    // (sendDebugLogRequested). Hidden unless `visible`.
+    struct DebugLogUi {
+        bool visible = false;      // an organisation account whose brand file names receivers
+        bool busy = false;         // a send runs: the button is disabled
+        QString status;            // "", "Sending…", "Sent." or "Couldn't send: <reason>"
+    };
+    void setDebugLogUi(const DebugLogUi &ui);
+
 protected:
     // Tear down the live BG preview pipeline (releases the camera so a
     // subsequent call can claim it). Sync also runs on showEvent so the
@@ -139,6 +149,8 @@ signals:
     void settingsSyncToggled(bool on);
     // The user pressed "Sync now" under the settings-sync row.
     void settingsSyncNowRequested();
+    // The user pressed "Send debug log" (the button is disabled until the next setDebugLogUi).
+    void sendDebugLogRequested();
     // The incoming-call ringtone was picked (already saved under Calls/incomingRingtone).
     void incomingRingtoneChanged(const QString &id);
     // #20 — fires when any Talk/Backgrounds/* QSetting is changed via
@@ -260,6 +272,10 @@ private:
     QLabel *m_settingsSyncStatus = nullptr;
     QPushButton *m_settingsSyncNow = nullptr;
     QCheckBox *m_detailedLogging = nullptr;
+    // "Send debug log"; filled only by setDebugLogUi().
+    QWidget *m_debugLogRow = nullptr;
+    QPushButton *m_debugLogSend = nullptr;
+    QLabel *m_debugLogStatus = nullptr;
     QComboBox *m_themeCombo = nullptr;
     QComboBox *m_chatPatternCombo = nullptr;
 

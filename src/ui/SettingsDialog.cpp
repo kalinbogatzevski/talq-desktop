@@ -1984,6 +1984,29 @@ QWidget *SettingsDialog::buildGeneralTab()
             tr("Save a copy to send when reporting a call or video problem, "
                "or open the folder it lives in."),
             logRow));
+
+        // "Send debug log" (#193), under the log buttons: one status line beside it, empty
+        // until there is something to say. Shown only by setDebugLogUi().
+        m_debugLogRow = new QWidget;
+        auto *sendRowLayout = new QHBoxLayout(m_debugLogRow);
+        sendRowLayout->setContentsMargins(0, 0, 0, 0);
+        sendRowLayout->setSpacing(8);
+        m_debugLogStatus = new QLabel;
+        m_debugLogStatus->setProperty("role", "settingDesc");
+        m_debugLogStatus->setTextFormat(Qt::PlainText);   // produced elsewhere: never read as markup
+        m_debugLogStatus->setWordWrap(true);
+        m_debugLogStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        sendRowLayout->addWidget(m_debugLogStatus, 1);
+        m_debugLogSend = new QPushButton(tr("Send debug log"));
+        m_debugLogSend->setProperty("variant", "default");
+        m_debugLogSend->setCursor(Qt::PointingHandCursor);
+        connect(m_debugLogSend, &QPushButton::clicked, this, [this]() {
+            m_debugLogSend->setEnabled(false);   // a second click while sending does nothing
+            emit sendDebugLogRequested();
+        });
+        sendRowLayout->addWidget(m_debugLogSend);
+        layout->addWidget(m_debugLogRow);
+        setDebugLogUi(DebugLogUi{});
     }
 
     // One-click full diagnostics: app/OS/GPU/displays/GStreamer/WGC/devices/
@@ -2574,6 +2597,17 @@ void SettingsDialog::setSettingsSyncUi(const SettingsSyncUi &ui)
     m_settingsSync->setAccessibleDescription(ui.statusText);
     m_settingsSyncNow->setVisible(ui.enabled && ui.canSyncNow);
     m_settingsSyncNow->setEnabled(ui.available);
+}
+
+void SettingsDialog::setDebugLogUi(const DebugLogUi &ui)
+{
+    if (!m_debugLogRow || !m_debugLogSend || !m_debugLogStatus)
+        return;
+    m_debugLogRow->setVisible(ui.visible);
+    m_debugLogSend->setEnabled(ui.visible && !ui.busy);
+    m_debugLogStatus->setText(ui.status);
+    // The label cannot take focus; the button carries the same words for a screen reader.
+    m_debugLogSend->setAccessibleDescription(ui.status);
 }
 
 void SettingsDialog::reloadSyncedSettings()

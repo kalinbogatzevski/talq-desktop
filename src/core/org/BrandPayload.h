@@ -40,12 +40,23 @@ struct BrandPayload {
     QString cti;         // "cti": https URL of the organisation's CTI service, orgErp rules
     QStringList hpb;     // "hpb": at most 16 https signaling URLs, canonicalOrgServer rules
     QString updates;     // "updates": https URL of the update manifest, orgErp rules
+    // "logTo" and "logRoom" (#193, shared with the Android app, never in "crit"): who receives
+    // "Send debug log" and what its rooms are called. logTo: 1 to 4 Nextcloud user ids
+    // (isLogUserId, no repeats); an invalid list is dropped whole with a qWarning naming the
+    // key, the file still applies. Empty = the organisation has no receiver = no button.
+    // logRoom: the room-name prefix, "name" rules; "TalQ Debug" when absent or invalid.
+    QStringList logTo;
+    QString logRoom = QStringLiteral("TalQ Debug");
     QByteArray raw;      // the exact payload bytes (decideReplay compares them)
 };
 
 // The payload, or nullopt when it breaks the v1 rules. An invalid desktop-only key
 // is dropped with a qWarning naming the key (never its value), not refused.
 std::optional<BrandPayload> parseBrandPayload(const QByteArray &payloadBytes);
+
+// One "logTo" user id: 1 to 64 of [A-Za-z0-9 _.@'-] (ASCII letters and digits only), not
+// starting or ending with a space.
+bool isLogUserId(QStringView id);
 
 // text if single-line, at most max code points, without control, format, separator,
 // private-use, tag, lone surrogate or unassigned (Unicode 15.0) chars; never cleaned.
