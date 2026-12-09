@@ -3,6 +3,7 @@
 #include "core/InstanceProfile.h"
 #include "core/org/InviteCode.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -219,6 +220,10 @@ void Organisation::loadAtStart()
     h.acceptedEntries =
         talq::org::acceptedEntries(stillListed(h.brand.payload.entries, h.withdrawnEntries), record);
     m_nextRefreshAtMs = static_cast<qint64>(st.value(QStringLiteral("nextRefreshAt")).toDouble());
+    // The first start of another app version fetches at once: it may read keys the last one ignored.
+    m_refreshedFor = st.value(QStringLiteral("refreshedFor")).toString();
+    if (m_refreshedFor != QCoreApplication::applicationVersion())
+        m_nextRefreshAtMs = 0;
     m_active = h;
     m_activeLogo = pixmapOf(h.brand.payload.logoPng);
     qInfo() << "Organisation: using" << h.brand.payload.name << "id" << h.brand.payload.id;
@@ -534,6 +539,7 @@ bool Organisation::store(const Held &held)
     st.insert(QStringLiteral("source"), held.sourceUrl);
     st.insert(QStringLiteral("etag"), held.etag);
     st.insert(QStringLiteral("nextRefreshAt"), static_cast<double>(m_nextRefreshAtMs));
+    st.insert(QStringLiteral("refreshedFor"), m_refreshedFor);
     st.insert(QStringLiteral("entriesAccepted"), QJsonArray::fromStringList(held.acceptedEntries));
     st.insert(QStringLiteral("entriesWithdrawn"), QJsonArray::fromStringList(held.withdrawnEntries));
     return writeFileAtomic(d + QStringLiteral("/state.json"), QJsonDocument(st).toJson(QJsonDocument::Compact));
@@ -544,6 +550,7 @@ void Organisation::scheduleNextRefresh()
     // Next check: in 2 to 5 days.
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     m_nextRefreshAtMs = now + 2 * kDayMs + static_cast<qint64>(QRandomGenerator::global()->bounded(3.0) * kDayMs);
+    m_refreshedFor = QCoreApplication::applicationVersion();
     if (m_active)
         store(*m_active);
 }

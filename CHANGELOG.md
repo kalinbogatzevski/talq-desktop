@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.4 "Student Day" — BETA (2026-12-09)
+
+### Changed
+* **Organisation settings arrive sooner.** The first start after an update fetches your organisation's settings
+  at once, so a new setting such as "Send debug log" shows up without entering the organisation code again.
+
 ## v1.1.3 "Student Day" — BETA (2026-12-08)
 
 ### New

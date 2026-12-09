@@ -106,6 +106,7 @@ private:
     quint64 m_gen = 0;             // supersedes a cancelled or repeated look-up
     QTimer *m_refreshTimer = nullptr;
     qint64 m_nextRefreshAtMs = 0;
+    QString m_refreshedFor;   // the app version whose start already fetched the brand file
     static Organisation *s_instance;
 };
 
