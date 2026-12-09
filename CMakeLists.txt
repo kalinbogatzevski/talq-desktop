@@ -450,12 +450,13 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # novinite.com/articles/212611 and uni-sofia.bg (university holidays).
 #
 # 1.2.x IS "St Anna" -- 9 December, the day the Orthodox Church keeps the Conception of the Mother
-# of God by St Anna (Зачатие на св. Анна). Folk tradition calls it Aninden or Anyovden, or Winter
-# St Anna, against her summer feast of 25 July; she is held to be a patron of motherhood and the
-# family, and it is the name day of everyone called Anna, Ana, Ani, Anka, Yanko or Yanka. Kalin's
-# pick, 2026-12-09; the line was released on the day itself. Even minor: stable. It promotes the
-# 1.1.x "Student Day" beta under a new name, as 0.82.x "Andreevden" did. Sources (BNR English):
-# bnr.bg/en/post/101201876 and old-news.bnr.bg/en/post/101748118.
+# of God by St Anna. Bulgarian folk tradition calls it Aninden (Анинден) or Anyovden; St Anna is
+# held to be a patron of marriage, motherhood and the family, and it is the name day of everyone
+# called Ana, Anna, Ani, Anka, Yanko or Yanka. Kalin's pick, 2026-12-09; the line was released on
+# the day itself. Even minor: stable. It promotes the 1.1.x "Student Day" beta under a new name, as
+# 0.82.x "Andreevden" did. Sources (BNR English, old-news.bnr.bg/en/post/): 101201876
+# (bulgarian-orthodox-church-honors-conception-of-most-holy-theotokos-by-saint-anna) and 101748118
+# (christians-in-bulgaria-mark-day-of-st-anne-patron-of-motherhood).
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
