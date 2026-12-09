@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.1.4 LANGUAGES CXX)
+project(talq VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -448,6 +448,14 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # makes it a holiday from classes for every university student in the country. Kalin's pick,
 # 2026-12-07; the line was released on the day itself. Odd minor: beta. Sources:
 # novinite.com/articles/212611 and uni-sofia.bg (university holidays).
+#
+# 1.2.x IS "St Anna" -- 9 December, the day the Orthodox Church keeps the Conception of the Mother
+# of God by St Anna (Зачатие на св. Анна). Folk tradition calls it Aninden or Anyovden, or Winter
+# St Anna, against her summer feast of 25 July; she is held to be a patron of motherhood and the
+# family, and it is the name day of everyone called Anna, Ana, Ani, Anka, Yanko or Yanka. Kalin's
+# pick, 2026-12-09; the line was released on the day itself. Even minor: stable. It promotes the
+# 1.1.x "Student Day" beta under a new name, as 0.82.x "Andreevden" did. Sources (BNR English):
+# bnr.bg/en/post/101201876 and old-news.bnr.bg/en/post/101748118.
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -456,7 +464,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Student Day\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"St Anna\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it
