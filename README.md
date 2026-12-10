@@ -8,9 +8,9 @@
 
 Your team chat as a real desktop app: instant open, near-zero idle, built to be left running all day.
 
-For your phone: **[TalQ for Android](https://github.com/kalinbogatzevski/talq-android)**, the same design with chat, topics, files and notifications.
+For your phone: **[TalQ for Android](https://github.com/kalinbogatzevski/talq-android)**, the same design with chat, topics, files, notifications and calls.
 
-<sub>Current line: **Friday 13th** — **0.81.x**, the open beta line (odd minor = beta, even = stable), named for 13 November 2026, which fell on a Friday. Stable is **0.80.0 "Arhangelovden"**, after the feast of the Archangel Michael on 8 November. Earlier lines: **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
+<sub>Current line: **St Anna** — **1.2.x**, stable (odd minor = beta, even = stable), named for 9 December, the day the Orthodox Church keeps the Conception of the Mother of God by St Anna (Aninden in Bulgaria). Earlier lines: **Student Day** (1.1, the beta it promotes), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
 
 </div>
 
@@ -24,8 +24,8 @@ For your phone: **[TalQ for Android](https://github.com/kalinbogatzevski/talq-an
 > and group alike: TalQ does not implement Talk's internal signaling. On a Nextcloud with internal signaling only,
 > TalQ's chat works but calls do not, and a missing HPB is the thing most often
 > behind calls that do not work. Windows only for now on the desktop; on the
-> phone there is [TalQ for Android](https://github.com/kalinbogatzevski/talq-android) (chat, topics, files and
-> notifications; no calls yet).
+> phone there is [TalQ for Android](https://github.com/kalinbogatzevski/talq-android) (chat, topics, files,
+> notifications, and one-to-one and group calls, with the same HPB requirement).
 
 ---
 
@@ -105,8 +105,21 @@ eventually you rebuild the part that's between you and the work.
 **[⬇ Download the latest TalQ installer](https://github.com/kalinbogatzevski/talq-desktop/releases/latest)** — Windows 10/11, 64-bit.
 
 **On Android:** the APK is in the [TalQ for Android releases](https://github.com/kalinbogatzevski/talq-android/releases)
-(Android 8.0 or newer; still a pre-release). Its source, notes and changelog are in
+(Android 8.0 or newer; beta). Its source, notes and changelog are in
 [talq-android](https://github.com/kalinbogatzevski/talq-android).
+
+### Help test TalQ for Android
+
+TalQ for Android is in a closed test on Google Play. Google lets an app from a new personal
+developer account go to production only after at least 12 testers have stayed opted in to its closed
+test for 14 days in a row, so every tester helps. You need an account on a Nextcloud server with Talk (see [Requirements](#requirements)).
+
+1. Join the [testers group](https://groups.google.com/g/talq-testers).
+2. [Become a tester](https://play.google.com/apps/testing/io.github.kalinbogatzevski.talq) with the
+   same Google account you use on your phone.
+3. Install TalQ from Google Play and keep it installed for at least 14 days.
+
+Bugs and ideas go to the [Android issues](https://github.com/kalinbogatzevski/talq-android/issues).
 
 Grab the `TalQ-v<version>-Setup.exe` asset from the latest release and run it,
 then point TalQ at your Nextcloud server. The same installer performs in-place
@@ -115,7 +128,7 @@ upgrades (it reuses your existing install location and shortcuts).
 ### Code signing
 
 The Windows builds (`TalQ-…-Setup.exe` and the `talq.exe` inside) are
-Authenticode-signed with TalQ's own self-signed certificate (`CN=TalQ`).
+Authenticode-signed with a self-signed certificate.
 Windows does not trust that certificate by itself, so it treats the publisher
 as unverified: SmartScreen will usually show "Windows protected your PC" for a new
 release (More info → Run anyway), and Microsoft Defender may flag it too.
@@ -131,6 +144,7 @@ install folder.
 - **Windows 10/11, 64-bit.** TalQ currently uses Windows-specific media
   and compositor paths; Linux/macOS are not supported yet.
 - A **Nextcloud server with the Talk app** enabled, and an account on it.
+  TalQ is tested with Talk 24 and 25.
 - For **calls** — one-to-one and group alike — that server also
   needs a **Talk High Performance Backend**. On a Nextcloud with internal
   signaling only, chat works but calls do not; it is the single most common
@@ -345,7 +359,7 @@ TalQ is what I use every day, but it's honest about where it is:
   like to hear how it went.
 - **Windows only.** Linux/macOS would need the media/compositor paths
   reworked. On the phone there is a separate client,
-  [TalQ for Android](https://github.com/kalinbogatzevski/talq-android), without calls so far.
+  [TalQ for Android](https://github.com/kalinbogatzevski/talq-android), with one-to-one and group calls.
 - **Help especially welcome here:** call reliability across the range of
   NAT, firewall, and device configurations real users have is where
   outside testing and bug reports move the needle most.
