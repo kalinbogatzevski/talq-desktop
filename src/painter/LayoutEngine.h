@@ -5,6 +5,17 @@
 #include "painter/LinkCardLayout.h"
 #include <QAbstractListModel>
 
+// A voice message's Transcribe control: whether the row has the control line
+// (`bar`) and whether the transcript `text` is shown in the body (`showText`).
+// ChatPainter fills it from VoiceTranscriptService, so layout stays off the network.
+// Declared outside LayoutEngine: a nested struct with member initialisers is not
+// complete inside its own class, so `= {}` could not be its default argument there.
+struct LayoutTranscriptView {
+    bool bar = false;
+    bool showText = false;
+    QString text;
+};
+
 /**
  * Computes MessageLayout structs from model data.
  * Handles text measurement via QTextDocument, geometry for avatars,
@@ -13,6 +24,7 @@
 class LayoutEngine
 {
 public:
+    using RowView = LayoutTranscriptView;
     /**
      * Compute layout for a single message.
      *
@@ -41,7 +53,8 @@ public:
         // Link-preview cards the server has answered for, in message order. Only
         // these take room; the caller (ChatPainter) fetches them from its
         // LinkPreviewService, so this class stays free of the network.
-        const QVector<talq::linkpreview::ReadyCard> &linkCards = {}
+        const QVector<talq::linkpreview::ReadyCard> &linkCards = {},
+        const RowView &transcript = {}
     );
 
     /**

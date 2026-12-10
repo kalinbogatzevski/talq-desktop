@@ -17,6 +17,7 @@
 #include "painter/CodeScrollLogic.h"
 #include "painter/ClickFocusGuard.h"
 #include "core/AlbumLogic.h"
+#include "core/VoiceTranscriptService.h"
 
 class AudioPlayer;
 
@@ -92,6 +93,8 @@ public:
 
     QString myUserId() const { return m_myUserId; }
     void setMyUserId(const QString &id);
+    VoiceTranscriptService *transcripts() const { return m_transcripts; }
+    void setFederatedRoom(bool federated);
 
     // The open room's part of "may a task box be ticked" (TaskListLogic.h): can
     // the user post here, and is it Note to self (no edit age limit). Set by
@@ -209,6 +212,11 @@ signals:
     // Every local file of a drop, in the order given (a drop of several used to give one).
     void filesDropped(const QStringList &filePaths);
     void selectionModeChanged(bool active);
+    // A right-click while messages are selected: the selection's own actions.
+    void selectionContextMenuRequested(const QPoint &globalPos);
+    // "Transcribe again" on a voice message whose server offers a choice of
+    // language: the owner asks which one, then starts the new task.
+    void transcribeAgainRequested(int messageId, int fileId, const QPoint &globalPos);
     void selectionChanged(int count);
     void moreHistoryRequested();
     // Fired when the user has effectively "seen" the unread region — either
@@ -403,6 +411,10 @@ private:
     // + 8 px gap); everything right of it up to kAudioRightPad is the track.
     static constexpr qreal kAudioButtonZone = 44.0;
     static constexpr qreal kAudioRightPad   = 12.0;
+    static constexpr qreal kTranscriptActionGap = 12.0;
+    QRectF transcriptActionRect(const MessageLayout &ml, const QString &action) const;
+    void paintTranscriptBar(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    bool transcriptEligible(const MessageLayout &ml) const;
     // Timestamp floated over the bottom-right of an edge-to-edge image bubble,
     // on a dark scrim so it stays legible over any photo.
     void paintImageTimeOverlay(QPainter *p, const MessageLayout &ml, qreal offsetY);
@@ -559,6 +571,8 @@ private:
     // coalesces a burst of arriving cards (a history full of links) into one
     // layout pass.
     LinkPreviewService *m_linkPreviews = nullptr;
+    VoiceTranscriptService *m_transcripts = nullptr;
+    bool m_federatedRoom = false;
     class QTimer *m_cardRebuildTimer = nullptr;
     // Set only while rebuildKeepingAnchor() runs: switches off the "content
     // grew, so shift the scroll position" rule inside rebuildAllLayouts.

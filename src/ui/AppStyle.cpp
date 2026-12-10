@@ -116,7 +116,7 @@ QLabel[role="settingDesc"] { color:@{ink2}; font-size:11px; }
 QWidget#settingsHeader     { background:@{bgPrimary}; }
 
 /* Named component surfaces (single-source, theme-driven — not drift). */
-QWidget#selectionBar { background:@{bgSecondary}; }
+QWidget#selectionBar { background:@{bgSecondary}; border-top:1px solid @{divider}; }
 
 /* Calm callout / hint box (full tint + border — never a side-stripe). */
 QFrame[role="hint"] {

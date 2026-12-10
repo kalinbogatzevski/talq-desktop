@@ -128,6 +128,7 @@ ChatPainter::ChatPainter(QWidget *parent)
     // full of links answers in a burst, so the re-layout is coalesced rather than
     // run once per answer. A picture arriving changes nothing but pixels.
     m_linkPreviews = new LinkPreviewService(this);
+    m_transcripts = new VoiceTranscriptService(this);
     m_cardRebuildTimer = new QTimer(this);
     m_cardRebuildTimer->setSingleShot(true);
     m_cardRebuildTimer->setInterval(60);
@@ -136,6 +137,12 @@ ChatPainter::ChatPainter(QWidget *parent)
             [this](const QString &) { m_cardRebuildTimer->start(); });
     connect(m_linkPreviews, &LinkPreviewService::thumbReady, this,
             [this](const QString &) { update(); });
+    // A transcript's state or text, or the server's offer, changing re-lays the chat
+    // out through the same coalesced pass, which keeps the view where it is.
+    connect(m_transcripts, &VoiceTranscriptService::changed, this,
+            [this](const QString &) { m_cardRebuildTimer->start(); });
+    connect(m_transcripts, &VoiceTranscriptService::availabilityChanged, this,
+            [this](bool) { m_cardRebuildTimer->start(); });
 
     // Who reacted. The list is fetched when the pointer rests on a pill; if the
     // tooltip opened before the answer came, "Loading…" is replaced in place.
@@ -225,6 +232,7 @@ void ChatPainter::setModel(MessageListModel *mdl)
 
     m_model = mdl;
     m_linkPreviews->setApi(m_model ? m_model->api() : nullptr);
+    m_transcripts->setApi(m_model ? m_model->api() : nullptr);
     m_reactionWho->setApi(m_model ? m_model->api() : nullptr);
 
     // Clear file preview caches on model switch (avatars persist across conversations)
@@ -278,10 +286,29 @@ void ChatPainter::setMyUserId(const QString &id)
     // A different account: a preview fetched with the previous user's credentials
     // is not shown to this one.
     m_linkPreviews->clear();
+    m_transcripts->setAccount(id);
     m_reactionWho->clear();         // names fetched as the previous user are not for this one
     m_reactionTip = {};
     clearLayoutCaches();          // isOwn flips → all rows invalid
     rebuildAllLayouts();
+}
+
+void ChatPainter::setFederatedRoom(bool federated)
+{
+    if (m_federatedRoom == federated) return;
+    m_federatedRoom = federated;
+    m_cardRebuildTimer->start();
+}
+
+// Whether a row has the Transcribe control: the server offers speech-to-text, the
+// room is not federated, and it is a voice message the server has (a real file and
+// message id, not sending or failed). The layout pass checks the same on the model.
+bool ChatPainter::transcriptEligible(const MessageLayout &ml) const
+{
+    return m_transcripts->available() && !m_federatedRoom && ml.isVoiceMessage
+        && ml.fileId > 0 && ml.messageId > 0 && !ml.isSystem
+        && ml.sendStatus != QLatin1String("sending")
+        && ml.sendStatus != QLatin1String("failed");
 }
 
 void ChatPainter::setLinkPreviewsEnabled(bool on)
@@ -1093,9 +1120,12 @@ QVariantMap ChatPainter::variantMapFromLayout(const MessageLayout &ml) const
         // day as well -- see talq::copiedMessageHeader.
         {"timestamp", ml.timestamp},
         {"hasFile", ml.hasFile},
+        {"isVoiceMessage", ml.isVoiceMessage},
         {"fileId", ml.fileId},
         {"fileName", ml.fileName},
         {"filePath", ml.filePath},
+        {"filePermissions", ml.filePermissions},
+        {"transcriptEligible", transcriptEligible(ml)},
         {"fileMime", ml.fileMime},
         {"fileHideDownload", ml.fileHideDownload},
     };
@@ -1200,6 +1230,23 @@ QString ChatPainter::hitTestAt(qreal x, qreal y)
     // neither, and a poll must always be reachable by a plain click.
     if (ml.pollId > 0 && !ml.pollRect.isNull() && ml.pollRect.contains(canvasPos))
         return QStringLiteral("poll:%1").arg(ml.pollId);
+
+    if (transcriptEligible(ml) && ml.transcriptBarRect.contains(canvasPos)) {
+        const auto view = m_transcripts->lookup(talq::transcript::customId(m_model->conversationToken(), ml.messageId));
+        QString action;
+        switch (view.state) {
+        case VoiceTranscriptService::State::Idle: action = QStringLiteral("start"); break;
+        case VoiceTranscriptService::State::Working: action = QStringLiteral("cancel"); break;
+        case VoiceTranscriptService::State::Failed: action = QStringLiteral("retry"); break;
+        case VoiceTranscriptService::State::Done:
+            if (transcriptActionRect(ml, QStringLiteral("again")).contains(canvasPos))
+                action = QStringLiteral("again");
+            else action = view.collapsed ? QStringLiteral("show") : QStringLiteral("hide");
+            break;
+        }
+        if (!action.isEmpty() && transcriptActionRect(ml, action).contains(canvasPos))
+            return QStringLiteral("transcribe:%1:%2").arg(ml.messageId).arg(action);
+    }
 
     // File — include MIME for image detection
     if (ml.hasFile && !ml.fileRect.isNull() && ml.fileRect.contains(canvasPos)) {
@@ -1392,7 +1439,7 @@ static QString makeLayoutCacheKey(QAbstractListModel *model, int modelRow,
                                   const QString &myUserId,
                                   const QString &prevActorId, qint64 prevTimestamp,
                                   bool prevIsSystem, qreal aspect,
-                                  const QString &previewSig)
+                                  const QString &previewSig, const QString &transcriptSig)
 {
     auto idx = model->index(modelRow);
     auto get = [&](int role) { return model->data(idx, role); };
@@ -1409,7 +1456,7 @@ static QString makeLayoutCacheKey(QAbstractListModel *model, int modelRow,
         + QString::number(qint64(aspect * 1000)) + '|'
         // Which link-preview cards the row has room for, and what is in them.
         // Without it a card arriving would find the cached layout still valid.
-        + previewSig + '|'
+        + previewSig + '|' + transcriptSig + '|'
         + get(MessageListModel::MessageTextRole).toString() + '|'
         + (get(MessageListModel::IsSystemRole).toBool() ? '1' : '0') + '|'
         + (get(MessageListModel::ShowDateSeparatorRole).toBool() ? '1' : '0') + '|'
@@ -1427,6 +1474,10 @@ static QString makeLayoutCacheKey(QAbstractListModel *model, int modelRow,
         + get(MessageListModel::ReactionsSelfRole).toStringList().join(QChar(0x1F)) + '|'
         + (get(MessageListModel::HasFileRole).toBool() ? '1' : '0') + '|'
         + get(MessageListModel::FileNameRole).toString() + '|'
+        + QString::number(get(MessageListModel::FileIdRole).toInt()) + '|'
+        + QString::number(get(MessageListModel::FilePermissionsRole).toInt()) + '|'
+        + get(MessageListModel::MessageTypeRole).toString() + '|'
+        + get(MessageListModel::SendStatusRole).toString() + '|'
         + get(MessageListModel::FileMimeRole).toString();
 }
 
@@ -1446,6 +1497,7 @@ static void translateLayoutY(MessageLayout &ml, qreal dy)
     ml.timeRect.translate(0, dy);
     ml.quoteRect.translate(0, dy);
     ml.fileRect.translate(0, dy);
+    ml.transcriptBarRect.translate(0, dy);
     ml.pollRect.translate(0, dy);
     ml.reactBarRect.translate(0, dy);
     ml.albumRect.translate(0, dy);
@@ -1600,7 +1652,7 @@ void ChatPainter::rebuildAllLayouts()
                     + makeLayoutCacheKey(m_model, r, width(), m_fontScale, m_darkMode, m_myUserId,
                                          k == 0 ? prevActorId : QString(),
                                          k == 0 ? prevTimestamp : 0,
-                                         k == 0 && prevIsSystem, rowAspect, QString())
+                                         k == 0 && prevIsSystem, rowAspect, QString(), QString())
                     + QChar(0x1E);
             }
             albumHeads.insert(headId);
@@ -1681,6 +1733,25 @@ void ChatPainter::rebuildAllLayouts()
             }
         }
 
+        LayoutEngine::RowView transcriptView;
+        QString transcriptSig;
+        if (m_transcripts->available() && !m_federatedRoom && messageId > 0 && fileId > 0
+            && m_model->data(idx, MessageListModel::MessageTypeRole).toString() == QLatin1String("voice-message")
+            && !m_model->data(idx, MessageListModel::IsSystemRole).toBool()
+            && m_model->data(idx, MessageListModel::SendStatusRole).toString() != QLatin1String("sending")
+            && m_model->data(idx, MessageListModel::SendStatusRole).toString() != QLatin1String("failed")) {
+            transcriptView.bar = true;
+            const auto view = m_transcripts->lookup(talq::transcript::customId(m_model->conversationToken(), messageId));
+            // The text stays while "Transcribe again" runs and after it fails.
+            transcriptView.showText = !view.collapsed && view.hasResult;
+            transcriptView.text = view.text.isEmpty() && view.hasResult
+                ? tr("No speech was recognised.") : view.text;
+            transcriptSig = QStringLiteral("1:%1:%2:%3")
+                .arg(transcriptView.showText ? 1 : 0)
+                .arg(qHash(transcriptView.text))
+                .arg(transcriptView.text.size());
+        }
+
         MessageLayout ml;
         bool cacheHit = false;
 
@@ -1694,7 +1765,7 @@ void ChatPainter::rebuildAllLayouts()
             key = makeLayoutCacheKey(m_model, modelRow, width(), m_fontScale,
                                      m_darkMode, m_myUserId,
                                      prevActorId, prevTimestamp, prevIsSystem, aspect,
-                                     previewSig);
+                                     previewSig, transcriptSig);
             auto it = m_layoutCache.constFind(messageId);
             if (it != m_layoutCache.constEnd() && it->first == key) {
                 ml = it->second;
@@ -1715,7 +1786,7 @@ void ChatPainter::rebuildAllLayouts()
             ml = LayoutEngine::computeLayout(
                 m_model, modelRow, width(), m_theme, y,
                 m_myUserId, prevActorId, prevTimestamp, prevIsSystem, aspect,
-                linkCards
+                linkCards, transcriptView
             );
 
             if (isUnreadSepRow) {
@@ -2006,6 +2077,31 @@ bool ChatPainter::event(QEvent *e)
             if (li >= 0 && li < m_layouts.size() && isRetryTarget(m_layouts[li], canvas)) {
                 QToolTip::showText(he->globalPos(),
                     tr("Not sent. Click to retry or discard."), this);
+                return true;
+            }
+        }
+        {
+            const int li = rowAt(canvas);
+            if (li >= 0 && li < m_layouts.size() && transcriptEligible(m_layouts[li])
+                && m_layouts[li].transcriptBarRect.contains(canvas)) {
+                const auto view = m_transcripts->lookup(talq::transcript::customId(
+                    m_model->conversationToken(), m_layouts[li].messageId));
+                const QString hit = hitTestAt(he->pos().x(), he->pos().y());
+                // A failure shows its whole reason (the bar elides it to one line).
+                // Server text, and a tooltip is rich text: escaped.
+                const QString tip = view.state == VoiceTranscriptService::State::Failed
+                        && !hit.endsWith(QLatin1String(":again"))
+                    ? view.reason
+                    : hit.endsWith(QLatin1String(":start")) ? tr("Transcribe this voice message on your server")
+                    : hit.endsWith(QLatin1String(":cancel")) ? tr("Cancel transcription")
+                    : hit.endsWith(QLatin1String(":hide")) ? tr("Hide transcript")
+                    : hit.endsWith(QLatin1String(":show")) ? tr("Show transcript")
+                    : hit.endsWith(QLatin1String(":again")) ? tr("Transcribe again")
+                    : QString();
+                if (tip.isEmpty())
+                    QToolTip::hideText();
+                else
+                    QToolTip::showText(he->globalPos(), tip.toHtmlEscaped(), this);
                 return true;
             }
         }
@@ -2526,6 +2622,30 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
             } else if (hit.startsWith("poll:")) {
                 const int pid = hit.mid(5).toInt();
                 if (pid > 0) emit pollClicked(pid);
+            } else if (hit.startsWith(QLatin1String("transcribe:"))) {
+                const QStringList parts = hit.mid(11).split(QLatin1Char(':'));
+                const int id = parts.value(0).toInt();
+                const int idx = rowAt(QPointF(event->position().x(), event->position().y() + m_scrollY));
+                if (parts.size() == 2 && idx >= 0 && idx < m_layouts.size()
+                    && m_layouts[idx].messageId == id
+                    && hitTestAt(event->position().x(), event->position().y()) == hit) {
+                    const QString key = talq::transcript::customId(m_model->conversationToken(), id);
+                    if (parts[1] == QLatin1String("cancel")) m_transcripts->cancel(key);
+                    else if (parts[1] == QLatin1String("hide")) m_transcripts->setCollapsed(key, true);
+                    else if (parts[1] == QLatin1String("show")) m_transcripts->setCollapsed(key, false);
+                    else if (parts[1] == QLatin1String("again")
+                             && !m_transcripts->availableLanguages().isEmpty())
+                        // The language is chosen first (MainWindow's menu): a wrong
+                        // language is the usual reason to transcribe again.
+                        emit transcribeAgainRequested(id, m_layouts[idx].fileId,
+                                                      mapToGlobal(event->position().toPoint()));
+                    // A Retry after a failed "Transcribe again" schedules again: a lookup
+                    // would only find the old transcript.
+                    else m_transcripts->start(m_model->conversationToken(), id, m_layouts[idx].fileId,
+                        parts[1] == QLatin1String("again") ||
+                        (parts[1] == QLatin1String("retry") &&
+                         m_transcripts->lookup(key).hasResult));
+                }
             } else if (hit.startsWith("audio:")) {
                 QStringList parts = hit.mid(6).split(":");
                 if (parts.size() >= 4) {
@@ -2594,7 +2714,9 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
 
     // Right-click → copy menu for selected text, or normal context menu
     if (!m_dragMoved && event->button() == Qt::RightButton) {
-        if (m_textSelection.hasSelection()) {
+        if (m_selectionMode) {
+            emit selectionContextMenuRequested(mapToGlobal(event->position().toPoint()));
+        } else if (m_textSelection.hasSelection()) {
             QMenu menu(this);
             QAction *copyAction = menu.addAction(tr("Copy"));
             if (menu.exec(mapToGlobal(event->position().toPoint())) == copyAction) {
@@ -2602,7 +2724,7 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
             }
             m_textSelection.clear();
             update();
-        } else if (!m_selectionMode) {
+        } else {
             QVariantMap msg = messageAt(event->position().x(), event->position().y());
             if (msg.value("messageId").toInt() > 0) {
                 emit contextMenuRequested(msg, mapToGlobal(event->position().toPoint()));
@@ -3241,6 +3363,8 @@ void ChatPainter::paintEvent(QPaintEvent *)
         // the code chips are (the two message painters duplicate the body paint).
         if (!ml.linkCards.isEmpty())
             paintLinkCards(&p, ml, offsetY);
+        if (!ml.transcriptBarRect.isNull())
+            paintTranscriptBar(&p, ml, offsetY);
 
         // A photo of an album: the jump highlight and the selection mark go on
         // its own tile, never on the whole block.
@@ -3837,6 +3961,83 @@ void ChatPainter::paintPollCard(QPainter *p, const MessageLayout &ml, qreal offs
     p->restore();
 }
 
+
+// The Transcribe control under a voice message's card: one line in the time font.
+// Idle ("Transcribe") and a hidden transcript ("Show transcript") are one action
+// over the whole line; otherwise a label on the left and the action word on the
+// right, with "Transcribe again" at the far right once there is a transcript.
+// The ink is the audio card's own: the label in the text colour at 72 % (as the
+// audio clock), the action words in accentText (as the play ring), both already
+// used on own and peer bubbles. The rects come from transcriptActionRect alone,
+// so the paint and the hit test cannot drift.
+QRectF ChatPainter::transcriptActionRect(const MessageLayout &ml, const QString &action) const
+{
+    const QRectF bar = ml.transcriptBarRect;
+    if (bar.isNull()) return {};
+    const auto view = m_transcripts->lookup(talq::transcript::customId(m_model->conversationToken(), ml.messageId));
+    if (view.state == VoiceTranscriptService::State::Idle)
+        return bar;
+    QString label;
+    if (action == QLatin1String("cancel")) label = tr("Cancel");
+    else if (action == QLatin1String("retry")) label = tr("Retry");
+    else if (action == QLatin1String("again")) label = tr("Transcribe again");
+    else if (action == QLatin1String("show")) label = tr("Show transcript");
+    else if (action == QLatin1String("hide")) label = tr("Hide");
+    const QFontMetricsF fm(m_theme.timeFont());
+    const qreal w = fm.horizontalAdvance(label) + 4;
+    qreal right = bar.right();
+    if (view.state == VoiceTranscriptService::State::Done && action != QLatin1String("again"))
+        right -= fm.horizontalAdvance(tr("Transcribe again")) + 4 + kTranscriptActionGap;
+    if (view.state == VoiceTranscriptService::State::Done && view.collapsed
+        && action == QLatin1String("show"))
+        return QRectF(bar.left(), bar.top(), qMax(0.0, right - bar.left()), bar.height());
+    return QRectF(right - w, bar.top(), w, bar.height());
+}
+
+void ChatPainter::paintTranscriptBar(QPainter *p, const MessageLayout &ml, qreal offsetY)
+{
+    if (!transcriptEligible(ml)) return;
+    const auto view = m_transcripts->lookup(talq::transcript::customId(m_model->conversationToken(), ml.messageId));
+    QRectF bar = ml.transcriptBarRect.translated(0, offsetY);
+    const QFontMetricsF fm(m_theme.timeFont());
+    p->save();
+    p->setFont(m_theme.timeFont());
+    QColor labelInk = m_theme.textPrimary;
+    labelInk.setAlphaF(0.72);
+    QString label, action;
+    switch (view.state) {
+    case VoiceTranscriptService::State::Idle: action = tr("Transcribe"); break;
+    case VoiceTranscriptService::State::Working:
+        label = tr("Transcribing…"); action = tr("Cancel"); break;
+    case VoiceTranscriptService::State::Done:
+        label = view.collapsed ? QString() : tr("Transcript");
+        action = view.collapsed ? tr("Show transcript") : tr("Hide"); break;
+    case VoiceTranscriptService::State::Failed:
+        label = view.reason; action = tr("Retry"); break;
+    }
+    if (view.state == VoiceTranscriptService::State::Done) {
+        const QRectF again = transcriptActionRect(ml, QStringLiteral("again")).translated(0, offsetY);
+        p->setPen(m_theme.accentText);
+        p->drawText(again, Qt::AlignVCenter | Qt::AlignRight, tr("Transcribe again"));
+    }
+    const QString key = view.state == VoiceTranscriptService::State::Idle ? QStringLiteral("start")
+        : view.state == VoiceTranscriptService::State::Working ? QStringLiteral("cancel")
+        : view.state == VoiceTranscriptService::State::Failed ? QStringLiteral("retry")
+        : view.collapsed ? QStringLiteral("show") : QStringLiteral("hide");
+    const QRectF actionRect = transcriptActionRect(ml, key).translated(0, offsetY);
+    if (!label.isEmpty()) {
+        const QRectF labelRect(bar.left(), bar.top(), qMax(0.0, actionRect.left() - bar.left() - kTranscriptActionGap), bar.height());
+        p->setPen(labelInk);
+        p->drawText(labelRect, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(label, Qt::ElideRight, int(labelRect.width())));
+    }
+    // A whole-line action reads from the left, where the label would be.
+    const bool wholeLine = view.state == VoiceTranscriptService::State::Idle
+        || (view.state == VoiceTranscriptService::State::Done && view.collapsed);
+    p->setPen(m_theme.accentText);
+    p->drawText(actionRect, Qt::AlignVCenter | (wholeLine ? Qt::AlignLeft : Qt::AlignRight),
+                wholeLine ? fm.elidedText(action, Qt::ElideRight, int(actionRect.width())) : action);
+    p->restore();
+}
 
 // Link-preview cards: a quiet box under the text -- an accent strip, the site,
 // the page's title and description, and a small picture when it has one.

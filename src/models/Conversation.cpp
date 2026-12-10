@@ -7,6 +7,8 @@ Conversation Conversation::fromJson(const QJsonObject &json)
 {
     Conversation c;
     c.token = json["token"].toString();
+    c.isFederated = !json.value(QStringLiteral("remoteServer")).toString().isEmpty()
+        || !json.value(QStringLiteral("remoteToken")).toString().isEmpty();
     c.displayName = json["displayName"].toString();
     c.type = json["type"].toInt();
     c.unreadMessages = json["unreadMessages"].toInt();

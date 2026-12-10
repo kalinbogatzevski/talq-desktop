@@ -494,6 +494,15 @@ public:
     // computed inline: summarizeChat returns 201 {taskId}, and the text
     // arrives here once the task reaches status STATUS_SUCCESSFUL.
     void fetchTaskResult(int taskId, Callback callback);
+    // Speech-to-text for voice messages (VoiceTranscriptService). The schedule POST is
+    // never replayed after a transport error (a second POST is a second task), and
+    // its 401, "this user cannot open that file", is kept out of the entry layer.
+    // `language` empty = not sent (the provider detects it).
+    void fetchTaskTypes(Callback callback);
+    void findTasksByCustomId(const QString &appId, const QString &customId, Callback callback);
+    void scheduleSpeechToText(qint64 fileId, const QString &appId, const QString &customId,
+                              const QString &language, Callback callback);
+    void cancelTask(int taskId, Callback callback);
 
     // --- Breakout rooms (`breakout-rooms-v1`), all v1 -------------------
     // Moderator-only. `mode`: 1 automatic (server splits people), 2 manual

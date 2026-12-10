@@ -38,6 +38,12 @@ SelectionBarWidget::SelectionBarWidget(QWidget *parent)
 
     // Surface + controls inherit the app-wide AppStyle sheet (theme-driven).
     setObjectName(QStringLiteral("selectionBar"));
+    // Without this the sheet's QWidget#selectionBar surface and top border are
+    // never painted: Qt draws a style-sheet background by itself only for a plain
+    // QWidget, not for a subclass like this one. The bar was see-through, its
+    // label and buttons loose on the window's ground where the composer had
+    // been, and easy to miss under the chat.
+    setAttribute(Qt::WA_StyledBackground, true);
 
     m_countLabel = new QLabel(this);
     m_countLabel->setProperty("role", "title");

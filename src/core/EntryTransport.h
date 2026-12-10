@@ -64,6 +64,12 @@ inline constexpr QNetworkRequest::Attribute kHeldAttribute =
 // the entry it went to (spec 5.15 rule 9): AuthManager's own and the door-401 probe.
 inline constexpr QNetworkRequest::Attribute kUserCheckAttribute =
     static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 190);
+// Scheduling speech-to-text (TaskProcessing) answers 401 when the server cannot
+// open the voice message's FILE for this user: the password was accepted. The
+// entry layer does not read such a 401 (ApiClient::onEntryReply), so it can never
+// confirm a door's 401 check, and its owner gets the real status.
+inline constexpr QNetworkRequest::Attribute kFileAccess401Attribute =
+    static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 192);
 // ApiClient reads this request's reply itself and follows one redirect hop through the
 // active entry (spec 5.15 rule 23). Only a GET or HEAD sent to a door uses it.
 inline constexpr QNetworkRequest::Attribute kFollowHereAttribute =

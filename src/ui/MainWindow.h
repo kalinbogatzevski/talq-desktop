@@ -570,6 +570,13 @@ private:
     // formatting on save.
     void beginEditingMessage(int messageId, const QString &fallbackPlain);
     void forwardOneMessage(const QVariantMap &msg, const QString &targetToken);
+    // The transcription language choices for one voice message, into `menu`:
+    // Automatic, up to two used before, "Other languages…". A pick is remembered
+    // for the conversation and starts the transcription with it. Both the message
+    // menu and the bar's "Transcribe again" use it.
+    void addTranscriptLanguageActions(QMenu *menu, const QString &token, int messageId,
+                                      int fileId, bool again);
+    void pickTranscriptLanguage(const QString &token, int messageId, int fileId, bool again);
     void relayoutWelcomeTiles();       // recompute columns from the panel width
 
     // Connection-status strip — a quiet, compact "Connecting…" bar

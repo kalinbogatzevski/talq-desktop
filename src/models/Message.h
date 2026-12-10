@@ -83,11 +83,11 @@ public:
     qint64 fileSize = 0;
     QString fileLink;
     // 0.65.3 - the file's path in the user's own Files, sent by Talk on the
-    // file rich-object (Chat/Parser/SystemMessage.php:893). Needed to FORWARD
-    // an attachment: there is no forward endpoint in Talk 24, so forwarding a
-    // file means re-sharing this path into the target conversation. Without it
-    // a forwarded image arrived as the literal text "[File: name]".
+    // file rich-object (Chat/Parser/SystemMessage.php:893). Forwarding can
+    // re-share this path only with share permission; otherwise it downloads
+    // the bytes and sends a new attachment.
     QString filePath;
+    int filePermissions = 0;
     QString filePreviewUrl;  // empty if no preview
     int fileId = 0;
     bool hasFile() const { return fileId > 0; }

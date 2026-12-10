@@ -28,6 +28,8 @@ static void readModelRow(MessageLayout &ml, QAbstractListModel *model, int model
     ml.lastEditTimestamp   = model->data(idx, MessageListModel::LastEditTimestampRole).toLongLong();
     ml.sentWith            = talq::clientref::label(model->data(idx, MessageListModel::ReferenceIdRole).toString());
     ml.isSystem     = model->data(idx, MessageListModel::IsSystemRole).toBool();
+    ml.isVoiceMessage = model->data(idx, MessageListModel::MessageTypeRole).toString()
+        == QLatin1String("voice-message");
     ml.showDateSep  = model->data(idx, MessageListModel::ShowDateSeparatorRole).toBool();
     ml.dateString   = model->data(idx, MessageListModel::DateStringRole).toString();
     ml.isRead       = model->data(idx, MessageListModel::IsReadRole).toBool();
@@ -46,6 +48,7 @@ static void readModelRow(MessageLayout &ml, QAbstractListModel *model, int model
     ml.fileId   = model->data(idx, MessageListModel::FileIdRole).toInt();
     ml.fileName = model->data(idx, MessageListModel::FileNameRole).toString();
     ml.filePath = model->data(idx, MessageListModel::FilePathRole).toString();
+    ml.filePermissions = model->data(idx, MessageListModel::FilePermissionsRole).toInt();
     ml.fileMime = model->data(idx, MessageListModel::FileMimeRole).toString();
     ml.fileSize = model->data(idx, MessageListModel::FileSizeRole).toLongLong();
     ml.fileHideDownload =
@@ -117,7 +120,8 @@ MessageLayout LayoutEngine::computeLayout(
     qint64 prevTimestamp,
     bool prevIsSystem,
     qreal imageAspectRatio,
-    const QVector<talq::linkpreview::ReadyCard> &linkCards)
+    const QVector<talq::linkpreview::ReadyCard> &linkCards,
+    const RowView &transcript)
 {
     MessageLayout ml;
     ml.totalY = startY;
@@ -255,7 +259,16 @@ MessageLayout LayoutEngine::computeLayout(
     }
 
     // ── Measure body text ──
-    ml.bodyDoc = talq::createBodyDoc(ml.bodyHtml, maxContentW, theme);
+    // A voice message's transcript is drawn in the body document, so it can be
+    // selected and copied like the text. Only the document gets it: ml.bodyHtml
+    // stays the message's own (the menu's Copy, Reply and Forward read it). A div,
+    // not a <p>, which Qt gives 12 px margins above and below. Server text: escaped.
+    QString docHtml = ml.bodyHtml;
+    if (transcript.showText)
+        docHtml += QStringLiteral("<div class='transcript'>")
+            + transcript.text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))
+            + QStringLiteral("</div>");
+    ml.bodyDoc = talq::createBodyDoc(docHtml, maxContentW, theme);
     qreal bodyIdealW = ml.bodyDoc->idealWidth();
     qreal bodyH = ml.bodyDoc->size().height();
 
@@ -281,7 +294,7 @@ MessageLayout LayoutEngine::computeLayout(
 
     // Re-layout body if width changed
     if (qAbs(contentW - maxContentW) > 1) {
-        ml.bodyDoc = talq::createBodyDoc(ml.bodyHtml, contentW, theme);
+        ml.bodyDoc = talq::createBodyDoc(docHtml, contentW, theme);
         bodyH = ml.bodyDoc->size().height();
     }
 
@@ -306,6 +319,12 @@ MessageLayout LayoutEngine::computeLayout(
         auto [fileW, fileH] = fileRectSize(ml.fileMime, contentW, maxThumbW, maxThumbH, imageAspectRatio);
         ml.fileRect = QRectF(contentX, y, fileW, fileH);
         y += fileH + 4;
+    }
+
+    // The Transcribe control, one line under the voice card (ChatPainter draws it).
+    if (transcript.bar) {
+        ml.transcriptBarRect = QRectF(contentX, y, contentW, fmTime.height() + 8);
+        y += ml.transcriptBarRect.height();
     }
 
     // Poll card.

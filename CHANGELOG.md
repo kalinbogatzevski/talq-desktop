@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.3.0 "Human Rights Day" — BETA (2026-12-10)
+
+Voice messages you can read, and Forward that always delivers the file.
+
+### New
+* **Transcribe voice messages.** Where your Nextcloud server offers speech-to-text (in its AI settings), a
+  **Transcribe** line under each voice message turns it into text inside the bubble, which you can select and
+  copy. While it works you can cancel it; the transcript can be hidden and shown again, and the message's
+  right-click menu has Transcribe, Copy transcript, Hide and Show. The audio goes only to your own server, which
+  passes it to the speech-to-text service your administrator set up, and the transcript is kept there for your
+  account. Where the server offers none, nothing changes. Not offered in conversations on another server.
+* **Transcribe again, in the language you choose.** A finished transcript offers **Transcribe again** with a
+  choice of language: Automatic (the server's own detection), the languages you picked last, or any language the
+  server offers. The choice is kept for that conversation, so short clips that automatic detection mistakes for
+  another language come out right.
+
+### Fixed
+* **Forward always delivers files.** Forwarding a file someone else sent you was refused by the server, and the
+  other conversation got only a line such as "[File: video.mp4]". When the server will not share the file on,
+  TalQ now downloads it and sends it into the other conversation as your own copy, caption included. If that
+  fails, it says so.
+* **The selection bar is visible.** When you select messages, the bar with Forward, Copy and Delete takes the
+  message box's place at its full height, on its own surface with a line above it; before, it had no surface
+  of its own and was easy to miss at the bottom of the window.
+* **Right-click on selected messages opens their actions**: Forward, Copy, Delete (your own messages) and
+  Cancel selection. Before, a right-click did nothing while messages were selected.
+
 ## v1.2.2 "St Anna" — STABLE (2026-12-10)
 
 A clearer topic bar and fewer broken pictures in screen shares.

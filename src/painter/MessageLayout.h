@@ -53,6 +53,7 @@ struct MessageLayout
     bool isOwn = false;
     bool isGrouped = false;
     bool isSystem = false;
+    bool isVoiceMessage = false;
     bool showDateSep = false;
 
     // ── Text data (copied from model for painting) ──
@@ -81,8 +82,9 @@ struct MessageLayout
     bool hasFile = false;
     int fileId = 0;
     QString fileName;
-    // Path in the user's Files, so a forward can re-share the attachment.
+    // Path and permissions in the reader's Files, used to choose the forward path.
     QString filePath;
+    int filePermissions = 0;
     // Emoji the CURRENT user has reacted with, so their own pills can be
     // marked. Without it a pill cannot say whether you are in the count.
     QStringList reactionsSelf;
@@ -133,6 +135,7 @@ struct MessageLayout
 
     // File attachment area
     QRectF fileRect;        // image preview or file pill rect
+    QRectF transcriptBarRect;   // a voice message's Transcribe control (null: none)
 
     // Edge-to-edge image: a pure-image message (no caption / reply / reactions)
     // where the image IS the bubble — drawn flush to the bubble edges, rounded

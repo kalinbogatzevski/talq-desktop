@@ -378,6 +378,8 @@ Message Message::fromJson(const QJsonObject &json)
                 m.fileSize = param["size"].toInteger();
                 m.fileLink = param["link"].toString();
                 m.filePath = param["path"].toString();
+                m.filePermissions = param["permissions"].isString()
+                    ? param["permissions"].toString().toInt() : param["permissions"].toInt();
                 m.fileId = param["id"].toString().toInt();
                 m.fileHideDownload =
                     param["hide-download"].toString() == QLatin1String("yes");

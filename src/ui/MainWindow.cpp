@@ -114,6 +114,7 @@
 #include <QFontMetrics>
 #include <QHideEvent>
 #include <QListWidget>
+#include <QLineEdit>
 #include <QUrl>
 #include <QTextBrowser>
 #include <QTextDocument>
@@ -198,12 +199,15 @@ void MainWindow::forwardOneMessage(const QVariantMap &msg, const QString &target
 {
     if (targetToken.isEmpty()) return;
 
-    // An attachment is forwarded by re-sharing the file, not by sending its
-    // name as text: forwarding used to send "[File: name]" and the recipient
-    // got nothing they could open.
+    // An attachment needs a real file message in the target room. The model
+    // re-shares only when the reader may share; otherwise it downloads and
+    // uploads a new copy with the original caption.
     const QString fwdPath = msg.value("filePath").toString();
-    if (msg.value("hasFile").toBool() && !fwdPath.isEmpty()) {
-        m_messages->shareExistingFile(fwdPath, targetToken);
+    if (msg.value("hasFile").toBool()) {
+        m_messages->forwardAttachment(msg.value("fileId").toInt(), fwdPath,
+            msg.value("fileName").toString(),
+            m_messages->fileCaptionFor(msg.value("messageId").toInt()),
+            msg.value("filePermissions").toInt(), targetToken);
         return;
     }
 
@@ -224,6 +228,93 @@ void MainWindow::forwardOneMessage(const QVariantMap &msg, const QString &target
     }
     if (!body.isEmpty())
         m_messages->sendMessageToToken(targetToken, body);
+}
+
+void MainWindow::addTranscriptLanguageActions(QMenu *menu, const QString &token, int messageId,
+                                              int fileId, bool again)
+{
+    if (!menu || !m_chatPainter) return;
+    VoiceTranscriptService *service = m_chatPainter->transcripts();
+    const QString current = service->languageFor(token);
+    auto *group = new QActionGroup(menu);
+    // The current choice is ticked. Names come from the server: a "&" would be
+    // taken for a shortcut marker.
+    const auto add = [&](const QString &name, const QString &value) {
+        QAction *a = menu->addAction(QString(name).replace(QLatin1Char('&'), QStringLiteral("&&")));
+        a->setCheckable(true);
+        a->setChecked(value == current);
+        group->addAction(a);
+        connect(a, &QAction::triggered, service, [service, token, messageId, fileId, again, value]() {
+            service->setLanguage(token, value);
+            service->start(token, messageId, fileId, again);
+        });
+    };
+    add(tr("Automatic"), QString());
+    QStringList listed;
+    for (const QString &value : service->recentLanguages()) {
+        add(service->languageName(value), value);
+        listed.append(value);
+    }
+    // This conversation's choice, when other conversations have pushed it out of
+    // the two recent ones.
+    if (!current.isEmpty() && !listed.contains(current))
+        add(service->languageName(current), current);
+    menu->addSeparator();
+    menu->addAction(tr("Other languages\u2026"), this, [this, token, messageId, fileId, again]() {
+        pickTranscriptLanguage(token, messageId, fileId, again);
+    });
+}
+
+// Every language the server's speech-to-text offers, searchable by name or code.
+void MainWindow::pickTranscriptLanguage(const QString &token, int messageId, int fileId, bool again)
+{
+    if (!m_chatPainter) return;
+    VoiceTranscriptService *service = m_chatPainter->transcripts();
+    const QString current = service->languageFor(token);
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Transcription language"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *search = new QLineEdit(&dialog);
+    search->setPlaceholderText(tr("Search languages"));
+    search->setClearButtonEnabled(true);
+    layout->addWidget(search);
+    auto *list = new QListWidget(&dialog);
+    for (const auto &language : service->availableLanguages()) {
+        auto *item = new QListWidgetItem(language.name == language.value
+            ? language.name : QStringLiteral("%1 (%2)").arg(language.name, language.value), list);
+        item->setData(Qt::UserRole, language.value);
+        if (language.value == current)
+            list->setCurrentItem(item);
+    }
+    // The search field has the focus, so Enter there presses OK: a visible item
+    // must always be current, or OK would close the dialog with nothing picked.
+    if (!list->currentItem() && list->count() > 0)
+        list->setCurrentRow(0);
+    layout->addWidget(list);
+    connect(search, &QLineEdit::textChanged, list, [list](const QString &query) {
+        for (int i = 0; i < list->count(); ++i)
+            list->item(i)->setHidden(!list->item(i)->text().contains(query.trimmed(), Qt::CaseInsensitive));
+        if (!list->currentItem() || list->currentItem()->isHidden()) {
+            for (int i = 0; i < list->count(); ++i) {
+                if (!list->item(i)->isHidden()) {
+                    list->setCurrentRow(i);
+                    break;
+                }
+            }
+        }
+    });
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(list, &QListWidget::itemActivated, &dialog, &QDialog::accept);
+    search->setFocus();
+    if (dialog.exec() != QDialog::Accepted) return;
+    const QListWidgetItem *picked = list->currentItem();
+    if (!picked || picked->isHidden()) return;
+    const QString value = picked->data(Qt::UserRole).toString();
+    service->setLanguage(token, value);
+    service->start(token, messageId, fileId, again);
 }
 
 // Put `messageId` on screen, fetching the history around it first when it is
@@ -1955,7 +2046,9 @@ void MainWindow::buildChatPage()
 
     m_selectionBar = new SelectionBarWidget(chatCol);
     m_selectionBar->hide();
-    chatLayout->addWidget(m_selectionBar);
+    // In the composer's slot, which it takes while the composer is hidden
+    // (selectionModeChanged below), at the composer's height then.
+    chatLayout->insertWidget(chatLayout->indexOf(m_composer), m_selectionBar);
 
     // Talking in an archived chat takes it out of the archive: archiving hides a chat from every
     // normal view, and a conversation the user is writing in must not be hidden from them.
@@ -2172,6 +2265,11 @@ void MainWindow::buildChatPage()
     // Selection mode
     connect(m_chatPainter, &ChatPainter::selectionModeChanged, this, [this](bool active) {
         if (active) {
+            // The bar takes the composer's full height, so the chat above it does
+            // not move and the bar is never a thin strip.
+            const int composerH = m_composer->isVisible() ? m_composer->height()
+                                                          : m_composer->sizeHint().height();
+            m_selectionBar->setMinimumHeight(qMax(composerH, m_selectionBar->sizeHint().height()));
             m_composer->hide();
             m_selectionBar->show();
             m_chatPainter->setFocus();
@@ -2180,6 +2278,31 @@ void MainWindow::buildChatPage()
             if (m_chatMode)
                 m_composer->show();
         }
+    });
+    connect(m_chatPainter, &ChatPainter::selectionContextMenuRequested, this,
+            [this](const QPoint &globalPos) {
+        const int count = m_chatPainter->selectedMessages().size();
+        if (!count) return;
+        auto *menu = new QMenu(this);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        menu->addAction(tr("Forward %n message(s)", nullptr, count), m_selectionBar,
+                        &SelectionBarWidget::forwardClicked);
+        menu->addAction(tr("Copy"), m_selectionBar, &SelectionBarWidget::copyClicked);
+        if (m_chatPainter->allSelectedOwn())
+            menu->addAction(tr("Delete"), m_selectionBar, &SelectionBarWidget::deleteClicked);
+        menu->addSeparator();
+        menu->addAction(tr("Cancel selection"), m_selectionBar, &SelectionBarWidget::cancelClicked);
+        menu->popup(globalPos);
+    });
+
+    // "Transcribe again" under a voice message: which language first.
+    connect(m_chatPainter, &ChatPainter::transcribeAgainRequested, this,
+            [this](int msgId, int fileId, const QPoint &globalPos) {
+        if (!m_messages) return;
+        auto *menu = new QMenu(this);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        addTranscriptLanguageActions(menu, m_messages->conversationToken(), msgId, fileId, true);
+        menu->popup(globalPos);
     });
 
     connect(m_chatPainter, &ChatPainter::selectionChanged, this, [this](int count) {
@@ -2395,6 +2518,46 @@ void MainWindow::buildChatPage()
             menu->addAction(tr("\u2601\uFE0F  Open in Nextcloud"), this, [this, fileId]() {
                 QDesktopServices::openUrl(QUrl(m_api->serverUrl() + "/f/" + QString::number(fileId)));
             });
+        }
+
+        // Transcribe (voice messages only, when the server offers speech-to-text;
+        // ChatPainter decided that). The painted control under the card does the
+        // same; this is the route a keyboard or a screen-reader user has.
+        if (msg.value("transcriptEligible").toBool()) {
+            auto *service = m_chatPainter->transcripts();
+            const QString token = m_messages->conversationToken();
+            const QString id = talq::transcript::customId(token, msgId);
+            const auto view = service->lookup(id);
+            const bool again = view.state == VoiceTranscriptService::State::Done
+                || (view.state == VoiceTranscriptService::State::Failed && view.hasResult);
+            if (view.state == VoiceTranscriptService::State::Working) {
+                menu->addAction(tr("Cancel transcription"), service, [service, id]() {
+                    service->cancel(id);
+                });
+            } else {
+                menu->addAction(again ? tr("Transcribe again")
+                    : view.state == VoiceTranscriptService::State::Failed ? tr("Retry")
+                    : tr("Transcribe voice message"),
+                    service, [service, token, msgId, fileId, again]() {
+                        service->start(token, msgId, fileId, again);
+                    });
+                if (!service->availableLanguages().isEmpty())
+                    addTranscriptLanguageActions(menu->addMenu(tr("Transcription language")),
+                                                 token, msgId, fileId, again);
+            }
+            if (view.state == VoiceTranscriptService::State::Done) {
+                const bool collapsed = view.collapsed;
+                menu->addAction(collapsed ? tr("Show transcript") : tr("Hide transcript"),
+                    service, [service, id, collapsed]() { service->setCollapsed(id, !collapsed); });
+            }
+            if (!view.text.isEmpty()) {
+                const QString transcript = view.text;
+                menu->addAction(tr("Copy transcript"), this, [this, transcript]() {
+                    QGuiApplication::clipboard()->setText(transcript);
+                    showToast(tr("Transcript copied"));
+                });
+            }
+            menu->addSeparator();
         }
 
         // Standard actions
@@ -2925,6 +3088,11 @@ void MainWindow::buildChatPage()
     // as AuthManager dropping the capability set and server config on logout.
     connect(m_auth, &AuthManager::loggedInChanged, this, [this]() {
         if (m_auth && !m_auth->isLoggedIn()) {
+            // Transcripts were fetched as this account: every flow and the cache go.
+            if (m_chatPainter) {
+                m_chatPainter->transcripts()->clear();
+                m_chatPainter->setFederatedRoom(false);
+            }
             m_composerDrafts.clear();
             m_scheduledReplyQuotes.clear();   // another account's message text and author name
             if (m_composer) m_composer->clearText();
@@ -2966,6 +3134,8 @@ void MainWindow::buildChatPage()
 
     // Update NC/Talk version labels when server info arrives (async after login)
     connect(m_auth, &AuthManager::serverInfoChanged, this, [this]() {
+        if (m_chatPainter && m_auth->isLoggedIn())
+            m_chatPainter->transcripts()->refreshAvailability(true);
         if (m_welcomeNcLabel) {
             QString ncVer = m_auth->nextcloudVersion();
             m_welcomeNcLabel->setText(ncVer.isEmpty() ? QStringLiteral("Nextcloud")
@@ -3790,6 +3960,14 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
     }
 
     m_activeConvToken = token;
+    // Transcribe: no control in a federated room (the file is on another server),
+    // and the server's offer is checked at most once every 10 minutes from here.
+    {
+        Conversation room;
+        m_chatPainter->setFederatedRoom(
+            m_conversations->conversationForToken(token, &room) && room.isFederated);
+        m_chatPainter->transcripts()->refreshAvailability(false);
+    }
 
     // The call window and the main (chat/roster) window are independent —
     // navigating conversations here must NEVER move, dock, or otherwise

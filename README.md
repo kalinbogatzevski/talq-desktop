@@ -390,6 +390,8 @@ the Nextcloud server you configure (your data, your server) and checks GitHub
 for new versions. Everything else stays on your machine. See
 [`PRIVACY.md`](PRIVACY.md).
 
+Transcribe sends the voice message to your Nextcloud server, which passes it to the speech-to-text service your administrator set up. The app sends the audio nowhere else. The transcript is stored on your server for your account only.
+
 ## License
 
 TalQ is licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE).

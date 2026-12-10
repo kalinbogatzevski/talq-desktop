@@ -69,6 +69,7 @@ public:
         ThreadIdRole,
         FileNameRole,
         FilePathRole,
+        FilePermissionsRole,
         FileMimeRole,
         FileSizeRole,
         FileLinkRole,
@@ -306,6 +307,9 @@ public:
     // forwarding a file actually is; before this, a forwarded image arrived
     // as the literal text "[File: name]".
     Q_INVOKABLE void shareExistingFile(const QString &path, const QString &targetToken);
+    void forwardAttachment(int fileId, const QString &path, const QString &fileName,
+                           const QString &caption, int permissions, const QString &targetToken);
+    QString fileCaptionFor(int messageId) const;
     // The server moved the read marker to a post we made in room `token`, in topic `bucket`
     // (0 = General); `before` is where it was when the post was sent, and `postId` the post's
     // id (0 when the answer does not give it). The room list's marker replaces `before` when it

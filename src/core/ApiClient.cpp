@@ -461,6 +461,9 @@ void ApiClient::onEntryReply(QNetworkReply *reply, int entry)
     if (!m_route.hasDoors() || !reply)
         return;
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    // A file-access 401 (kFileAccess401Attribute) says nothing about the password.
+    if (status == 401 && reply->request().attribute(talq::entry::kFileAccess401Attribute).toBool())
+        return;
     const talq::entry::Reading r = talq::entry::readReply(replyKindOf(reply), status, entry > 0, true);
     const QNetworkRequest req = reply->request();
     const bool userCheck = req.hasRawHeader("Authorization") && req.attribute(talq::entry::kUserCheckAttribute).toBool();
@@ -2295,6 +2298,42 @@ void ApiClient::fetchTaskResult(int taskId, Callback callback)
 {
     // NOT under apps/spreed - this is a core Nextcloud endpoint.
     get(QStringLiteral("taskprocessing/task/") + QString::number(taskId), callback);
+}
+
+void ApiClient::fetchTaskTypes(Callback callback)
+{
+    get(QStringLiteral("taskprocessing/tasktypes"), callback);
+}
+
+void ApiClient::findTasksByCustomId(const QString &appId, const QString &customId, Callback callback)
+{
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("customId"), customId);
+    get(QStringLiteral("taskprocessing/tasks/app/") + appId, query, callback);
+}
+
+void ApiClient::scheduleSpeechToText(qint64 fileId, const QString &appId,
+                                     const QString &customId, const QString &language,
+                                     Callback callback)
+{
+    QJsonObject input{{QStringLiteral("input"), QJsonValue(fileId)}};
+    if (!language.isEmpty()) input.insert(QStringLiteral("language"), language);
+    const QJsonObject body{{QStringLiteral("type"), QStringLiteral("core:audio2text")},
+                           {QStringLiteral("appId"), appId},
+                           {QStringLiteral("customId"), customId},
+                           {QStringLiteral("input"), input}};
+    QNetworkRequest req = makeRequest(QStringLiteral("taskprocessing/schedule"));
+    req.setAttribute(talq::entry::kFileAccess401Attribute, true);
+    auto *reply = m_nam.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_pendingReplies.append(reply);
+    // No resend: post()'s replay after a transport error would make a second task.
+    handleReply(reply, callback, {});
+}
+
+void ApiClient::cancelTask(int taskId, Callback callback)
+{
+    post(QStringLiteral("taskprocessing/tasks/") + QString::number(taskId)
+         + QStringLiteral("/cancel"), callback);
 }
 
 static QString breakoutPath(const QString &token, const QString &suffix = QString())

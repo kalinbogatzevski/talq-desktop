@@ -37,6 +37,7 @@ public:
     Q_ENUM(Type)
 
     QString token;
+    bool isFederated = false;
     QString displayName;
     int type = 0;
     int unreadMessages = 0;

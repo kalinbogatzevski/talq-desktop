@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.2.2 LANGUAGES CXX)
+project(talq VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -92,6 +92,7 @@ qt_add_executable(talq
     src/core/ShiftStatusService.cpp
     src/core/LinkPreviewService.cpp
     src/core/ReactionWhoService.cpp
+    src/core/VoiceTranscriptService.cpp
     src/core/FolderStore.cpp
     src/core/FolderSyncController.cpp
     src/core/FolderSyncMeta.cpp
@@ -457,6 +458,12 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # 0.82.x "Andreevden" did. Sources (BNR English, old-news.bnr.bg/en/post/): 101201876
 # (bulgarian-orthodox-church-honors-conception-of-most-holy-theotokos-by-saint-anna) and 101748118
 # (christians-in-bulgaria-mark-day-of-st-anne-patron-of-motherhood).
+#
+# 1.3.x IS "Human Rights Day" -- 10 December, the day in 1948 when the United Nations General
+# Assembly, meeting in Paris, adopted the Universal Declaration of Human Rights; since 1950 the
+# United Nations keeps the date as Human Rights Day. Picked for the day the line was released,
+# 2026-12-10, while Kalin had left the release to run on its own; his to rename. Odd minor: beta.
+# Source: un.org/en/observances/human-rights-day.
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -465,7 +472,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"St Anna\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Human Rights Day\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

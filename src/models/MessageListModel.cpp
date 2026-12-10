@@ -30,6 +30,7 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QTemporaryFile>
 #include <QFileInfo>
 #include <QUrl>
 #include <QTimer>
@@ -321,6 +322,8 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
             return m.fileName;
         case FilePathRole:
             return m.filePath;
+        case FilePermissionsRole:
+            return m.filePermissions;
         case FileMimeRole:
             return m.fileMimetype;
         case FileSizeRole:
@@ -380,6 +383,7 @@ QHash<int, QByteArray> MessageListModel::roleNames() const
         {ThreadIdRole,      "msgThreadId"},
         {FileNameRole,      "fileName"},
         {FilePathRole,      "filePath"},
+        {FilePermissionsRole, "filePermissions"},
         {FileMimeRole,      "fileMime"},
         {FileSizeRole,      "fileSize"},
         {FileLinkRole,      "fileLink"},
@@ -3747,6 +3751,156 @@ QString MessageListModel::forwardBodyFor(int messageId) const
 
     return QString::fromStdString(
         talq::forwardBody(body.toStdString(), {}, author.toStdString()));
+}
+
+// The caption of a file message, as the server's own text: Talk sends "{file}" for a
+// file alone and the caption itself for a file with one. Mentions go back to the
+// form they were typed in (as rawBodyFor does), so the copy names the same people.
+QString MessageListModel::fileCaptionFor(int messageId) const
+{
+    for (const Message &m : m_messages) {
+        if (m.id != messageId || m.fileId <= 0) continue;
+        QString caption = m.rawJson.value(QStringLiteral("message")).toString();
+        const QJsonObject params = m.rawJson.value(QStringLiteral("messageParameters")).toObject();
+        for (auto it = params.begin(); it != params.end(); ++it) {
+            const QJsonObject param = it.value().toObject();
+            if (param.value(QStringLiteral("type")).toString() == QLatin1String("file"))
+                caption.remove(QStringLiteral("{") + it.key() + QLatin1Char('}'));
+        }
+        caption = caption.trimmed();
+        if (caption.isEmpty()) return {};
+        std::vector<talq::MentionParam> mentions;
+        std::vector<std::string> otherKeys;
+        splitMessageParameters(m.rawJson, &mentions, &otherKeys);
+        return QString::fromStdString(
+            talq::forwardBody(caption.toStdString(), mentions, std::string())).trimmed();
+    }
+    return {};
+}
+
+void MessageListModel::forwardAttachment(int fileId, const QString &path, const QString &fileName,
+                                         const QString &caption, int permissions,
+                                         const QString &targetToken)
+{
+    if (targetToken.isEmpty()) return;
+    if (fileId <= 0) {
+        emit errorOccurred(tr("Could not forward the attachment."));
+        return;
+    }
+    const QPointer<MessageListModel> guard(this);
+    auto downloadAndUpload = [this, guard, fileId, fileName, caption, targetToken]() {
+        if (!guard) return;
+        withDavPath(fileId, [this, guard, fileName, caption, targetToken](const QString &davPath) {
+            if (!guard) return;
+            if (davPath.isEmpty()) {
+                emit errorOccurred(tr("Could not forward the attachment."));
+                return;
+            }
+            const QString url = QStringLiteral("/remote.php/dav/files/") + m_api->davUser()
+                + QLatin1Char('/') + ApiClient::encodeDavPath(davPath);
+            auto *reply = m_api->getAbsoluteUrl(url, 30'000);
+            // A download in flight holds a planned return to the server's own address,
+            // as fetchDavFile's does (#185). Every way out of here deletes the reply.
+            ++m_downloadsInFlight;
+            emit downloadsInFlightChanged();
+            connect(reply, &QObject::destroyed, this, [this]() {
+                --m_downloadsInFlight;
+                emit downloadsInFlightChanged();
+            });
+            // An upload copy of TalQ's own (TempFileLogic.h): the startup sweep takes
+            // it when an upload fails, the share removes it when it succeeds (owned).
+            auto temp = std::make_shared<QTemporaryFile>(QDir::tempPath() + QLatin1Char('/')
+                + QString::fromStdString(talq::uploadCopyName("XXXXXX", fileName.toStdString())));
+            if (!temp->open()) {
+                reply->abort();
+                reply->deleteLater();
+                emit errorOccurred(tr("Could not forward the attachment."));
+                return;
+            }
+            temp->setAutoRemove(false);
+            const QString tempPath = temp->fileName();
+            auto writeFailed = std::make_shared<bool>(false);
+            connect(reply, &QNetworkReply::readyRead, this, [reply, temp, writeFailed]() {
+                if (*writeFailed) return;
+                const QByteArray bytes = reply->readAll();
+                if (temp->write(bytes) != bytes.size()) {
+                    *writeFailed = true;
+                    reply->abort();
+                }
+            });
+            connect(reply, &QNetworkReply::finished, this,
+                    [this, reply, temp, tempPath, writeFailed, fileName, caption, targetToken]() {
+                reply->deleteLater();
+                const QByteArray tail = reply->readAll();
+                const bool ok = reply->error() == QNetworkReply::NoError && !*writeFailed
+                    && temp->write(tail) == tail.size() && temp->flush();
+                temp->close();
+                if (!ok) {
+                    QFile::remove(tempPath);
+                    emit errorOccurred(tr("Could not forward the attachment."));
+                    return;
+                }
+                FileSend fs;
+                fs.path = tempPath;
+                fs.name = fileName;
+                fs.token = targetToken;
+                fs.owned = true;
+                fs.share.caption = caption;
+                enqueueFileSends({fs});
+            });
+        });
+    };
+
+    if (!(permissions & 16) || path.isEmpty()) {
+        downloadAndUpload();
+        return;
+    }
+    const QString referenceId = talq::clientref::make();
+    QJsonObject body{{QStringLiteral("shareType"), 10},
+                     {QStringLiteral("shareWith"), targetToken},
+                     {QStringLiteral("path"), path},
+                     {QStringLiteral("permissions"), 1},
+                     {QStringLiteral("referenceId"), referenceId}};
+    QJsonObject meta{{QStringLiteral("referenceId"), referenceId}};
+    if (!caption.isEmpty()) meta.insert(QStringLiteral("caption"), caption);
+    body.insert(QStringLiteral("talkMetaData"),
+                QString::fromUtf8(QJsonDocument(meta).toJson(QJsonDocument::Compact)));
+    int newestBefore = 0;
+    if (m_conversations) {
+        Conversation room;
+        if (m_conversations->conversationForToken(targetToken, &room))
+            newestBefore = room.lastMessageId;
+    }
+    if (m_token == targetToken) newestBefore = qMax(newestBefore, newestRealId());
+    int markerBefore = 0;
+    const quint64 ticket = beginOwnPost(targetToken, &markerBefore);
+    m_api->post(QStringLiteral("apps/files_sharing/api/v1/shares"), body,
+        [this, guard, targetToken, markerBefore, ticket, downloadAndUpload,
+         referenceId, path, newestBefore](bool ok, const QJsonObject &, int status) {
+            if (!guard) return;
+            ownPostDone(targetToken, ticket);
+            if (ok) {
+                if (m_token == targetToken) refreshLatest();
+                holdBackAfterOwnPost(targetToken, 0, markerBefore);
+            } else if (status == 403) {
+                // A 403 can also follow a share the server already posted. Read
+                // without moving the read marker before making a second file.
+                m_api->fetchLatestMessages(targetToken, 100,
+                    [this, guard, targetToken, markerBefore, downloadAndUpload,
+                     referenceId, path, newestBefore](bool readOk, const QJsonArray &page, int) {
+                        if (!guard) return;
+                        if (readOk && talq::multifile::sharePostedInPage(
+                                page, referenceId, 0, path, newestBefore)) {
+                            if (m_token == targetToken) refreshLatest();
+                            holdBackAfterOwnPost(targetToken, 0, markerBefore);
+                        } else {
+                            downloadAndUpload();
+                        }
+                    });
+            } else {
+                emit errorOccurred(tr("Could not forward the attachment."));
+            }
+        });
 }
 
 // Forward an existing attachment by re-sharing its path into another
