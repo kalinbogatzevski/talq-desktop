@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.2.2 "St Anna" — STABLE (2026-12-10)
+
+A clearer topic bar and fewer broken pictures in screen shares.
+
+### Improved
+* **The General chip shows what is unread in it.** In a conversation with topics, a new message that is in
+  no topic showed only as the number on the conversation in the list: nothing on the topic bar said where it
+  was. The first chip now shows that count, the way each topic's chip does: messages from others since you
+  last read General, never your own, and none while General is the view on screen.
+* **"All messages" is now "General".** The chip shows only the messages that are in no topic, not every
+  message of the conversation; it now has the name TalQ for Android gives the same view.
+* **Screen shares you receive ask for lost pieces again.** When a little of a shared screen was lost on the
+  way, the damaged part stayed on screen until the next full picture. TalQ now asks for the lost pieces at
+  once, as it already did for camera video.
+* **A stable release shows its plain version.** The window title, Settings and the sign-in page show "1.2.2";
+  the date and time of the build now appear only on test builds.
+
 ## v1.2.1 "St Anna" — STABLE (2026-12-10)
 
 One fix: video that went choppy when you turned your camera on during a call.

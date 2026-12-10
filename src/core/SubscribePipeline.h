@@ -88,6 +88,10 @@ private:
     GstElement *m_videoConvert = nullptr;  // decodebin pad-added links here
     GstElement *m_videoDecode = nullptr;   // decodebin; PLI on its sink pad
     QTimer *m_pliTimer = nullptr;
+    // 1.2.2 -- receive totals of the screen stream, logged every 10 s as [SCREENRX] (logRxStats).
+    QTimer *m_rxStatsTimer = nullptr;
+    quint64 m_rxPrevPushed = 0, m_rxPrevLost = 0, m_rxPrevRtx = 0, m_rxPrevRtxOk = 0;
+    void logRxStats();
     bool m_audioChainCreated = false;
     QString m_videoCodec;    // "VP8", "H264"
     QString m_videoDecoder;  // "NVDEC", "DXVA", "Software"

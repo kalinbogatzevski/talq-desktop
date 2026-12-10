@@ -129,6 +129,22 @@ bool SubscribePipeline::start(const QString &stunServer, const QList<TurnServer>
 
     gst_bin_add(GST_BIN(m_pipeline), m_webrtcbin);
 
+    // 1.2.2 -- ask for lost packets again. webrtcbin keeps rtcp-fb "nack" in its answer only when
+    // the transceiver's do-nack is TRUE, and copies that same flag into its jitterbuffer's
+    // do-retransmission (gstwebrtcbin.c 1.28, the answer's caps and on_rtpbin_new_jitterbuffer).
+    // Nothing set it here, so this receiver never re-requested a lost packet: the answer carried
+    // only "nack pli", and a screen share that lost one packet showed the damage until the next
+    // keyframe (field, 2026-12-10). The camera subscriber's webrtcsrc sets do-nack on every
+    // transceiver. RTX stays stripped from the offer (stripReceiveRtxFec), so a resend can only come
+    // as the original packet; whether the SFU answers this receiver's NACKs that way was not
+    // checked in a call when this was written: the [SCREENRX] line below (rtx= asked, rtxOk= came in
+    // time) shows it.
+    g_signal_connect(m_webrtcbin, "on-new-transceiver",
+                     G_CALLBACK(+[](GstElement *, GObject *trans, gpointer) {
+                         g_object_set(trans, "do-nack", TRUE, nullptr);
+                         qInfo() << "SubscribePipeline: transceiver do-nack=true (lost packets are re-requested)";
+                     }), this);
+
     // No negotiation-needed (we don't create offers)
     g_signal_connect(m_webrtcbin, "on-ice-candidate",
                      G_CALLBACK(onIceCandidate), this);
@@ -218,6 +234,7 @@ void SubscribePipeline::cleanup()
         m_busWatchId = 0;
     }
     if (m_pliTimer) { m_pliTimer->stop(); delete m_pliTimer; m_pliTimer = nullptr; }
+    if (m_rxStatsTimer) { m_rxStatsTimer->stop(); delete m_rxStatsTimer; m_rxStatsTimer = nullptr; }
     if (m_videoAppsink)
         g_signal_handlers_disconnect_by_data(m_videoAppsink, this);
     if (m_webrtcbin)
@@ -651,7 +668,70 @@ void SubscribePipeline::createVideoChain(GstPad *pad, const gchar *encoding)
         self->m_pliTimer->setInterval(5000);
         QObject::connect(self->m_pliTimer, &QTimer::timeout, self, sendPLI);
         self->m_pliTimer->start();
+        if (!self->m_rxStatsTimer) {
+            self->m_rxStatsTimer = new QTimer(self);
+            self->m_rxStatsTimer->setInterval(10000);
+            QObject::connect(self->m_rxStatsTimer, &QTimer::timeout, self,
+                             &SubscribePipeline::logRxStats);
+            self->m_rxStatsTimer->start();
+        }
     }, Qt::QueuedConnection);
+}
+
+// [SCREENRX] every 10 s: the screen stream's rtpjitterbuffer totals (webrtcbin does not name it,
+// so it is found by factory name), as deltas since the last line: packets pushed on, packets it
+// gave up on as lost, retransmissions it requested and the ones that arrived in time.
+void SubscribePipeline::logRxStats()
+{
+    if (!m_webrtcbin || !GST_IS_BIN(m_webrtcbin)) return;
+    quint64 pushed = 0, lost = 0, rtx = 0, rtxOk = 0;
+    bool found = false;
+    GstIterator *it = gst_bin_iterate_recurse(GST_BIN(m_webrtcbin));
+    if (!it) return;
+    GValue v = G_VALUE_INIT;
+    bool done = false;
+    while (!done) {
+        switch (gst_iterator_next(it, &v)) {
+        case GST_ITERATOR_OK: {
+            GstElement *el = GST_ELEMENT(g_value_get_object(&v));
+            GstElementFactory *f = el ? gst_element_get_factory(el) : nullptr;
+            if (f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)),
+                               "rtpjitterbuffer") == 0) {
+                GstStructure *st = nullptr;
+                g_object_get(el, "stats", &st, nullptr);
+                if (st) {
+                    guint64 p = 0, l = 0, r = 0, ok = 0;
+                    gst_structure_get_uint64(st, "num-pushed", &p);
+                    gst_structure_get_uint64(st, "num-lost", &l);
+                    gst_structure_get_uint64(st, "rtx-count", &r);
+                    gst_structure_get_uint64(st, "rtx-success-count", &ok);
+                    gst_structure_free(st);
+                    pushed += p; lost += l; rtx += r; rtxOk += ok;
+                    found = true;
+                }
+            }
+            g_value_reset(&v);
+            break;
+        }
+        case GST_ITERATOR_RESYNC:
+            gst_iterator_resync(it);
+            pushed = lost = rtx = rtxOk = 0;
+            found = false;
+            break;
+        default:
+            done = true;
+            break;
+        }
+    }
+    g_value_unset(&v);
+    gst_iterator_free(it);
+    if (!found) return;
+    auto d = [](quint64 now, quint64 &prev) { const quint64 x = now - qMin(now, prev); prev = now; return x; };
+    const quint64 dPushed = d(pushed, m_rxPrevPushed), dLost = d(lost, m_rxPrevLost);
+    const quint64 dRtx = d(rtx, m_rxPrevRtx), dRtxOk = d(rtxOk, m_rxPrevRtxOk);
+    qInfo().nospace() << "[SCREENRX] peer=" << m_remoteSessionId.left(12) << " pushed=" << pushed
+                      << "(+" << dPushed << ") lost=" << lost << "(+" << dLost << ") rtx=" << rtx
+                      << "(+" << dRtx << ") rtxOk=" << rtxOk << "(+" << dRtxOk << ")";
 }
 
 void SubscribePipeline::requestKeyframe()

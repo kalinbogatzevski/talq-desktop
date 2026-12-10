@@ -461,9 +461,20 @@ void TopicTabBar::rebuild()
         return;
     }
 
-    // "All messages" chip first.
-    auto *all = makeChip(QStringLiteral("\u2605  ") + tr("All messages"),
-                         0, 0, m_selectedThreadId == 0);
+    // "General" chip first: the messages that are in no topic. It is not every message of the
+    // room (a topic's messages show only under the topic's own chip), so it carries the name TalQ
+    // for Android gives the same view.
+    // Its unread count is the model's General row (threadId 0), counted like a topic's.
+    int generalUnread = 0;
+    for (int i = 0; i < topicCount; ++i) {
+        const QModelIndex idx = m_model->index(i);
+        if (idx.data(ThreadListModel::IsAllMessagesRole).toBool()) {
+            generalUnread = idx.data(ThreadListModel::UnreadCountRole).toInt();
+            break;
+        }
+    }
+    auto *all = makeChip(QStringLiteral("\u2605  ") + tr("General"),
+                         0, generalUnread, m_selectedThreadId == 0);
     if (m_selectedThreadId == 0) m_selectedChip = all;
     m_rowLayout->insertWidget(m_rowLayout->count() - 1, all);
 

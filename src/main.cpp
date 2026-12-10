@@ -742,7 +742,10 @@ int main(int argc, char *argv[])
         }
     }
 
-#ifdef TALQ_BUILD_TS
+    // The build stamp (month, day, time of the build) only where it tells builds of one version
+    // apart: a pre-release or a debug build. A stable release says its plain version, in the window
+    // title, Settings and the sign-in page; "1.2.1-1210-1305" read as a dev build.
+#if defined(TALQ_BUILD_TS) && (defined(TALQ_PRERELEASE) || !defined(NDEBUG))
     app.setApplicationVersion(TALQ_VERSION "-" TALQ_BUILD_TS);
 #else
     app.setApplicationVersion(TALQ_VERSION);

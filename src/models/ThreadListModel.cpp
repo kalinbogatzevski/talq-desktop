@@ -309,7 +309,7 @@ void ThreadListModel::markAllSeen(const QString &token, int upTo)
     if (raised) saveTopicSeen();
     bool counts = false;
     for (int i = 0; i < m_threads.size(); ++i) {
-        if (m_threads[i].threadId > 0 && m_threads[i].unreadCount > 0
+        if (m_threads[i].threadId >= 0 && m_threads[i].unreadCount > 0   // General (0) too
             && m_threads[i].lastMessageId <= upTo) {
             m_threads[i].unreadCount = 0;
             emit dataChanged(index(i), index(i), {UnreadCountRole});
@@ -333,7 +333,7 @@ void ThreadListModel::noteSeen(const QString &token, int bucket, int id)
         m_topicSeen.insert(bucket, id);
         saveTopicSeen();
     }
-    if (bucket == 0) return;   // General has no count of its own
+    // General is bucket 0 and has its own row (threadId 0) with a count since 1.2.2.
     for (int i = 0; i < m_threads.size(); ++i) {
         if (m_threads[i].threadId != bucket) continue;
         if (m_threads[i].unreadCount > 0) {
@@ -823,6 +823,10 @@ void ThreadListModel::scanThreadsFromMessages()
         int windowOldestId = INT_MAX;
         // Someone else's message in General past General's floor at the switch.
         bool generalUnread = false;
+        // General's own count (1.2.2), the way each topic's is counted after the loop: its newest
+        // message (own ones included) and the messages from someone else that count.
+        int generalNewestId = 0;
+        QVector<int> generalOthersIds;
 
         for (const QJsonValue &val : data) {
             const QJsonObject msg = val.toObject();
@@ -847,10 +851,16 @@ void ThreadListModel::scanThreadsFromMessages()
                 // than Talk counts as unread: General looking unread only keeps the room where it
                 // opens, which is the safe side (TopicOpenPolicy.h).
                 const QString type = msg["messageType"].toString();
-                if (m_generalFloorAtOpen > 0 && msgId > m_generalFloorAtOpen
-                    && type != QLatin1String("system") && type != QLatin1String("comment_deleted")
-                    && !(msg["actorType"].toString() == QLatin1String("users")
-                         && msg["actorId"].toString() == me))
+                const bool counts = type != QLatin1String("system")
+                                    && type != QLatin1String("comment_deleted");
+                const bool own = msg["actorType"].toString() == QLatin1String("users")
+                                 && msg["actorId"].toString() == me;
+                if (counts && msgId > 0) {
+                    generalNewestId = qMax(generalNewestId, msgId);
+                    if (!own)
+                        generalOthersIds.append(msgId);
+                }
+                if (m_generalFloorAtOpen > 0 && msgId > m_generalFloorAtOpen && counts && !own)
                     generalUnread = true;
                 continue;
             }
@@ -1055,6 +1065,30 @@ void ThreadListModel::scanThreadsFromMessages()
             allMsg.lastActivity = threads.first().lastActivity;
             allMsg.lastMessage = threads.first().lastMessage;
             allMsg.lastAuthor = threads.first().lastAuthor;
+        }
+        // 1.2.2 -- General's unread count, so its chip says when a message in no topic waits (it
+        // showed none, and such a message went unnoticed beside topics that had counts). Counted as
+        // a topic's: others' messages past General's own read point (topicReadFloor(0), which the
+        // read sync moves through noteSeen(bucket 0)), never our own, none while General is the
+        // view on screen; and while it is on screen and TalQ in front its read point follows the
+        // room's read marker, as the open topic's does above.
+        {
+            const bool generalOpen = m_selectedThreadId == 0;
+            const bool inFront = !qGuiApp
+                || QGuiApplication::applicationState() == Qt::ApplicationActive;
+            const int seenUpTo = qMin(generalNewestId, m_roomLastReadId);
+            if (generalOpen && inFront && !m_seenLowered && seenUpTo > m_topicSeen.value(0, 0)) {
+                m_topicSeen.insert(0, seenUpTo);
+                m_topicSeenDirty = true;
+            }
+            const int floor = topicReadFloor(0);
+            int unread = 0;
+            if (floor >= 0)
+                for (int mid : generalOthersIds)
+                    if (mid > floor) ++unread;
+            allMsg.unreadCount = generalOpen ? 0 : unread;
+            allMsg.unreadCountKnown = floor >= 0;
+            allMsg.lastMessageId = generalNewestId;
         }
         threads.prepend(allMsg);
 
