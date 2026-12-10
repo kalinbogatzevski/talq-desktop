@@ -2,6 +2,7 @@
 #include "core/MediaProxy.h"
 #include "core/TurnList.h"
 #include "core/VideoEncoderUtil.h"
+#include "core/WebrtcbinInputSync.h"
 #include "core/KeyframePolicy.h"
 #include <gst/rtp/rtp.h>
 #include <gst/app/app.h>
@@ -181,6 +182,8 @@ bool ScreenSharePipeline::start(const QString &stunServer, const QList<TurnServe
 
     m_pipeline = gst_pipeline_new(nullptr);
     m_webrtcbin = gst_element_factory_make("webrtcbin", nullptr);
+    // 1.2.1 -- its input clocksync off, as for the camera publisher (see the header).
+    talq::disableWebrtcbinInputClocksync(m_webrtcbin, "ScreenSharePipeline");
 
     if (!m_pipeline || !m_webrtcbin) {
         // m_webrtcbin (if created — created at :162) isn't bin-added until

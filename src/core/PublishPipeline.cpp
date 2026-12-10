@@ -28,6 +28,7 @@
 #include <cstdlib>
 
 #include "core/VideoEncoderUtil.h"
+#include "core/WebrtcbinInputSync.h"
 #include "core/CaptureDsp.h"
 #include "core/EncodeTier.h"
 #include "core/FpsMeter.h"
@@ -295,6 +296,8 @@ bool PublishPipeline::start(const QString &stunServer, const QList<TurnServer> &
     qDebug() << "PublishPipeline::start() — creating webrtcbin...";
     m_webrtcbin = gst_element_factory_make("webrtcbin", nullptr);
     qDebug() << "PublishPipeline::start() — webrtcbin created:" << (void*)m_webrtcbin;
+    // 1.2.1 -- its input clocksyncs off: a camera turned on mid-call sent ~8 fps (see the header).
+    talq::disableWebrtcbinInputClocksync(m_webrtcbin, "PublishPipeline");
 
     if (!m_pipeline || !m_webrtcbin) {
         // m_webrtcbin (if created — created at :221) isn't bin-added until the

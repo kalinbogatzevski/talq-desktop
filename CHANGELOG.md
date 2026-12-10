@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.2.1 "St Anna" — STABLE (2026-12-10)
+
+One fix: video that went choppy when you turned your camera on during a call.
+
+### Fixed
+* **Turning your camera on during a call no longer sends choppy video.** If you joined a call with the camera
+  off and turned it on later, the others got only about 8 frames a second from you for the rest of the call,
+  while a camera that was on from the start ran at 30. The same happened when TalQ restarted your camera by
+  itself during a call. A step in sending held each video packet back until a set time, on the same thread that
+  prepares your camera's frames, so most frames were thrown away before they were sent. TalQ now sends each
+  frame as soon as it is ready: a camera turned on mid-call runs at 30 frames a second, like one that was on
+  from the start. Screen sharing gets the same change, and your microphone's sound now also leaves as soon as
+  it is ready.
+
 ## v1.2.0 "St Anna" — STABLE (2026-12-09)
 
 Promotes the 1.1.x line: TalQ reaches your organisation's server through another entry point when its own address
