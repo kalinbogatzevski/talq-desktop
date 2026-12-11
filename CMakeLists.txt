@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.3.3 LANGUAGES CXX)
+project(talq VERSION 1.3.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,6 +17,7 @@ find_package(Qt6 REQUIRED COMPONENTS
     Svg
     WebSockets
     Widgets
+    GuiPrivate
 )
 
 # Markdown (src/core/MarkdownHtml.cpp): messages are parsed as CommonMark + GFM,
@@ -566,6 +567,7 @@ target_link_directories(talq PRIVATE ${GST_LIBRARY_DIRS})
 target_link_libraries(talq PRIVATE
     Qt6::Core
     Qt6::Gui
+    Qt6::GuiPrivate
     Qt6::Network
     Qt6::OpenGL
     Qt6::Sql

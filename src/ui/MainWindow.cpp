@@ -128,6 +128,7 @@
 #include <QStyle>
 #include <QProgressBar>
 #include <QProcess>
+#include "ui/InterfaceZoom.h"
 #include <QSessionManager>
 
 #ifdef Q_OS_WIN
@@ -647,19 +648,32 @@ MainWindow::MainWindow(
 #endif
 
     // ── Keyboard shortcuts ──
-    auto *zoomIn = new QShortcut(QKeySequence("Ctrl+="), this);
-    connect(zoomIn, &QShortcut::activated, this, [this]() {
-        applyFontScale(qMin(m_fontScale + 0.1, 2.0));
-    });
+    // Zoom: the whole interface, live (talq::zoom), through the same steps as
+    // Settings > Appearance > Interface size. Ctrl+0 also puts back a chat text
+    // size left from the old text-only zoom.
+    const auto setZoom = [this](double z) {
+        talq::zoom::apply(z);
+        talq::zoom::store(z);
+        if (m_settingsDialog)
+            m_settingsDialog->showInterfaceScale(z);
+    };
+    for (const char *keys : {"Ctrl+=", "Ctrl++"}) {
+        auto *zoomIn = new QShortcut(QKeySequence(keys), this);
+        connect(zoomIn, &QShortcut::activated, this, [setZoom]() {
+            setZoom(talq::zoom::step(talq::zoom::stored(), +1));
+        });
+    }
 
     auto *zoomOut = new QShortcut(QKeySequence("Ctrl+-"), this);
-    connect(zoomOut, &QShortcut::activated, this, [this]() {
-        applyFontScale(qMax(m_fontScale - 0.1, 0.7));
+    connect(zoomOut, &QShortcut::activated, this, [setZoom]() {
+        setZoom(talq::zoom::step(talq::zoom::stored(), -1));
     });
 
     auto *zoomReset = new QShortcut(QKeySequence("Ctrl+0"), this);
-    connect(zoomReset, &QShortcut::activated, this, [this]() {
-        applyFontScale(1.0);
+    connect(zoomReset, &QShortcut::activated, this, [this, setZoom]() {
+        setZoom(1.0);
+        if (!qFuzzyCompare(m_fontScale, 1.0))
+            applyFontScale(1.0);
     });
 
     auto *toggleDark = new QShortcut(QKeySequence("Ctrl+D"), this);
@@ -8583,26 +8597,8 @@ void MainWindow::ensureSettingsDialog()
             this, [this](int id) {
                 applyThemeId(static_cast<PainterTheme::Theme>(id));
             });
-    connect(m_settingsDialog, &SettingsDialog::restartRequested, this, [this]() {
-        // Not in a call: a restart would drop it.
-        if (m_callManager->state() != CallManager::Idle) {
-            QMessageBox::information(this, tr("Restart TalQ"),
-                tr("TalQ will use the new size the next time it starts. "
-                   "It does not restart during a call."));
-            return;
-        }
-        if (!QProcess::startDetached(QCoreApplication::applicationFilePath(),
-                                     {QStringLiteral("--restarted")})) {
-            QMessageBox::warning(this, tr("Restart TalQ"),
-                tr("TalQ could not start again. Close it and open it to use the new size."));
-            return;
-        }
-        // As tray Quit: folder sync starts nothing more, and the watchdog makes
-        // sure this process is gone so the new one can take over.
-        stopFolderSyncForQuit();
-        talq::armShutdownWatchdog(6);
-        QTimer::singleShot(0, qApp, &QApplication::quit);
-    });
+    connect(m_settingsDialog, &SettingsDialog::interfaceScaleChanged,
+            this, [](double z) { talq::zoom::apply(z); });
     connect(m_settingsDialog, &SettingsDialog::chatPatternChanged,
             this, [this](const QString &id) {
                 applyChatPattern(id, /*fromSync*/ false);

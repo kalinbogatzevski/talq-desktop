@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.3.4 "Human Rights Day" — BETA (2026-12-11)
+
+Zoom now scales the whole window, live.
+
+### Changed
+* **Ctrl+= and Ctrl+- zoom the whole interface**, not only the chat text: the sidebar, the header, icons, cards,
+  the composer and dialogs grow or shrink together, at once, without a restart. The steps are 80, 90, 100, 110,
+  125, 150, 175 and 200 %; Ctrl+0 goes back to 100 %. The window keeps its size on screen and its contents are
+  laid out again at the new size. Settings → Appearance → Interface size shows and sets the same zoom, also at
+  once, so the **Restart now** button of 1.3.3 is gone. TalQ starts at the zoom you left it at.
+
 ## v1.3.3 "Human Rights Day" — BETA (2026-12-11)
 
 The voice message card now looks like the one in TalQ for Android, and its waveform appears. And an interface size.

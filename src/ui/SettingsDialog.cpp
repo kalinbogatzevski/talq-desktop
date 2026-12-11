@@ -44,6 +44,7 @@
 #include <QMessageBox>
 #include <QSignalBlocker>
 #include <QPushButton>
+#include "ui/InterfaceZoom.h"
 #include <QDesktopServices>
 #include <QFrame>
 #include <QFont>
@@ -1750,38 +1751,22 @@ QWidget *SettingsDialog::buildGeneralTab()
         tr("Or cycle with Ctrl+D or the sidebar swatch."),
         m_themeCombo));
 
-    // Interface size: the whole window, its text, icons and cards together.
-    // Applied when TalQ starts (main.cpp, QT_SCALE_FACTOR), so a change offers
-    // a restart. Ctrl+= and Ctrl+- still zoom the chat text alone, at once.
+    // Interface size: the whole window, its text, icons and cards together,
+    // applied at once (talq::zoom). Ctrl+= and Ctrl+- move through the same steps.
     {
         m_interfaceScaleCombo = new QComboBox();
-        for (int pct : {80, 90, 100, 110, 125, 150, 175, 200})
-            m_interfaceScaleCombo->addItem(QStringLiteral("%1 %").arg(pct), pct / 100.0);
-        const double cur = m_settings.value(QStringLiteral("Theme/interfaceScale"), 1.0).toDouble();
-        int best = 2;
-        for (int i = 0; i < m_interfaceScaleCombo->count(); ++i)
-            if (qAbs(m_interfaceScaleCombo->itemData(i).toDouble() - cur)
-                < qAbs(m_interfaceScaleCombo->itemData(best).toDouble() - cur))
-                best = i;
-        m_interfaceScaleCombo->setCurrentIndex(best);
-        auto *restart = new QPushButton(tr("Restart now"));
-        restart->setVisible(false);
-        connect(restart, &QPushButton::clicked, this, &SettingsDialog::restartRequested);
-        connect(m_interfaceScaleCombo, &QComboBox::currentIndexChanged, this, [this, restart](int) {
-            m_settings.setValue(QStringLiteral("Theme/interfaceScale"),
-                                m_interfaceScaleCombo->currentData().toDouble());
-            restart->setVisible(true);
+        for (double z : talq::zoom::kSteps)
+            m_interfaceScaleCombo->addItem(QStringLiteral("%1 %").arg(qRound(z * 100)), z);
+        m_interfaceScaleCombo->setCurrentIndex(talq::zoom::nearestStep(talq::zoom::stored()));
+        connect(m_interfaceScaleCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+            const double z = m_interfaceScaleCombo->currentData().toDouble();
+            talq::zoom::store(z);
+            emit interfaceScaleChanged(z);
         });
-        auto *box = new QWidget();
-        auto *row = new QHBoxLayout(box);
-        row->setContentsMargins(0, 0, 0, 0);
-        row->addWidget(m_interfaceScaleCombo);
-        row->addWidget(restart);
         layout->addWidget(makeSettingRow(
             tr("Interface size"),
-            tr("The whole window: text, icons and cards. Takes effect when TalQ restarts. "
-               "Ctrl+= and Ctrl+- zoom the chat text alone."),
-            box));
+            tr("The whole window: text, icons and cards. Or Ctrl+= and Ctrl+-, and Ctrl+0 for 100 %."),
+            m_interfaceScaleCombo));
     }
 
     // Chat background: the faint pattern behind the messages. Saved here and
@@ -2852,4 +2837,12 @@ QWidget *SettingsDialog::buildPhoneTab()
 
     lay->addStretch(1);
     return w;
+}
+
+void SettingsDialog::showInterfaceScale(double scale)
+{
+    if (!m_interfaceScaleCombo)
+        return;
+    const QSignalBlocker block(m_interfaceScaleCombo);
+    m_interfaceScaleCombo->setCurrentIndex(talq::zoom::nearestStep(scale));
 }

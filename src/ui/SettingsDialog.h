@@ -131,12 +131,16 @@ protected:
     // the saved one).
     bool eventFilter(QObject *obj, QEvent *event) override;
 
+public:
+    // Shows the interface size Ctrl+= / Ctrl+- just set, without announcing it.
+    void showInterfaceScale(double scale);
+
 signals:
     void closeToTrayChanged(bool enabled);
     void linkPreviewsChanged(bool enabled);
     void themeIdChanged(int themeId);   // PainterTheme::Theme as int
-    // "Restart now" under Interface size: the new size needs a restart.
-    void restartRequested();
+    // Interface size picked (a step of talq::zoom::kSteps); already stored.
+    void interfaceScaleChanged(double scale);
     // The chat background was picked (a ChatPattern id); already saved under
     // ChatPattern::settingsKey(). Emitted only on a user pick.
     void chatPatternChanged(const QString &id);

@@ -10,6 +10,7 @@
 #include <QSplashScreen>
 #include <QStandardPaths>
 #include <QSettings>
+#include "ui/InterfaceZoom.h"
 #include <QTimer>
 #include <QThread>
 #include <QEventLoop>
@@ -319,21 +320,7 @@ int main(int argc, char *argv[])
     QSharedMemory singleInstance(talq::profile::singleInstanceLock());
     singleInstance.attach();
     singleInstance.detach();
-    bool isPrimary = singleInstance.create(1);
-    // "Restart now" (Settings > Interface size) starts the new TalQ with
-    // --restarted while the old one is still quitting: wait up to 15 s for it
-    // to let go of the lock instead of handing over to it and exiting.
-    for (int i = 1; !isPrimary && i < argc; ++i) {
-        if (QByteArray(argv[i]) != "--restarted")
-            continue;
-        for (int t = 0; t < 75 && !isPrimary; ++t) {
-            QThread::msleep(200);
-            singleInstance.attach();
-            singleInstance.detach();
-            isPrimary = singleInstance.create(1);
-        }
-        break;
-    }
+    const bool isPrimary = singleInstance.create(1);
 
     QString logPath;
     {
@@ -569,25 +556,10 @@ int main(int argc, char *argv[])
     //     home for the full experiment. A REAL decoder failure still arrives as a hard
     //     bus ERROR and is handled on the pipeline error path.
 
-    // Interface size (Settings > Appearance): Qt fixes the scale of the whole
-    // interface when the application object is made, so the setting is applied
-    // here, through QT_SCALE_FACTOR, and takes effect at the next start. The
-    // variable is removed again right after, so a process TalQ starts (the
-    // installer, a restart) does not inherit it. A QT_SCALE_FACTOR the user set
-    // themselves wins and is left alone.
-    bool setScaleFactor = false;
-    if (!qEnvironmentVariableIsSet("QT_SCALE_FACTOR")) {
-        QSettings s("TalQ", "TalQ");
-        const double z = s.value("Theme/interfaceScale", 1.0).toDouble();
-        if (z >= 0.75 && z <= 2.0 && qAbs(z - 1.0) > 0.01) {
-            qputenv("QT_SCALE_FACTOR", QByteArray::number(z, 'f', 2));
-            setScaleFactor = true;
-        }
-    }
-
     QApplication app(argc, argv);
-    if (setScaleFactor)
-        qunsetenv("QT_SCALE_FACTOR");
+    // Interface zoom (Ctrl+= / Ctrl+-, Settings > Appearance), before any window.
+    if (const double z = talq::zoom::stored(); std::fabs(z - 1.0) > 0.01)
+        talq::zoom::apply(z);
 
     // ── Hard dependency gate ────────────────────────────────────────────
     // TalQ links GStreamer directly and webrtcsrc (Rust) will __fastfail-
