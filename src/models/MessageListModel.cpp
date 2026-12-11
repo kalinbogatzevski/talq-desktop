@@ -3780,7 +3780,7 @@ QString MessageListModel::fileCaptionFor(int messageId) const
 
 void MessageListModel::forwardAttachment(int fileId, const QString &path, const QString &fileName,
                                          const QString &caption, int permissions,
-                                         const QString &targetToken)
+                                         const QString &targetToken, bool ownCopy)
 {
     if (targetToken.isEmpty()) return;
     if (fileId <= 0) {
@@ -3788,65 +3788,66 @@ void MessageListModel::forwardAttachment(int fileId, const QString &path, const 
         return;
     }
     const QPointer<MessageListModel> guard(this);
-    auto downloadAndUpload = [this, guard, fileId, fileName, caption, targetToken]() {
+    // A file the user may read but not share on (someone else's attachment reaches its
+    // recipients read-only; the server refuses a re-share): the user's OWN copy is shared
+    // instead. ONE copy per file, at <attachments folder>/Forwarded/<fileId>/<name>, made on
+    // the server with a WebDAV COPY the first time (nothing passes through this PC); every
+    // later forward of the same file shares that copy again, so a large file is never
+    // stored once per forward.
+    auto downloadAndUpload = [this, guard, fileId, fileName, caption, targetToken, ownCopy]() {
         if (!guard) return;
-        withDavPath(fileId, [this, guard, fileName, caption, targetToken](const QString &davPath) {
+        if (ownCopy) {   // the copy itself was refused: never make another
+            emit errorOccurred(tr("Could not forward the attachment."));
+            return;
+        }
+        withDavPath(fileId, [this, guard, fileId, fileName, caption, targetToken](const QString &davPath) {
             if (!guard) return;
             if (davPath.isEmpty()) {
                 emit errorOccurred(tr("Could not forward the attachment."));
                 return;
             }
-            const QString url = QStringLiteral("/remote.php/dav/files/") + m_api->davUser()
-                + QLatin1Char('/') + ApiClient::encodeDavPath(davPath);
-            auto *reply = m_api->getAbsoluteUrl(url, 30'000);
-            // A download in flight holds a planned return to the server's own address,
-            // as fetchDavFile's does (#185). Every way out of here deletes the reply.
-            ++m_downloadsInFlight;
-            emit downloadsInFlightChanged();
-            connect(reply, &QObject::destroyed, this, [this]() {
-                --m_downloadsInFlight;
-                emit downloadsInFlightChanged();
-            });
-            // An upload copy of TalQ's own (TempFileLogic.h): the startup sweep takes
-            // it when an upload fails, the share removes it when it succeeds (owned).
-            auto temp = std::make_shared<QTemporaryFile>(QDir::tempPath() + QLatin1Char('/')
-                + QString::fromStdString(talq::uploadCopyName("XXXXXX", fileName.toStdString())));
-            if (!temp->open()) {
-                reply->abort();
-                reply->deleteLater();
-                emit errorOccurred(tr("Could not forward the attachment."));
-                return;
-            }
-            temp->setAutoRemove(false);
-            const QString tempPath = temp->fileName();
-            auto writeFailed = std::make_shared<bool>(false);
-            connect(reply, &QNetworkReply::readyRead, this, [reply, temp, writeFailed]() {
-                if (*writeFailed) return;
-                const QByteArray bytes = reply->readAll();
-                if (temp->write(bytes) != bytes.size()) {
-                    *writeFailed = true;
-                    reply->abort();
-                }
-            });
-            connect(reply, &QNetworkReply::finished, this,
-                    [this, reply, temp, tempPath, writeFailed, fileName, caption, targetToken]() {
-                reply->deleteLater();
-                const QByteArray tail = reply->readAll();
-                const bool ok = reply->error() == QNetworkReply::NoError && !*writeFailed
-                    && temp->write(tail) == tail.size() && temp->flush();
-                temp->close();
-                if (!ok) {
-                    QFile::remove(tempPath);
-                    emit errorOccurred(tr("Could not forward the attachment."));
-                    return;
-                }
-                FileSend fs;
-                fs.path = tempPath;
-                fs.name = fileName;
-                fs.token = targetToken;
-                fs.owned = true;
-                fs.share.caption = caption;
-                enqueueFileSends({fs});
+            const QString base = QStringLiteral("/remote.php/dav/files/") + m_api->davUser() + QLatin1Char('/');
+            const QString folder = attachmentFolder() + QStringLiteral("/Forwarded/") + QString::number(fileId);
+            const QString target = folder + QLatin1Char('/') + fileName;
+            auto fail = [this]() { emit errorOccurred(tr("Could not forward the attachment.")); };
+            auto shareCopy = [this, guard, fileId, target, fileName, caption, targetToken]() {
+                if (!guard) return;
+                forwardAttachment(fileId, target, fileName, caption, 1 | 16, targetToken, true);
+            };
+            auto copy = [this, guard, base, davPath, target, shareCopy, fail]() {
+                if (!guard) return;
+                auto *reply = m_api->davRequest("COPY", base + ApiClient::encodeDavPath(davPath), QByteArray(),
+                    {{"Destination", (m_api->serverUrl() + base + ApiClient::encodeDavPath(target)).toUtf8()},
+                     {"Overwrite", "F"}}, 120'000);
+                connect(reply, &QNetworkReply::finished, this, [reply, shareCopy, fail]() {
+                    reply->deleteLater();
+                    const int st = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    // 412: another forward of the same file made it meanwhile (Overwrite F).
+                    if (st == 201 || st == 204 || st == 412) shareCopy(); else fail();
+                });
+            };
+            // MKCOL each level (201 made, 405 already there), then COPY. The step holds itself
+            // only weakly; each request's handler holds the next step strongly until it runs.
+            auto parts = std::make_shared<QStringList>(folder.split(QLatin1Char('/'), Qt::SkipEmptyParts));
+            auto mkcol = std::make_shared<std::function<void(int)>>();
+            std::weak_ptr<std::function<void(int)>> self = mkcol;
+            *mkcol = [this, guard, base, parts, self, copy, fail](int level) {
+                if (!guard) return;
+                if (level >= parts->size()) { copy(); return; }
+                const QString dir = parts->mid(0, level + 1).join(QLatin1Char('/'));
+                auto *reply = m_api->davRequest("MKCOL", base + ApiClient::encodeDavPath(dir));
+                connect(reply, &QNetworkReply::finished, this, [reply, next = self.lock(), level, fail]() {
+                    reply->deleteLater();
+                    const int st = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    if ((st == 201 || st == 405) && next) (*next)(level + 1); else fail();
+                });
+            };
+            // The copy may exist from an earlier forward: share it as it is.
+            auto *head = m_api->davRequest("HEAD", base + ApiClient::encodeDavPath(target));
+            connect(head, &QNetworkReply::finished, this, [head, shareCopy, mkcol]() {
+                head->deleteLater();
+                const int st = head->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                if (st >= 200 && st < 300) shareCopy(); else (*mkcol)(0);
             });
         });
     };

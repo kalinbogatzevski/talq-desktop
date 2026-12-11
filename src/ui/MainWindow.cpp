@@ -235,30 +235,18 @@ void MainWindow::addTranscriptLanguageActions(QMenu *menu, const QString &token,
 {
     if (!menu || !m_chatPainter) return;
     VoiceTranscriptService *service = m_chatPainter->transcripts();
-    const QString current = service->languageFor(token);
-    auto *group = new QActionGroup(menu);
-    // The current choice is ticked. Names come from the server: a "&" would be
-    // taken for a shortcut marker.
+    // A pick applies to this one message: a conversation can be in several languages.
+    // Names come from the server: a "&" would be taken for a shortcut marker.
     const auto add = [&](const QString &name, const QString &value) {
         QAction *a = menu->addAction(QString(name).replace(QLatin1Char('&'), QStringLiteral("&&")));
-        a->setCheckable(true);
-        a->setChecked(value == current);
-        group->addAction(a);
         connect(a, &QAction::triggered, service, [service, token, messageId, fileId, again, value]() {
-            service->setLanguage(token, value);
-            service->start(token, messageId, fileId, again);
+            service->rememberLanguage(value);
+            service->start(token, messageId, fileId, again, value);
         });
     };
     add(tr("Automatic"), QString());
-    QStringList listed;
-    for (const QString &value : service->recentLanguages()) {
+    for (const QString &value : service->recentLanguages())
         add(service->languageName(value), value);
-        listed.append(value);
-    }
-    // This conversation's choice, when other conversations have pushed it out of
-    // the two recent ones.
-    if (!current.isEmpty() && !listed.contains(current))
-        add(service->languageName(current), current);
     menu->addSeparator();
     menu->addAction(tr("Other languages\u2026"), this, [this, token, messageId, fileId, again]() {
         pickTranscriptLanguage(token, messageId, fileId, again);
@@ -270,7 +258,6 @@ void MainWindow::pickTranscriptLanguage(const QString &token, int messageId, int
 {
     if (!m_chatPainter) return;
     VoiceTranscriptService *service = m_chatPainter->transcripts();
-    const QString current = service->languageFor(token);
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Transcription language"));
     auto *layout = new QVBoxLayout(&dialog);
@@ -283,8 +270,6 @@ void MainWindow::pickTranscriptLanguage(const QString &token, int messageId, int
         auto *item = new QListWidgetItem(language.name == language.value
             ? language.name : QStringLiteral("%1 (%2)").arg(language.name, language.value), list);
         item->setData(Qt::UserRole, language.value);
-        if (language.value == current)
-            list->setCurrentItem(item);
     }
     // The search field has the focus, so Enter there presses OK: a visible item
     // must always be current, or OK would close the dialog with nothing picked.
@@ -313,8 +298,8 @@ void MainWindow::pickTranscriptLanguage(const QString &token, int messageId, int
     const QListWidgetItem *picked = list->currentItem();
     if (!picked || picked->isHidden()) return;
     const QString value = picked->data(Qt::UserRole).toString();
-    service->setLanguage(token, value);
-    service->start(token, messageId, fileId, again);
+    service->rememberLanguage(value);
+    service->start(token, messageId, fileId, again, value);
 }
 
 // Put `messageId` on screen, fetching the history around it first when it is

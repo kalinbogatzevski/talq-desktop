@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.3.1 "Human Rights Day" — BETA (2026-12-11)
+
+Forward keeps one copy of a file, and each voice message is transcribed in its own language.
+
+### Changed
+* **Forwarding someone else's file stores it once.** In 1.3.0 every forward of a file someone else sent you
+  downloaded it and uploaded a new copy, so a large file forwarded several times was stored several times. Now
+  TalQ keeps one copy of it in your own files (Talk/Forwarded), made on the server without passing through your
+  PC, and every forward of that file shares the same copy, with its caption.
+* **Each voice message is transcribed in its own language.** Transcribe always lets the server detect the
+  language, and a language you pick under **Transcribe again** applies to that one message only. A conversation
+  can be in several languages, so nothing is kept per conversation any more. The languages you picked last stay at
+  the top of the menu.
+
 ## v1.3.0 "Human Rights Day" — BETA (2026-12-10)
 
 Voice messages you can read, and Forward that always delivers the file.

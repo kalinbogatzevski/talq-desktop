@@ -63,7 +63,8 @@ void VoiceTranscriptService::refreshAvailability(bool force)
     });
 }
 
-void VoiceTranscriptService::start(const QString &token, int messageId, qint64 fileId, bool again)
+void VoiceTranscriptService::start(const QString &token, int messageId, qint64 fileId, bool again,
+                                   const QString &language)
 {
     if (!m_api || !m_available || token.isEmpty() || messageId <= 0 || fileId <= 0) return;
     const QString id = talq::transcript::customId(token, messageId);
@@ -75,6 +76,7 @@ void VoiceTranscriptService::start(const QString &token, int messageId, qint64 f
     entry.view.taskId = 0;
     entry.view.reason.clear();
     entry.view.collapsed = false;
+    entry.language = offersLanguage(language) ? language : QString();
     entry.since.start();
     const quint64 serial = ++entry.serial, gen = m_generation;
     emit changed(id);
@@ -100,8 +102,7 @@ void VoiceTranscriptService::schedule(const QString &id, qint64 fileId, quint64 
     if (!m_api || !m_entries.contains(id) || m_entries[id].serial != serial) return;
     Entry &entry = m_entries[id];
     entry.scheduling = true;
-    const QString token = id.section(QLatin1Char('/'), 1, 1);
-    const QString language = languageFor(token);
+    const QString language = entry.language;
     const quint64 gen = m_generation;
     const QPointer<VoiceTranscriptService> guard(this);
     m_api->scheduleSpeechToText(fileId, QLatin1String(talq::transcript::kAppId), id, language,
@@ -233,16 +234,10 @@ QString VoiceTranscriptService::languageName(const QString &value) const
     return value;
 }
 
-// The choice is kept on this PC in the store every install shares, per server,
-// account and conversation. The key is a hash: a Talk token is case-sensitive and
-// the Windows registry compares key names without case.
-QString VoiceTranscriptService::languageFor(const QString &token) const
-{
-    const QString language = QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ"))
-        .value(settingsKey(token)).toString();
-    return offersLanguage(language) ? language : QString();
-}
-
+// The recent languages are kept on this PC in the store every install shares, per
+// server and account. The key is a hash: the Windows registry compares key names
+// without case. Nothing is kept per conversation (a conversation can be in several
+// languages); 1.3.0's per-conversation choices are simply no longer read.
 QStringList VoiceTranscriptService::recentLanguages() const
 {
     const QStringList stored = QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ"))
@@ -254,16 +249,12 @@ QStringList VoiceTranscriptService::recentLanguages() const
     return result;
 }
 
-void VoiceTranscriptService::setLanguage(const QString &token, const QString &language)
+void VoiceTranscriptService::rememberLanguage(const QString &language)
 {
-    if (!language.isEmpty() && !offersLanguage(language)) return;
-    QSettings settings(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
-    settings.setValue(settingsKey(token), language);
-    if (!language.isEmpty()) {
-        QStringList recent = recentLanguages();
-        recent.removeAll(language);
-        recent.prepend(language);
-        while (recent.size() > 2) recent.removeLast();
-        settings.setValue(settingsKey(QStringLiteral("/recent")), recent);
-    }
+    if (language.isEmpty() || !offersLanguage(language)) return;
+    QStringList recent = recentLanguages();
+    recent.removeAll(language);
+    recent.prepend(language);
+    while (recent.size() > 2) recent.removeLast();
+    QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ")).setValue(settingsKey(QStringLiteral("/recent")), recent);
 }

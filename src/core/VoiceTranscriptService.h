@@ -46,7 +46,10 @@ public:
     void setApi(ApiClient *api);
     void setAccount(const QString &userId);
     Lookup lookup(const QString &id) const;
-    void start(const QString &token, int messageId, qint64 fileId, bool again = false);
+    // `language` applies to this one message only (empty = Automatic, the server's
+    // own detection): a conversation can be in several languages.
+    void start(const QString &token, int messageId, qint64 fileId, bool again = false,
+               const QString &language = QString());
     void cancel(const QString &id);
     void setCollapsed(const QString &id, bool collapsed);
     bool available() const { return m_available; }
@@ -56,8 +59,8 @@ public:
     QString languageName(const QString &value) const;
     // Up to two values chosen before, most recent first, that the server still offers.
     QStringList recentLanguages() const;
-    QString languageFor(const QString &token) const;
-    void setLanguage(const QString &token, const QString &language);
+    // A language picked for one message goes first among the recent ones.
+    void rememberLanguage(const QString &language);
     void clear();
 
 signals:
@@ -71,6 +74,7 @@ private:
         bool scheduling = false;
         quint64 serial = 0;
         QElapsedTimer since;
+        QString language;   // what this message's next schedule asks for; empty = Automatic
     };
     void schedule(const QString &id, qint64 fileId, quint64 serial);
     void follow(const QString &id, int taskId, quint64 serial);

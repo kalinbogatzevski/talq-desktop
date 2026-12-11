@@ -307,8 +307,11 @@ public:
     // forwarding a file actually is; before this, a forwarded image arrived
     // as the literal text "[File: name]".
     Q_INVOKABLE void shareExistingFile(const QString &path, const QString &targetToken);
+    // `ownCopy`: `path` is already the user's own copy (see forwardAttachment), so a
+    // refused share is reported instead of making one.
     void forwardAttachment(int fileId, const QString &path, const QString &fileName,
-                           const QString &caption, int permissions, const QString &targetToken);
+                           const QString &caption, int permissions, const QString &targetToken,
+                           bool ownCopy = false);
     QString fileCaptionFor(int messageId) const;
     // The server moved the read marker to a post we made in room `token`, in topic `bucket`
     // (0 = General); `before` is where it was when the post was sent, and `postId` the post's
