@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.3.2 "Human Rights Day" — BETA (2026-12-11)
+
+A new voice message card, and videos with a picture.
+
+### New
+* **A new voice message card.** A voice message now shows its own sound shape as a waveform: click or drag on
+  it to jump to any point, also before playing. The card shows the length (and the position while it plays), a
+  speed button (1×, 1.5×, 2×; your choice is kept and the voice keeps its pitch), and a dot on received voice
+  messages you have not played yet. To draw the shape, voice messages and audio files up to 3 MB are downloaded
+  once when they come into view (larger ones when you play them); playing them afterwards needs no second
+  download, and only the shape is kept.
+* **Videos show a picture.** A video now shows a still from it, with a play mark, where the server makes one,
+  as pictures do. Before, it was only a file name.
+
 ## v1.3.1 "Human Rights Day" — BETA (2026-12-11)
 
 Forward keeps one copy of a file, and each voice message is transcribed in its own language.

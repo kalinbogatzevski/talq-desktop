@@ -352,6 +352,15 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
             // From the RAW text: Message::message is rendered, and a video's {file} is its name there.
             return int(talq::album::mediaOf(m.rawJson.value(QStringLiteral("message")).toString(),
                                             m.messageParameters));
+        case FileEtagRole:
+            // From the file rich object as sent; only the voice card's waveform
+            // cache reads it (a file edited in place keeps its id, not its etag).
+            for (auto it = m.messageParameters.constBegin(); it != m.messageParameters.constEnd(); ++it) {
+                const QJsonObject param = it.value().toObject();
+                if (param.value(QStringLiteral("type")).toString() == QLatin1String("file"))
+                    return param.value(QStringLiteral("etag")).toString();
+            }
+            return QString();
         default:
             return {};
     }
@@ -396,6 +405,7 @@ QHash<int, QByteArray> MessageListModel::roleNames() const
         {LinkPreviewUrlsRole,   "linkPreviewUrls"},
         {ActorTypeRole,         "actorType"},
         {AlbumMediaRole,        "albumMedia"},
+        {FileEtagRole,          "fileEtag"},
     };
 }
 

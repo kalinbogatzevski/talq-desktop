@@ -63,7 +63,7 @@ GST_RUNTIME_DLLS=(
     libgstreamer-1.0-0 libgstbase-1.0-0 libgstapp-1.0-0
     libgstsdp-1.0-0 libgstwebrtc-1.0-0 libgstrtp-1.0-0
     libgstpbutils-1.0-0 libgstaudio-1.0-0 libgstbadaudio-1.0-0 libgsttag-1.0-0
-    libgstriff-1.0-0
+    libgstriff-1.0-0 libgstfft-1.0-0
     libgstvideo-1.0-0 libgstnet-1.0-0 libgstsctp-1.0-0
     libgstwebrtcnice-1.0-0
     libgstd3d11-1.0-0 libgstd3dshader-1.0-0 libgstd3d12-1.0-0
@@ -101,6 +101,10 @@ GST_PLUGINS=(
     # webm/opus (matroska), flac. Omit them and a click reports a missing
     # plugin and plays nothing -- which is exactly what the first cut did.
     wavparse ogg vorbis flac isomp4 matroska id3demux mpg123 faad lame
+    # Voice-message speed (1.5x, 2x) keeps the voice's pitch through playbin's
+    # audio-filter = scaletempo, which lives in audiofx (it needs libgstfft).
+    # Optional: without it the speed still changes, the pitch rises with it.
+    audiofx
 )
 for p in "${GST_PLUGINS[@]}"; do
     src="$MSYS2_DIR/lib/gstreamer-1.0/libgst${p}.dll"

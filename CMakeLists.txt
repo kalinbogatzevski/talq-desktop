@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.3.1 LANGUAGES CXX)
+project(talq VERSION 1.3.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -135,6 +135,9 @@ qt_add_executable(talq
     src/core/Takeover.cpp
     src/core/AudioPlayer.h
     src/core/AudioPlayer.cpp
+    src/core/VoiceWaveform.h
+    src/core/VoiceWaveform.cpp
+    src/core/PlayedVoiceStore.h
     src/core/VoiceRecorder.h
     src/core/VoiceRecorder.cpp
     src/painter/PainterTheme.cpp

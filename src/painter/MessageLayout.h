@@ -102,6 +102,9 @@ struct MessageLayout
     // An album's video tile asks for one only then: most servers make none for
     // videos, and every ask would be answered 404 four times over.
     bool fileHasPreview = false;
+    // The file's version as the server sent it (may be empty): the voice card's
+    // waveform is cached per file id AND etag, so an edited file is measured again.
+    QString fileEtag;
 
     // ── Geometry (absolute Y in document space) ──
     qreal totalY = 0;

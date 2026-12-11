@@ -129,6 +129,9 @@ ChatPainter::ChatPainter(QWidget *parent)
     // run once per answer. A picture arriving changes nothing but pixels.
     m_linkPreviews = new LinkPreviewService(this);
     m_transcripts = new VoiceTranscriptService(this);
+    // A voice card's bars arriving change no height: a repaint shows them.
+    m_waveforms = new VoiceWaveform(this);
+    connect(m_waveforms, &VoiceWaveform::shapeReady, this, [this](int) { update(); });
     m_cardRebuildTimer = new QTimer(this);
     m_cardRebuildTimer->setSingleShot(true);
     m_cardRebuildTimer->setInterval(60);
@@ -213,7 +216,22 @@ void ChatPainter::setAudioPlayer(AudioPlayer *player)
         // that is reliably still its own.
         connect(m_audio, &AudioPlayer::changed, this,
                 qOverload<>(&QWidget::update));
+        // "Heard" once the clip a card asked for actually plays.
+        connect(m_audio, &AudioPlayer::changed, this, [this]() {
+            if (m_playIntentMessage != 0 && m_audio->isPlaying()
+                && m_audio->currentFileId() == m_playIntentFile) {
+                m_played.mark(m_playIntentMessage);
+                m_playIntentMessage = 0;
+                m_playIntentFile = 0;
+            }
+        });
     }
+    update();
+}
+
+void ChatPainter::setVoiceAccount(const QString &scope)
+{
+    m_played.setAccount(scope);
     update();
 }
 
@@ -282,6 +300,11 @@ void ChatPainter::setModel(MessageListModel *mdl)
 void ChatPainter::setMyUserId(const QString &id)
 {
     if (m_myUserId == id) return;
+    // A different account (not the first sign-in of this run, which must keep
+    // the waveforms already on disk): the cards' shapes were fetched as the
+    // previous user.
+    if (!m_myUserId.isEmpty())
+        m_waveforms->clear();
     m_myUserId = id;
     // A different account: a preview fetched with the previous user's credentials
     // is not shown to this one.
@@ -1251,21 +1274,24 @@ QString ChatPainter::hitTestAt(qreal x, qreal y)
     // File — include MIME for image detection
     if (ml.hasFile && !ml.fileRect.isNull() && ml.fileRect.contains(canvasPos)) {
         if (ml.fileMime.startsWith(QLatin1String("audio/"))) {
-            // Where along the row the click landed decides what it means. The
-            // button zone is the round control on the left; everything right
-            // of it is the track, and a hit there is a seek.
-            const qreal btnZone = ml.fileRect.left() + kAudioButtonZone;
-            const bool onTrack  = canvasPos.x() > btnZone;
-            const qreal trackW  = ml.fileRect.right() - btnZone - kAudioRightPad;
-            const double frac   = trackW > 1.0
-                ? qBound(0.0, (canvasPos.x() - btnZone) / trackW, 1.0) : 0.0;
+            // Which part of the card the click landed on decides what it means
+            // (voiceCardRects, the geometry the painter draws): the speed chip
+            // steps the speed, the waveform seeks, anywhere else on the card
+            // plays or pauses.
+            const VoiceCardRects r = voiceCardRects(ml.fileRect);
+            if (r.speed.adjusted(-4, -6, 4, 6).contains(canvasPos))
+                return QStringLiteral("voicespeed:%1").arg(ml.messageId);
+            const bool onTrack = canvasPos.x() >= r.wave.left() && canvasPos.x() <= r.wave.right()
+                && canvasPos.y() < r.meta.top();
+            const double frac = onTrack ? waveFraction(r, canvasPos.x()) : 0.0;
             // PERMILLE, as an integer. Formatting the fraction with
             // arg(double) emits the DEFAULT LOCALE's decimal separator, while
             // toDouble() on the other side only ever accepts a point -- so on
             // any comma-decimal locale "0,42" parsed back as 0 and every seek
-            // jumped to the start of the clip.
-            return QStringLiteral("audio:%1:%2:%3:%4")
-                .arg(ml.fileId).arg(qRound(frac * 1000.0))
+            // jumped to the start of the clip. The file name is last: it may
+            // hold a colon.
+            return QStringLiteral("audio:%1:%2:%3:%4:%5")
+                .arg(ml.messageId).arg(ml.fileId).arg(qRound(frac * 1000.0))
                 .arg(onTrack ? 1 : 0).arg(ml.fileName);
         }
         // The message too: the same file can be in the chat twice (sent again,
@@ -1395,7 +1421,7 @@ void ChatPainter::clearHover()
 void ChatPainter::refreshHoverFromCursor()
 {
     if (m_dragging || m_draggingScrollbar || m_jumpPressed || m_chipPressed.valid()
-        || m_codeBarDrag.valid() || !underMouse())
+        || m_codeBarDrag.valid() || m_voiceDrag.valid() || !underMouse())
         return;
     updateHoverAt(mapFromGlobal(QCursor::pos()));
 }
@@ -1478,7 +1504,9 @@ static QString makeLayoutCacheKey(QAbstractListModel *model, int modelRow,
         + QString::number(get(MessageListModel::FilePermissionsRole).toInt()) + '|'
         + get(MessageListModel::MessageTypeRole).toString() + '|'
         + get(MessageListModel::SendStatusRole).toString() + '|'
-        + get(MessageListModel::FileMimeRole).toString();
+        + get(MessageListModel::FileMimeRole).toString() + '|'
+        // A video with a server preview is laid out as a poster, one without as a pill.
+        + (get(MessageListModel::FilePreviewRole).toString().isEmpty() ? '0' : '1');
 }
 
 // Translate every absolute rect inside `ml` by `dy` so a cached layout can
@@ -2105,6 +2133,27 @@ bool ChatPainter::event(QEvent *e)
                 return true;
             }
         }
+        // A voice card's waveform and speed chip.
+        {
+            const int li = rowAt(canvas);
+            if (li >= 0 && li < m_layouts.size()) {
+                const MessageLayout &ml = m_layouts[li];
+                if (ml.hasFile && ml.albumIndex < 0 && !ml.fileRect.isNull()
+                    && ml.fileMime.startsWith(QLatin1String("audio/"))
+                    && ml.fileRect.contains(canvas)) {
+                    const QString hit = hitTestAt(he->pos().x(), he->pos().y());
+                    if (hit.startsWith(QLatin1String("voicespeed:"))) {
+                        QToolTip::showText(he->globalPos(), tr("Playback speed"), this);
+                        return true;
+                    }
+                    const QStringList parts = hit.mid(6).split(QLatin1Char(':'));
+                    if (hit.startsWith(QLatin1String("audio:")) && parts.value(3) == QLatin1String("1")) {
+                        QToolTip::showText(he->globalPos(), tr("Seek"), this);
+                        return true;
+                    }
+                }
+            }
+        }
         // A reaction pill: who reacted. The pill is the more specific target, so it
         // goes before the timestamp below. An unsent or system row has no
         // reactions to ask about (messageId <= 0 / isSystem).
@@ -2219,6 +2268,7 @@ void ChatPainter::mousePressEvent(QMouseEvent *event)
     m_chipPressed = {};
     m_jumpPressed = false;
     m_codeBarDrag = {};
+    m_voiceDrag = {};
     const QString claimHit = hitTestAt(event->position().x(), event->position().y());
     if (claimHit == QLatin1String("jumpbottom")) {
         m_jumpPressed = (event->button() == Qt::LeftButton);
@@ -2263,6 +2313,30 @@ void ChatPainter::mousePressEvent(QMouseEvent *event)
             m_focusGuard.giveBack();
             event->accept();
             return;
+        }
+    }
+
+    // A voice card's waveform: claimed like the code scrollbar, so dragging
+    // along the bars seeks instead of selecting text or messages. Left button,
+    // outside selection mode (there a click selects the row); a right-click is
+    // still the message's menu.
+    if (claimHit.startsWith(QLatin1String("audio:")) && event->button() == Qt::LeftButton
+        && !m_selectionMode && !(event->modifiers() & Qt::ControlModifier)) {
+        const QStringList parts = claimHit.mid(6).split(QLatin1Char(':'));
+        if (parts.size() >= 5 && parts[3] == QLatin1String("1")) {
+            m_voiceDrag.messageId = parts[0].toInt();
+            m_voiceDrag.fileId = parts[1].toInt();
+            m_voiceDrag.fileName = parts.mid(4).join(QLatin1Char(':'));
+            m_voiceDrag.fraction = parts[2].toInt() / 1000.0;
+            if (m_voiceDrag.valid()) {
+                if (m_textSelection.hasSelection())
+                    m_textSelection.clear();
+                m_focusGuard.giveBack();
+                update();
+                event->accept();
+                return;
+            }
+            m_voiceDrag = {};
         }
     }
 
@@ -2357,6 +2431,26 @@ void ChatPainter::mouseMoveEvent(QMouseEvent *event)
     // A code block's scrollbar held by the left button: the thumb follows the
     // pointer. A release that never reached us (the button let go outside the
     // window) ends the drag at the first move without the button.
+    // A held waveform: the shown position follows the pointer along the card
+    // that was pressed (found again by its message: a re-layout may have moved
+    // it). A release that never reached us ends it at the first move without
+    // the button.
+    if (m_voiceDrag.valid()) {
+        if (event->buttons() & Qt::LeftButton) {
+            for (const MessageLayout &ml : std::as_const(m_layouts)) {
+                if (ml.messageId != m_voiceDrag.messageId || ml.fileId != m_voiceDrag.fileId)
+                    continue;
+                m_voiceDrag.fraction = waveFraction(voiceCardRects(ml.fileRect), event->position().x());
+                break;
+            }
+            update();
+            event->accept();
+            return;
+        }
+        m_voiceDrag = {};
+        update();
+    }
+
     if (m_codeBarDrag.valid()) {
         if (event->buttons() & Qt::LeftButton) {
             CodeScroll s;
@@ -2514,6 +2608,20 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
 
+    // Pair of the waveform claim in mousePressEvent: a click or a drag along the
+    // bars seeks to where it was let go.
+    if (m_voiceDrag.valid()) {
+        const VoiceDrag drag = m_voiceDrag;
+        m_voiceDrag = {};
+        m_dragging = false;
+        if (event->button() == Qt::LeftButton)
+            voiceCardAction(drag.messageId, drag.fileId, drag.fileName, drag.fraction, true);
+        update();
+        refreshHoverFromCursor();
+        event->accept();
+        return;
+    }
+
     // Pair of the code scrollbar claim in mousePressEvent: the drag ends where it
     // is; there is nothing to fire.
     if (m_codeBarDrag.valid()) {
@@ -2647,14 +2755,21 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
                          m_transcripts->lookup(key).hasResult));
                 }
             } else if (hit.startsWith("audio:")) {
+                // A waveform press never gets here (claimed above): this is the
+                // ring or the rest of the card, a play or a pause.
                 QStringList parts = hit.mid(6).split(":");
-                if (parts.size() >= 4) {
-                    const int fid = parts[0].toInt();
-                    const double frac = parts[1].toInt() / 1000.0;
-                    const bool onTrack = parts[2] == QLatin1String("1");
-                    const QString fname = parts.mid(3).join(":");
-                    if (fid > 0) emit audioClicked(fid, fname, frac, onTrack);
+                if (parts.size() >= 5) {
+                    const int msgId = parts[0].toInt();
+                    const int fid = parts[1].toInt();
+                    const double frac = parts[2].toInt() / 1000.0;
+                    const bool onTrack = parts[3] == QLatin1String("1");
+                    const QString fname = parts.mid(4).join(":");
+                    if (fid > 0) voiceCardAction(msgId, fid, fname, frac, onTrack);
                 }
+            } else if (hit.startsWith(QLatin1String("voicespeed:"))) {
+                // Only when the release is still on the chip.
+                if (hitTestAt(event->position().x(), event->position().y()) == hit)
+                    emit audioSpeedClicked();
             } else if (hit.startsWith("file:")) {
                 QStringList parts = hit.mid(5).split(":");
                 if (parts.size() >= 4) {
@@ -4149,21 +4264,103 @@ void ChatPainter::paintLinkCards(QPainter *p, const MessageLayout &ml, qreal off
     p->restore();
 }
 
-// An audio attachment: round play/pause control, a progress track, and a
-// clock. Painted instead of the generic document pill because a voice message
+// An audio attachment (a voice message or an audio file): a round play/pause
+// control, the clip's loudness as bars, the speed, and a line with its length.
+// Painted instead of the generic document pill because a voice message
 // answered by "📄 voice-message.mp3, 84 KB" tells you nothing you wanted to
 // know -- not how long it is, not whether you have heard it, and clicking it
-// only handed the file to whatever the OS opens .mp3 with.
+// only handed the file to whatever the OS opens .mp3 with. Same parts as TalQ
+// for Android's RichVoiceCard, in this app's calmer style.
 //
 // State comes from the ONE AudioPlayer: only the clip it currently holds shows
 // progress, everything else paints at rest. That is why the player is
 // single-slot -- the painter never has to decide between two playing bubbles.
+
+ChatPainter::VoiceCardRects ChatPainter::voiceCardRects(const QRectF &card) const
+{
+    VoiceCardRects r;
+    const qreal d = 34.0;
+    r.button = QRectF(card.left() + 2.0, card.center().y() - d / 2.0, d, d);
+
+    // The line under the bars: one line of the time font.
+    const qreal metaH = QFontMetricsF(m_theme.timeFont()).height();
+    const qreal waveLeft = card.left() + kAudioButtonZone;
+    r.meta = QRectF(waveLeft, card.bottom() - metaH - 3.0, 0, metaH);
+
+    // The chip is as wide as its widest label, so it does not change size as
+    // the speed steps.
+    const QFontMetricsF cfm(voiceChipFont());
+    qreal chipW = 0;
+    for (const QString &label : {QStringLiteral("1\u00D7"), QStringLiteral("1.5\u00D7"),
+                                 QStringLiteral("2\u00D7")})
+        chipW = qMax(chipW, cfm.horizontalAdvance(label));
+    chipW = qMax(34.0, chipW + 12.0);
+    const qreal chipH = qMax(20.0, cfm.height() + 6.0);
+
+    const qreal waveTop = card.top() + 4.0;
+    const qreal waveBottom = qMax(waveTop + 12.0, r.meta.top() - 2.0);
+    const qreal waveMid = (waveTop + waveBottom) / 2.0;
+    r.speed = QRectF(card.right() - kAudioRightPad - chipW, waveMid - chipH / 2.0, chipW, chipH);
+    const qreal waveRight = qMax(waveLeft + 8.0, r.speed.left() - 8.0);
+    r.wave = QRectF(waveLeft, waveTop, waveRight - waveLeft, waveBottom - waveTop);
+    r.meta.setRight(card.right() - kAudioRightPad);
+    return r;
+}
+
+QFont ChatPainter::voiceChipFont() const
+{
+    QFont f = m_theme.timeFont();
+    f.setWeight(QFont::DemiBold);
+    return f;
+}
+
+double ChatPainter::waveFraction(const VoiceCardRects &r, qreal x)
+{
+    return r.wave.width() > 1.0 ? qBound(0.0, (x - r.wave.left()) / r.wave.width(), 1.0) : 0.0;
+}
+
+bool ChatPainter::voiceUnplayed(const MessageLayout &ml) const
+{
+    return ml.isVoiceMessage && !ml.isOwn && !ml.isSystem
+        && m_played.unplayed(ml.messageId, ml.timestamp);
+}
+
+void ChatPainter::voiceCardAction(int messageId, int fileId, const QString &fileName,
+                                  double fraction, bool onTrack)
+{
+    if (fileId <= 0)
+        return;
+    // The user played or sought it: its bars may now be fetched whatever its
+    // size (up to the played limit), and it is marked heard once it plays.
+    for (const MessageLayout &ml : std::as_const(m_layouts)) {
+        if (ml.messageId != messageId || ml.fileId != fileId)
+            continue;
+        m_waveforms->request({ml.fileId, ml.fileEtag, ml.fileName, ml.fileSize}, ml.isVoiceMessage);
+        if (voiceUnplayed(ml)) {
+            m_playIntentMessage = messageId;
+            m_playIntentFile = fileId;
+        }
+        break;
+    }
+    emit audioClicked(fileId, fileName, fraction, onTrack);
+}
+
 void ChatPainter::paintAudioAttachment(QPainter *p, const MessageLayout &ml,
                                        const QRectF &fr)
 {
     const bool active  = m_audio && m_audio->currentFileId() == ml.fileId;
     const bool playing = active && m_audio->isPlaying();
-    const double frac  = active ? m_audio->progress() : 0.0;
+    const bool dragging = m_voiceDrag.valid() && m_voiceDrag.messageId == ml.messageId
+        && m_voiceDrag.fileId == ml.fileId;
+    const double frac  = dragging ? m_voiceDrag.fraction
+                                  : (active ? m_audio->progress() : 0.0);
+    const bool unplayed = voiceUnplayed(ml) && !active;
+    const VoiceCardRects r = voiceCardRects(fr);
+
+    // The bars: asked for while the card is on screen (observe() only queues).
+    const VoiceWaveform::Shape shape = m_waveforms->shape(ml.fileId, ml.fileEtag);
+    if (!shape.isValid())
+        m_waveforms->observe({ml.fileId, ml.fileEtag, ml.fileName, ml.fileSize});
 
     p->save();
     p->setRenderHint(QPainter::Antialiasing, true);
@@ -4171,24 +4368,34 @@ void ChatPainter::paintAudioAttachment(QPainter *p, const MessageLayout &ml,
     // NO pill behind this. The bubble is already the container, and the first
     // cut drew a filled surface pill inside it with a fully saturated accent
     // disc on top -- a container inside a container, and on an own-message
-    // bubble (which is itself accent-tinted) that put accent on accent. It was
-    // the loudest thing on the screen for the least important reason. The
-    // bubble carries the ground; this draws only the three things that mean
-    // something: a control, a position, a time.
+    // bubble (which is itself accent-tinted) that put accent on accent. The
+    // bubble carries the ground; this draws only what means something.
     // One ink for both bubble kinds: textPrimary is the scored pairing on
-    // each of them, so the track and clock derive from it by alpha rather
+    // each of them, so the bars and the text derive from it by alpha rather
     // than from a token that is only correct on one ground.
     const QColor ink = m_theme.textPrimary;
+    QColor muted = ink; muted.setAlphaF(0.72f);
+    QColor rest = ink;  rest.setAlphaF(0.30f);
 
     // ── Play / pause control ──
     // A RING, not a filled disc. The header's buttons established the rule for
-    // this app: calm at rest, accent reserved for the glyph. A 32px saturated
-    // circle is a call-to-action; a voice note is not one.
-    const qreal d = 30.0;
-    const QRectF btn(fr.left() + 2.0, fr.center().y() - d / 2.0, d, d);
+    // this app: calm at rest, accent reserved for the glyph. While the message
+    // waits to be heard, or plays, the ring is bolder and faintly washed (the
+    // "active" state of the Android card, without its solid fill).
+    const QRectF btn = r.button;
+    const qreal d = btn.width();
+    const bool strong = unplayed || playing;
+    const qreal ringW = strong ? 2.2 : 1.4;
+    if (strong) {
+        QColor wash = m_theme.accentText;
+        wash.setAlphaF(0.12f);
+        p->setPen(Qt::NoPen);
+        p->setBrush(wash);
+        p->drawEllipse(btn);
+    }
     p->setBrush(Qt::NoBrush);
-    p->setPen(QPen(m_theme.accentText, 1.4));
-    p->drawEllipse(btn.adjusted(0.7, 0.7, -0.7, -0.7));
+    p->setPen(QPen(m_theme.accentText, ringW));
+    p->drawEllipse(btn.adjusted(ringW / 2, ringW / 2, -ringW / 2, -ringW / 2));
 
     p->setPen(Qt::NoPen);
     p->setBrush(m_theme.accentText);
@@ -4213,41 +4420,130 @@ void ChatPainter::paintAudioAttachment(QPainter *p, const MessageLayout &ml,
         p->fillPath(tri, m_theme.accentText);
     }
 
-    // ── Track + clock ──
-    const qreal trackL = fr.left() + kAudioButtonZone;
-    const qreal trackR = fr.right() - kAudioRightPad;
-    const QString clock = active ? formatClock(m_audio->positionMs()) : QString();
-    QFont cf = m_theme.timeFont();
-    const QFontMetrics cfm(cf);
-    // The clock's width is RESERVED whether or not it is showing, so the track
-    // does not shorten by 40 px the instant playback starts.
-    const qreal clockW = cfm.horizontalAdvance(QStringLiteral("00:00")) + 10.0;
-
-    if (trackR - clockW > trackL + 8.0) {
-        const qreal barW = trackR - clockW - trackL;
-        const QRectF bar(trackL, fr.center().y() - 1.5, barW, 3.0);
-        // The rest-state track is the ink at low alpha rather than a theme
-        // token, because this sits on TWO different grounds (own and peer
-        // bubbles) and no single token is correct on both.
-        QColor base = ink; base.setAlphaF(0.22f);
+    // ── Waveform ──
+    const QRectF wave = r.wave;
+    if (shape.isValid() && wave.width() > 16.0) {
+        const int n = VoiceWaveform::kBars;
+        const qreal step = wave.width() / n;
+        const qreal barW = qMax(1.0, step * 0.58);
         p->setPen(Qt::NoPen);
-        p->setBrush(base);
+        for (int i = 0; i < n; ++i) {
+            const qreal amp = qBound(0.0, qreal(shape.bars.at(i)), 1.0);
+            const qreal h = qMax(2.0, wave.height() * (0.12 + 0.88 * amp));
+            const QRectF bar(wave.left() + i * step, wave.center().y() - h / 2.0, barW, h);
+            p->setBrush((i + 0.5) / n <= frac ? m_theme.accentText : rest);
+            p->drawRoundedRect(bar, barW / 2.0, barW / 2.0);
+        }
+        // The exact position while it moves or is dragged: a bar boundary
+        // alone is too coarse to read.
+        if (playing || dragging) {
+            const qreal x = wave.left() + wave.width() * frac;
+            p->setPen(QPen(muted, 1.0));
+            p->drawLine(QPointF(x, wave.top() + 1.0), QPointF(x, wave.bottom() - 1.0));
+        }
+    } else if (wave.width() > 8.0) {
+        // Shape not known (yet): the plain thin track, so nothing pretends to
+        // be a waveform.
+        const QRectF bar(wave.left(), wave.center().y() - 1.5, wave.width(), 3.0);
+        p->setPen(Qt::NoPen);
+        p->setBrush(rest);
         p->drawRoundedRect(bar, 1.5, 1.5);
         if (frac > 0.0) {
             p->setBrush(m_theme.accentText);
-            p->drawRoundedRect(QRectF(bar.left(), bar.top(), barW * frac, bar.height()), 1.5, 1.5);
-            // A head only while it is moving: it marks the exact position,
-            // which a filled bar alone is hard to read to the pixel.
-            p->drawEllipse(QPointF(bar.left() + barW * frac, bar.center().y()), 4.0, 4.0);
-        }
-        if (!clock.isEmpty()) {
-            QColor ct = ink; ct.setAlphaF(0.72f);
-            p->setPen(ct);
-            p->setFont(cf);
-            p->drawText(QRectF(trackR - clockW, fr.top(), clockW, fr.height()),
-                        Qt::AlignRight | Qt::AlignVCenter, clock);
+            p->drawRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * frac, bar.height()), 1.5, 1.5);
+            // A head marks the exact position, which a filled bar alone is
+            // hard to read to the pixel.
+            p->drawEllipse(QPointF(bar.left() + bar.width() * frac, bar.center().y()), 4.0, 4.0);
         }
     }
+
+    // ── Speed chip ──
+    {
+        const double rate = m_audio ? m_audio->rate() : 1.0;
+        // QString::number is locale-free: "1.5", never "1,5".
+        const QString label = QString::number(rate) + QChar(0x00D7);
+        QColor chipFill = ink;
+        chipFill.setAlpha(m_theme.isLight ? 16 : 14);   // the quote inset's wash
+        p->setPen(Qt::NoPen);
+        p->setBrush(chipFill);
+        p->drawRoundedRect(r.speed, 7.0, 7.0);
+        p->setFont(voiceChipFont());
+        p->setPen(ink);
+        p->drawText(r.speed, Qt::AlignCenter, label);
+    }
+
+    // ── Length, name, unheard dot ──
+    {
+        const QFont tf = m_theme.timeFont();
+        const QFontMetricsF tfm(tf);
+        p->setFont(tf);
+        const QRectF meta = r.meta;
+        qreal x = meta.left();
+        const qint64 duration = (active && m_audio->durationMs() > 0) ? m_audio->durationMs()
+                                                                     : shape.durationMs;
+        const auto drawPart = [&](const QString &text, const QColor &color) {
+            if (text.isEmpty() || x >= meta.right())
+                return;
+            const QString shown = tfm.elidedText(text, Qt::ElideRight, meta.right() - x);
+            p->setPen(color);
+            p->drawText(QRectF(x, meta.top(), meta.right() - x, meta.height()),
+                        Qt::AlignLeft | Qt::AlignVCenter, shown);
+            x += tfm.horizontalAdvance(shown);
+        };
+        if (duration <= 0) {
+            // Not known yet: what it is and, when the server said, its size.
+            QString what = ml.isVoiceMessage ? tr("Voice message") : tr("Audio");
+            if (ml.fileSize > 0) {
+                const qint64 s = ml.fileSize;
+                const QString size = s < 1024 ? QString::number(s) + QStringLiteral(" B")
+                    : s < 1024 * 1024 ? QString::number(s / 1024) + QStringLiteral(" KB")
+                    : QString::number(s / (1024.0 * 1024.0), 'f', 1) + QStringLiteral(" MB");
+                what += QStringLiteral(" \u00B7 ") + size;
+            }
+            drawPart(what, muted);
+        } else if (active && (playing || m_audio->positionMs() > 0)) {
+            drawPart(formatClock(m_audio->positionMs()), ink);
+            drawPart(QStringLiteral(" / ") + formatClock(duration), muted);
+        } else {
+            drawPart(formatClock(duration), ink);
+        }
+        // Waiting to be heard: a small accent disc beside the length (the
+        // Android card's countFill, which is accentText there too).
+        if (unplayed && x + 14.0 <= meta.right()) {
+            const qreal dotD = 7.0;
+            p->setPen(Qt::NoPen);
+            p->setBrush(m_theme.accentText);
+            p->drawEllipse(QRectF(x + 6.0, meta.center().y() - dotD / 2.0, dotD, dotD));
+            x += 6.0 + dotD;
+        }
+        // An audio file (not a recording): its name, which says what it is.
+        if (!ml.isVoiceMessage && !ml.fileName.isEmpty())
+            drawPart(QStringLiteral("  \u00B7  ") + ml.fileName, muted);
+    }
+    p->restore();
+}
+
+// The play mark of a video: a dark disc with a near-white triangle, the scrim
+// and ink of the time over a photo (paintImageTimeOverlay), legible over any
+// picture in any theme. Centred on `over`, sized from it.
+void ChatPainter::paintPlayMark(QPainter *p, const QRectF &over)
+{
+    const qreal d = qBound(20.0, qMin(over.width(), over.height()) * 0.35, 44.0);
+    const QRectF disc(over.center().x() - d / 2.0, over.center().y() - d / 2.0, d, d);
+    p->save();
+    p->setRenderHint(QPainter::Antialiasing, true);
+    p->setPen(Qt::NoPen);
+    p->setBrush(QColor(0, 0, 0, 150));
+    p->drawEllipse(disc);
+    const qreal s = d * 0.36;
+    const QPointF c = disc.center() + QPointF(s * 0.15, 0);   // a play triangle looks centred a little right
+    QPainterPath tri;
+    tri.moveTo(c.x() - s * 0.5, c.y() - s * 0.6);
+    tri.lineTo(c.x() + s * 0.6, c.y());
+    tri.lineTo(c.x() - s * 0.5, c.y() + s * 0.6);
+    tri.closeSubpath();
+    p->setBrush(QColor(248, 248, 248));
+    p->drawPath(tri);
     p->restore();
 }
 
@@ -4266,6 +4562,10 @@ void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qrea
 {
     QRectF fr = ml.fileRect.translated(0, offsetY);
     bool isImage = ml.fileMime.startsWith(QLatin1String("image/"));
+    // A lone video the server makes a preview of: drawn as that picture with
+    // the album tile's play mark (LayoutEngine sized it like a picture). A
+    // click still downloads it, as before. Without a preview: the file pill.
+    const bool videoPoster = ml.fileHasPreview && ml.fileMime.startsWith(QLatin1String("video/"));
 
     if (ml.albumIndex >= 0) {
         paintAlbumTile(p, ml, fr);
@@ -4277,9 +4577,10 @@ void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qrea
         return;
     }
 
-    if (isImage) {
+    if (isImage || videoPoster) {
         // Try to draw the loaded preview image
         QImage preview = fetchFilePreview(ml.fileId);
+        QRectF shown = fr;   // where the picture ended up (the play mark goes on it)
         const qreal radius = ml.imageBubble ? PainterTheme::radiusNormal
                                             : PainterTheme::radiusSmall;
         if (!preview.isNull()) {
@@ -4310,17 +4611,23 @@ void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qrea
                 p->setClipPath(clip);
                 p->drawImage(QPointF(imgX, fr.top()), scaled);
                 p->restore();
+                shown = QRectF(imgX, fr.top(), scaled.width(), scaled.height());
             }
         } else {
-            // Placeholder: surface rect with filename
+            // Placeholder: surface rect with filename (a video: its play mark
+            // alone, as an album's video tile).
             p->setPen(Qt::NoPen);
             p->setBrush(m_theme.bgSurface);
             p->drawRoundedRect(fr, radius, radius);
 
-            p->setPen(m_theme.textSecondary);
-            p->setFont(m_theme.timeFont());
-            p->drawText(fr, Qt::AlignCenter, ml.fileName);
+            if (!videoPoster) {
+                p->setPen(m_theme.textSecondary);
+                p->setFont(m_theme.timeFont());
+                p->drawText(fr, Qt::AlignCenter, ml.fileName);
+            }
         }
+        if (videoPoster)
+            paintPlayMark(p, shown);
     } else {
         // Non-image file: draw a pill with document icon + filename
         p->setPen(Qt::NoPen);
@@ -4484,26 +4791,8 @@ void ChatPainter::paintAlbumTile(QPainter *p, const MessageLayout &ml, const QRe
     }
     p->restore();
 
-    if (isVideo) {
-        // The dark scrim and near-white ink of the time over a photo
-        // (paintImageTimeOverlay): legible over any picture, in any theme.
-        const qreal d = qBound(20.0, qMin(fr.width(), fr.height()) * 0.35, 44.0);
-        const QRectF disc(fr.center().x() - d / 2.0, fr.center().y() - d / 2.0, d, d);
-        p->save();
-        p->setPen(Qt::NoPen);
-        p->setBrush(QColor(0, 0, 0, 150));
-        p->drawEllipse(disc);
-        const qreal s = d * 0.36;
-        const QPointF c = disc.center() + QPointF(s * 0.15, 0);   // a play triangle looks centred a little right
-        QPainterPath tri;
-        tri.moveTo(c.x() - s * 0.5, c.y() - s * 0.6);
-        tri.lineTo(c.x() + s * 0.6, c.y());
-        tri.lineTo(c.x() - s * 0.5, c.y() + s * 0.6);
-        tri.closeSubpath();
-        p->setBrush(QColor(248, 248, 248));
-        p->drawPath(tri);
-        p->restore();
-    }
+    if (isVideo)
+        paintPlayMark(p, fr);
 }
 
 // What marks ONE photo of an album: the highlight of a jump to it (a quote

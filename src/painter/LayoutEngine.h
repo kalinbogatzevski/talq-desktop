@@ -83,8 +83,10 @@ private:
     // function so tests can call the real recipe without this class's
     // dependencies.
 
-    /** Compute file attachment rect size. Returns {width, height}. */
+    /** Compute file attachment rect size. Returns {width, height}.
+     *  `videoPoster`: a lone video the server makes a preview of, sized like a
+     *  picture (16:9 until the preview's own shape is known). */
     static std::pair<qreal, qreal> fileRectSize(
         const QString &mime, qreal maxWidth, qreal maxThumbW,
-        qreal maxThumbH, qreal imageAspectRatio);
+        qreal maxThumbH, qreal imageAspectRatio, bool videoPoster = false);
 };

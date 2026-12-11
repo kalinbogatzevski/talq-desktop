@@ -3,6 +3,7 @@
 #include <QMainWindow>
 #include <QVector>
 #include <QPointer>
+#include <functional>
 #include <QSet>
 #include <QStackedWidget>
 #include <QLineEdit>
@@ -851,6 +852,21 @@ private:
     void sayVoiceRoute(talq::voice::Route route);
     QHash<int, QString> m_audioCache;
     QSet<int> m_audioFetching;
+    // The subset of m_audioFetching started by a voice card's waveform (quiet,
+    // capped): a play click joins it instead of being dropped, and falls back
+    // to the ordinary download if it fails.
+    QSet<int> m_audioQuietFetching;
+    // Who waits for a fetch in flight: called with the local path, or with an
+    // empty string when the fetch ended without the file.
+    QHash<int, QVector<std::function<void(const QString &)>>> m_audioWaiters;
     void playAudioAttachment(int fileId, const QString &fileName,
                              double fraction, bool onTrack);
+    // Where an attachment's local copy lives in the audio cache (one name per
+    // file id), shared by playback and the waveform fetch.
+    static QString audioCachePath(int fileId, const QString &fileName);
+    // The waveform's fetcher (VoiceWaveform::Fetcher): the clip into the SAME
+    // cache playback uses, quietly (no error box) and at most `maxBytes`.
+    void fetchAudioQuietly(int fileId, const QString &fileName, qint64 maxBytes,
+                           std::function<void(const QString &)> done);
+    void finishAudioFetch(int fileId, const QString &path);
 };

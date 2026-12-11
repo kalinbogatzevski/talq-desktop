@@ -18,6 +18,8 @@
 #include "painter/ClickFocusGuard.h"
 #include "core/AlbumLogic.h"
 #include "core/VoiceTranscriptService.h"
+#include "core/VoiceWaveform.h"
+#include "core/PlayedVoiceStore.h"
 
 class AudioPlayer;
 
@@ -94,6 +96,12 @@ public:
     QString myUserId() const { return m_myUserId; }
     void setMyUserId(const QString &id);
     VoiceTranscriptService *transcripts() const { return m_transcripts; }
+    // The voice cards' loudness bars. MainWindow installs its fetcher (the
+    // player's own download and cache) and clears it at sign-out.
+    VoiceWaveform *waveforms() const { return m_waveforms; }
+    // The account the "not heard yet" marks belong to (talq::accountScopeKey;
+    // empty when signed out).
+    void setVoiceAccount(const QString &scope);
     void setFederatedRoom(bool federated);
 
     // The open room's part of "may a task box be ticked" (TaskListLogic.h): can
@@ -189,6 +197,8 @@ signals:
     // and seek (a hit on the progress bar).
     void audioClicked(int fileId, const QString &fileName, double fraction,
                       bool onTrack);
+    // The speed chip of a voice card: step 1x -> 1.5x -> 2x -> 1x.
+    void audioSpeedClicked();
     // A poll card was clicked; the window opens the voting dialog.
     // The quote block on a reply was clicked: jump to the message it quotes.
     void quotedMessageClicked(int parentMessageId);
@@ -401,16 +411,38 @@ private:
     void paintAlbumTile(QPainter *p, const MessageLayout &ml, const QRectF &fr);
     void paintAlbumTileMarks(QPainter *p, const MessageLayout &ml, qreal offsetY);
     void paintSelectionCheck(QPainter *p, const QRectF &r, bool selected);
-    // Audio attachment: play/pause control + progress track + clock.
+    // Audio attachment (voice messages and audio files): play/pause ring,
+    // waveform, speed chip and a line with the length.
     void paintAudioAttachment(QPainter *p, const MessageLayout &ml, const QRectF &fr);
     static QString formatClock(qint64 ms);
+    // The centred play mark of a video (album tile and single video poster).
+    static void paintPlayMark(QPainter *p, const QRectF &over);
 
     // Geometry shared by the audio painter and the audio hit test, so a click
     // always lands on the control the pixels show. kAudioButtonZone is the
-    // width reserved on the left for the round button (8 px inset + the button
-    // + 8 px gap); everything right of it up to kAudioRightPad is the track.
+    // width reserved on the left for the round button (2 px inset + the button
+    // + gap); kAudioRightPad is the room right of the speed chip.
     static constexpr qreal kAudioButtonZone = 44.0;
-    static constexpr qreal kAudioRightPad   = 12.0;
+    static constexpr qreal kAudioRightPad   = 4.0;
+    // One voice card's parts, from its fileRect (canvas or widget coordinates
+    // alike: the same offset moves all of them). The ONLY place they are worked
+    // out: paint, hit test, drag and tooltip all call it.
+    struct VoiceCardRects {
+        QRectF button;   // the play/pause ring
+        QRectF wave;     // the waveform (a click or drag here seeks)
+        QRectF speed;    // the speed chip
+        QRectF meta;     // the line under the waveform: length, name, unheard dot
+    };
+    VoiceCardRects voiceCardRects(const QRectF &card) const;
+    QFont voiceChipFont() const;
+    // Where along the waveform `x` is, 0..1.
+    static double waveFraction(const VoiceCardRects &r, qreal x);
+    // A received voice message nobody has played here yet (PlayedVoiceStore).
+    bool voiceUnplayed(const MessageLayout &ml) const;
+    // A play, pause or seek on a card: asks for its waveform, remembers which
+    // message it was (to mark it heard once it plays) and emits audioClicked.
+    void voiceCardAction(int messageId, int fileId, const QString &fileName,
+                         double fraction, bool onTrack);
     static constexpr qreal kTranscriptActionGap = 12.0;
     QRectF transcriptActionRect(const MessageLayout &ml, const QString &action) const;
     void paintTranscriptBar(QPainter *p, const MessageLayout &ml, qreal offsetY);
@@ -471,6 +503,24 @@ private:
     // ── State ──
     MessageListModel *m_model = nullptr;
     AudioPlayer *m_audio = nullptr;
+    VoiceWaveform *m_waveforms = nullptr;
+    PlayedVoiceStore m_played;
+    // The message whose card asked to play `fileId`: marked heard when the
+    // player reports that clip PLAYING (not on the click, which may only start
+    // a download that fails).
+    int m_playIntentMessage = 0;
+    int m_playIntentFile = 0;
+    // A left press on a voice card's waveform, held: the bars follow the
+    // pointer and the release seeks. Claimed in mousePressEvent like the code
+    // scrollbar, so a drag over the bars never selects text or messages.
+    struct VoiceDrag {
+        int messageId = 0;
+        int fileId = 0;
+        QString fileName;
+        double fraction = 0.0;
+        bool valid() const { return messageId != 0 && fileId > 0; }
+    };
+    VoiceDrag m_voiceDrag;
     SignalingClient *m_signaling = nullptr;
     QString m_myUserId;
     int m_unreadBoundary = 0;

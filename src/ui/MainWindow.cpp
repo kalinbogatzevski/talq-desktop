@@ -28,6 +28,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
+#include <QSaveFile>
 #include "ConversationInfoDialog.h"
 #include "NewChatDialog.h"
 #include "PollDialog.h"
@@ -1675,7 +1676,15 @@ void MainWindow::buildChatPage()
         // this feature removes. If it cannot play, say why.
         QMessageBox::warning(this, tr("Cannot play audio"), reason);
     });
+    // A voice card's bars come from the clip itself, fetched into the same
+    // cache the player plays from, so playing it afterwards downloads nothing.
+    m_chatPainter->waveforms()->setFetcher(
+        [this](int fileId, const QString &fileName, qint64 maxBytes,
+               std::function<void(const QString &)> done) {
+            fetchAudioQuietly(fileId, fileName, maxBytes, std::move(done));
+        });
     m_chatPainter->setMyUserId(m_auth->userId());
+    m_chatPainter->setVoiceAccount(talq::accountScopeKey(m_auth->serverUrl(), m_auth->userId()));
     m_chatPainter->setSignaling(m_signaling);
     m_chatPainter->setTheme(m_themeId);
     // The same store SettingsDialog writes it to (and the theme lives in).
@@ -2756,6 +2765,11 @@ void MainWindow::buildChatPage()
             [this](int fileId, const QString &fileName, double frac, bool onTrack) {
         playAudioAttachment(fileId, fileName, frac, onTrack);
     });
+    // The speed chip: one speed for every clip, kept by the player.
+    connect(m_chatPainter, &ChatPainter::audioSpeedClicked, this, [this]() {
+        if (m_audio)
+            m_audio->setRate(AudioPlayer::nextRate(m_audio->rate()));
+    });
 
     connect(m_chatPainter, &ChatPainter::fileClicked, this,
             [this](int fileId, const QString &mime, const QString &fileName, int messageId) {
@@ -3064,6 +3078,8 @@ void MainWindow::buildChatPage()
     // Update userId when logged in
     connect(m_auth, &AuthManager::userInfoChanged, this, [this]() {
         m_chatPainter->setMyUserId(m_auth->userId());
+        // "Not heard yet" marks are kept per account (empty when signed out).
+        m_chatPainter->setVoiceAccount(talq::accountScopeKey(m_auth->serverUrl(), m_auth->userId()));
     });
 
     // Unsent drafts belong to the SESSION, not the process. Without this they
@@ -3077,6 +3093,8 @@ void MainWindow::buildChatPage()
             if (m_chatPainter) {
                 m_chatPainter->transcripts()->clear();
                 m_chatPainter->setFederatedRoom(false);
+                // Voice cards' bars were measured from files this account fetched.
+                m_chatPainter->waveforms()->clear();
             }
             m_composerDrafts.clear();
             m_scheduledReplyQuotes.clear();   // another account's message text and author name
@@ -6813,6 +6831,10 @@ void MainWindow::maybeLaunchPendingInstaller()
 // lands; every later click is instant. The cache is keyed by fileId, which is
 // the server's own immutable id for the file -- a name would collide the
 // moment two rooms each hold a "voice-message.mp3".
+//
+// `onTrack`: the click was on the waveform at `fraction`. On the clip that is
+// loaded that is a seek (and a paused clip plays on from there); on a card at
+// rest it starts the clip from that point, as the Android card does.
 void MainWindow::playAudioAttachment(int fileId, const QString &fileName,
                                      double fraction, bool onTrack)
 {
@@ -6821,41 +6843,45 @@ void MainWindow::playAudioAttachment(int fileId, const QString &fileName,
 
     const bool isCurrent = m_audio->currentFileId() == fileId;
 
-    // A seek only means anything on the clip that is already loaded. On any
-    // other row the click is "start this one" -- treating it as a seek would
-    // begin a recording somewhere in its middle because of where a finger
-    // happened to land.
     if (isCurrent && onTrack) {
         m_audio->seekFraction(fraction);
+        if (!m_audio->isPlaying())
+            m_audio->togglePause();
         return;
     }
     if (isCurrent) {
         m_audio->togglePause();
         return;
     }
+    const double start = onTrack ? fraction : -1.0;
 
     const auto cached = m_audioCache.constFind(fileId);
     if (cached != m_audioCache.constEnd() && QFileInfo::exists(*cached)) {
-        m_audio->play(fileId, *cached);
+        m_audio->play(fileId, *cached, start);
         return;
     }
 
+    if (m_audioFetching.contains(fileId)) {
+        // A play fetch is already running: one click is enough.
+        if (!m_audioQuietFetching.contains(fileId))
+            return;
+        // A voice card's waveform is fetching this clip: play when it lands.
+        // That fetch is quiet and capped, so if it ends without the file the
+        // ordinary download (which says why it failed) takes over.
+        m_audioWaiters[fileId].append([this, fileId, fileName, start](const QString &path) {
+            if (!path.isEmpty())
+                m_audio->play(fileId, path, start);
+            else
+                playAudioAttachment(fileId, fileName, qMax(0.0, start), start >= 0.0);
+        });
+        return;
+    }
     // One fetch at a time per file: a second click while the first is in
     // flight would start a second download writing the same path.
-    if (m_audioFetching.contains(fileId))
-        return;
     m_audioFetching.insert(fileId);
 
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
-                        + QStringLiteral("/audio");
-    QDir().mkpath(dir);
-    // The id keeps the name unique; the suffix keeps the decoder's type guess
-    // honest, since playbin's typefind is happier with a plausible extension.
-    // It comes from the sender's file name, so only letters and digits are
-    // kept (LocalFileName.h): "x.mp3:s" would name an NTFS stream, not a file.
-    const QString suffix = talq::safeCacheSuffix(QFileInfo(fileName).suffix());
-    const QString dest = dir + QStringLiteral("/%1").arg(fileId)
-                         + (suffix.isEmpty() ? QString() : QLatin1Char('.') + suffix);
+    const QString dest = audioCachePath(fileId, fileName);
+    QDir().mkpath(QFileInfo(dest).absolutePath());
 
     // Wait for THIS fetch to end, either way, then drop both handlers: saveFileAs
     // is shared with the image viewer, so a permanent handler here would try to
@@ -6866,27 +6892,95 @@ void MainWindow::playAudioAttachment(int fileId, const QString &fileName,
     // connected BEFORE the call, which can fail synchronously.
     struct FetchWait { QMetaObject::Connection saved, failed; };
     auto *wait = new FetchWait;
-    const auto finish = [this, wait, fileId]() {
+    const auto finish = [this, wait, fileId](const QString &path) {
         disconnect(wait->saved);
         disconnect(wait->failed);
         delete wait;
-        m_audioFetching.remove(fileId);
+        finishAudioFetch(fileId, path);
     };
     wait->saved = connect(m_messages, &MessageListModel::fileSavedAs, this,
-                          [this, finish, fileId, dest](const QString &savePath) {
+                          [this, finish, fileId, dest, start](const QString &savePath) {
         if (savePath != dest)
             return;                       // some other save finished first
-        finish();
-        m_audioCache.insert(fileId, savePath);
-        m_audio->play(fileId, savePath);
+        finish(savePath);
+        m_audio->play(fileId, savePath, start);
     });
     wait->failed = connect(m_messages, &MessageListModel::fileSaveFailed, this,
                            [finish, dest](const QString &destPath) {
         if (destPath == dest)
-            finish();
+            finish(QString());
     });
 
     m_messages->saveFileAs(fileId, fileName, dest);
+}
+
+QString MainWindow::audioCachePath(int fileId, const QString &fileName)
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
+                        + QStringLiteral("/audio");
+    // The id keeps the name unique; the suffix keeps the decoder's type guess
+    // honest, since playbin's typefind is happier with a plausible extension.
+    // It comes from the sender's file name, so only letters and digits are
+    // kept (LocalFileName.h): "x.mp3:s" would name an NTFS stream, not a file.
+    const QString suffix = talq::safeCacheSuffix(QFileInfo(fileName).suffix());
+    return dir + QStringLiteral("/%1").arg(fileId)
+           + (suffix.isEmpty() ? QString() : QLatin1Char('.') + suffix);
+}
+
+// A fetch of fileId ended: with the file at `path` (it joins the cache), or
+// without it (empty). Everyone waiting is told, in the order they asked.
+void MainWindow::finishAudioFetch(int fileId, const QString &path)
+{
+    m_audioFetching.remove(fileId);
+    m_audioQuietFetching.remove(fileId);
+    if (!path.isEmpty())
+        m_audioCache.insert(fileId, path);
+    const QVector<std::function<void(const QString &)>> waiters = m_audioWaiters.take(fileId);
+    for (const auto &w : waiters)
+        w(path);
+}
+
+// The voice card's fetch for its waveform. Through fetchFileBytes, which fails
+// through its callback only (never the model's modal error box: a card that is
+// merely on screen must not raise one), with a byte cap and a stall timeout.
+// The bytes are written to the very path playback uses, so a play afterwards
+// finds them in m_audioCache and downloads nothing.
+void MainWindow::fetchAudioQuietly(int fileId, const QString &fileName, qint64 maxBytes,
+                                   std::function<void(const QString &)> done)
+{
+    if (!m_messages || fileId <= 0) {
+        done(QString());
+        return;
+    }
+    const auto cached = m_audioCache.constFind(fileId);
+    if (cached != m_audioCache.constEnd() && QFileInfo::exists(*cached)) {
+        done(*cached);
+        return;
+    }
+    // Any fetch of this clip already running (a play's or another card's):
+    // wait for it rather than download the same bytes twice.
+    if (m_audioFetching.contains(fileId)) {
+        m_audioWaiters[fileId].append(std::move(done));
+        return;
+    }
+    m_audioFetching.insert(fileId);
+    m_audioQuietFetching.insert(fileId);
+    m_audioWaiters[fileId].append(std::move(done));
+    const QString dest = audioCachePath(fileId, fileName);
+    m_messages->fetchFileBytes(fileId, maxBytes, this,
+        [this, fileId, dest](const QByteArray &bytes, const QString &error) {
+        QString path;
+        if (error.isEmpty() && !bytes.isEmpty() && QDir().mkpath(QFileInfo(dest).absolutePath())) {
+            // Whole or not at all: the player must never open half a file.
+            QSaveFile out(dest);
+            if (out.open(QIODevice::WriteOnly) && out.write(bytes) == bytes.size() && out.commit())
+                path = dest;
+        }
+        if (path.isEmpty())
+            qInfo() << "Voice waveform: could not fetch file" << fileId
+                    << (error.isEmpty() ? QStringLiteral("write failed") : error);
+        finishAudioFetch(fileId, path);
+    });
 }
 
 void MainWindow::scheduleReminder(int messageId, const QDateTime &when)

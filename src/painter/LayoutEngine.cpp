@@ -54,6 +54,7 @@ static void readModelRow(MessageLayout &ml, QAbstractListModel *model, int model
     ml.fileHideDownload =
         model->data(idx, MessageListModel::FileHideDownloadRole).toBool();
     ml.fileHasPreview = !model->data(idx, MessageListModel::FilePreviewRole).toString().isEmpty();
+    ml.fileEtag = model->data(idx, MessageListModel::FileEtagRole).toString();
 
     ml.isOwn = (ml.actorId == myUserId);
 }
@@ -79,12 +80,38 @@ static void collectEmojiRuns(MessageLayout &ml)
     }
 }
 
+// A lone video with a server preview: drawn as its picture with a play mark,
+// like an album's video tile. Without a preview it stays the file pill.
+static bool isVideoPoster(const MessageLayout &ml)
+{
+    return ml.hasFile && ml.albumIndex < 0 && ml.fileHasPreview
+        && ml.fileMime.startsWith(QLatin1String("video/"));
+}
+
+// The body of a file message the sender wrote nothing to: Message::fromJson
+// turns the server's "{file}" into "📄 <name>". Under a voice card or a video
+// poster that line only repeats what the card shows, so the layout leaves it
+// out of the DOCUMENT; ml.bodyHtml stays as it is for copy, reply and forward.
+static bool bodyIsOnlyFileName(const MessageLayout &ml)
+{
+    if (!ml.hasFile || ml.fileName.isEmpty())
+        return false;
+    QString text = ml.bodyHtml;
+    text.remove(s_htmlTagRe);
+    return text.trimmed() == QStringLiteral("\U0001F4C4 ") + ml.fileName.toHtmlEscaped();
+}
+
 std::pair<qreal, qreal> LayoutEngine::fileRectSize(
     const QString &mime, qreal maxWidth, qreal maxThumbW,
-    qreal maxThumbH, qreal imageAspectRatio)
+    qreal maxThumbH, qreal imageAspectRatio, bool videoPoster)
 {
     bool isImage = mime.startsWith(QLatin1String("image/"));
-    if (isImage && imageAspectRatio > 0.01) {
+    // A video poster whose preview has not arrived yet is laid out 16:9, the
+    // usual shape of a video; the preview's own shape replaces it when it lands
+    // (ChatPainter re-lays the row out, as for a picture).
+    if (videoPoster && imageAspectRatio <= 0.01)
+        imageAspectRatio = 9.0 / 16.0;
+    if ((isImage || videoPoster) && imageAspectRatio > 0.01) {
         // imageAspectRatio is height/width. Size the rect TIGHT to the image:
         // begin from the max thumb width, and if the resulting height would
         // exceed the cap (portrait / tall images) shrink the WIDTH back to keep
@@ -100,11 +127,12 @@ std::pair<qreal, qreal> LayoutEngine::fileRectSize(
         return {w, h};
     }
     // An audio attachment is a transport, not a document: a play control, a
-    // progress track and a clock. It gets a fixed compact width rather than
-    // the full content width -- a 40-second voice note stretched across the
-    // whole bubble reads as a much longer recording than it is.
+    // waveform, the speed and a line with its length. It gets a fixed compact
+    // width rather than the full content width -- a 40-second voice note
+    // stretched across the whole bubble reads as a much longer recording than
+    // it is. ChatPainter::voiceCardRects divides it up.
     if (mime.startsWith(QLatin1String("audio/")))
-        return {qMin(maxWidth, 300.0), 48.0};
+        return {qMin(maxWidth, 300.0), 56.0};
 
     return {maxWidth, 44.0};
 }
@@ -223,14 +251,21 @@ MessageLayout LayoutEngine::computeLayout(
     // padding, rounded to the bubble radius, and the timestamp floats over the
     // bottom-right on a scrim. Removes the dead padding a photo otherwise sits
     // inside, plus the separate timestamp row beneath it.
+    const bool videoPoster = isVideoPoster(ml);
+    // Only the file's name in the body (see bodyIsOnlyFileName): a voice card
+    // or a video poster shows the file itself, so the line is not drawn.
+    const bool dropFileNameLine = bodyIsOnlyFileName(ml)
+        && (videoPoster || ml.fileMime.startsWith(QLatin1String("audio/")));
     {
         QString imgBody = ml.bodyHtml;
         imgBody.remove(s_htmlTagRe);
+        // A video poster takes the same edge-to-edge bubble as a photo, also
+        // before its preview has come (then 16:9, see fileRectSize).
         const bool pureImage =
             ml.hasFile
-            && ml.fileMime.startsWith(QLatin1String("image/"))
-            && imageAspectRatio > 0.01
-            && imgBody.trimmed().isEmpty()
+            && ((ml.fileMime.startsWith(QLatin1String("image/")) && imageAspectRatio > 0.01)
+                || videoPoster)
+            && (imgBody.trimmed().isEmpty() || (videoPoster && dropFileNameLine))
             && ml.replyToText.isEmpty()
             && ml.reactions.isEmpty();
         if (pureImage) {
@@ -240,7 +275,7 @@ MessageLayout LayoutEngine::computeLayout(
             // capped by the bubble's max width and the per-side thumb cap.
             const qreal imgMaxW = qMin(bubbleMaxWidth - avatarCol - margin, maxThumbW);
             auto [iw, ih] = fileRectSize(ml.fileMime, imgMaxW, imgMaxW,
-                                         maxThumbH, imageAspectRatio);
+                                         maxThumbH, imageAspectRatio, videoPoster);
             ml.imageBubble  = true;
             ml.bubbleRect   = QRectF(bubbleLeft, y, iw, ih);
             ml.fileRect     = ml.bubbleRect;
@@ -263,14 +298,16 @@ MessageLayout LayoutEngine::computeLayout(
     // selected and copied like the text. Only the document gets it: ml.bodyHtml
     // stays the message's own (the menu's Copy, Reply and Forward read it). A div,
     // not a <p>, which Qt gives 12 px margins above and below. Server text: escaped.
-    QString docHtml = ml.bodyHtml;
+    QString docHtml = dropFileNameLine ? QString() : ml.bodyHtml;
     if (transcript.showText)
         docHtml += QStringLiteral("<div class='transcript'>")
             + transcript.text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))
             + QStringLiteral("</div>");
     ml.bodyDoc = talq::createBodyDoc(docHtml, maxContentW, theme);
-    qreal bodyIdealW = ml.bodyDoc->idealWidth();
-    qreal bodyH = ml.bodyDoc->size().height();
+    // An empty document still measures one blank line: nothing to show takes no room.
+    const bool emptyDoc = docHtml.isEmpty();
+    qreal bodyIdealW = emptyDoc ? 0.0 : ml.bodyDoc->idealWidth();
+    qreal bodyH = emptyDoc ? 0.0 : ml.bodyDoc->size().height();
 
     // ── Determine content width (shrink-to-fit) ──
     qreal neededW = qMax(bodyIdealW, timeW);
@@ -281,7 +318,8 @@ MessageLayout LayoutEngine::computeLayout(
     if (ml.hasFile) {
         qreal maxThumbW = ml.isOwn ? 200.0 : 350.0;
         qreal maxThumbH = ml.isOwn ? 150.0 : 250.0;
-        auto [fw, fh] = fileRectSize(ml.fileMime, maxContentW, maxThumbW, maxThumbH, imageAspectRatio);
+        auto [fw, fh] = fileRectSize(ml.fileMime, maxContentW, maxThumbW, maxThumbH, imageAspectRatio,
+                                     videoPoster);
         neededW = qMax(neededW, fw);
     }
     if (!ml.reactions.isEmpty()) neededW = qMax(neededW, 100.0);
@@ -295,7 +333,7 @@ MessageLayout LayoutEngine::computeLayout(
     // Re-layout body if width changed
     if (qAbs(contentW - maxContentW) > 1) {
         ml.bodyDoc = talq::createBodyDoc(docHtml, contentW, theme);
-        bodyH = ml.bodyDoc->size().height();
+        bodyH = emptyDoc ? 0.0 : ml.bodyDoc->size().height();
     }
 
     // ── Detect emoji cluster runs (read-only; no document mutation) ──
@@ -316,7 +354,8 @@ MessageLayout LayoutEngine::computeLayout(
     if (ml.hasFile) {
         qreal maxThumbW = ml.isOwn ? 200.0 : 350.0;
         qreal maxThumbH = ml.isOwn ? 150.0 : 250.0;
-        auto [fileW, fileH] = fileRectSize(ml.fileMime, contentW, maxThumbW, maxThumbH, imageAspectRatio);
+        auto [fileW, fileH] = fileRectSize(ml.fileMime, contentW, maxThumbW, maxThumbH, imageAspectRatio,
+                                           videoPoster);
         ml.fileRect = QRectF(contentX, y, fileW, fileH);
         y += fileH + 4;
     }
