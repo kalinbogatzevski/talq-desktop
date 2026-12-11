@@ -10,15 +10,15 @@ Your team chat as a real desktop app: instant open, near-zero idle, built to be 
 
 For your phone: **[TalQ for Android](https://github.com/kalinbogatzevski/talq-android)**, the same design with chat, topics, files, notifications and calls.
 
-<sub>Current line: **St Anna** — **1.2.x**, stable (odd minor = beta, even = stable), named for 9 December, the day the Orthodox Church keeps the Conception of the Mother of God by St Anna (Aninden in Bulgaria). Earlier lines: **Student Day** (1.1, the beta it promotes), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
+<sub>Current lines (odd minor = beta, even = stable): **UNICEF Day** — **1.4.x**, stable, named for 11 December 1946, the day the United Nations created UNICEF; and **Ignazhden** — **1.5.x**, beta, named for 20 December, when the Christmas season begins in Bulgarian tradition. Earlier lines: **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
 
 </div>
 
 > ⚠️ **Status:** Chat is the solid, daily-driver core. **Audio/video calls,
-> simulcast quality switching, and screen sharing work end to end** and are
-> verified in real two-party use (one-to-one and conference calls, all routed through the MCU). The remaining work
-> is breadth of cross-network/NAT hardening and multi-party validation beyond
-> two peers.
+> simulcast quality switching, and screen sharing work end to end** and are in
+> daily use, in one-to-one and group calls alike, all routed through the MCU. The
+> remaining work is breadth: more networks, firewalls and devices, and larger
+> meetings.
 >
 > **Every call needs a Talk High Performance Backend** on the server — one-to-one
 > and group alike: TalQ does not implement Talk's internal signaling. On a Nextcloud with internal signaling only,
@@ -63,7 +63,14 @@ eventually you rebuild the part that's between you and the work.
 - **Messaging** — message bubbles, threads, replies with quoted context,
   reactions, read receipts, date separators, in-conversation search.
 - **Files** — share from disk or Nextcloud, image previews, and a
-  per-conversation "shared files" view.
+  per-conversation "shared files" view. A run of photos from one person is
+  drawn as one **album**; videos show a still with a play mark. **Forward**
+  always delivers the file, even one somebody else sent you.
+- **Voice messages** — a card with the message's own waveform (click or drag
+  to jump), its length, a speed button that keeps the voice's pitch, and a dot
+  on the ones you have not played. Where your server offers speech-to-text,
+  **Transcribe** turns one into text you can copy, in the language you choose;
+  the audio goes only to your own server.
 - **Live updates** — long-poll for new messages; native notifications and
   a tray that stays out of the way. If the server drops off the network, a
   quiet "Connecting…" strip says so while you keep reading and scrolling
@@ -89,6 +96,13 @@ eventually you rebuild the part that's between you and the work.
   server**, so a job title, a team or a desk extension appears without
   anyone shipping a new TalQ build. See *Cards from your own systems*.
 - **Four themes** — Ember, Warm, Vivid, Paper. Calm, warm, fast.
+- **Your size, your sounds** — Ctrl+= / Ctrl+- zoom the whole window from 80 %
+  to 200 %. Direct messages, groups and any single chat can each have a sound
+  of their own, and an **Unread** button (Ctrl+Shift+U) shows only what is
+  waiting.
+- **Settings that follow you** — turn on Sync and your theme, chat background,
+  list order and sounds follow you between TalQ for desktop and TalQ for
+  Android, kept in one small hidden file in your own Nextcloud Files.
 - **Built to idle** — QPainter-on-QWidget rendering, no web engine; near-
   zero CPU at rest.
 - **Self-tested** — a suite of headless logic tests runs on every build,
@@ -339,18 +353,18 @@ TalQ is what I use every day, but it's honest about where it is:
 - **Solid:** chat, threads, reactions, file sharing, search,
   notifications, the conversation list — the things I rely on for hours a
   day.
-- **Solid in two-party use:** **audio/video calls, simulcast quality
-  switching, and screen sharing.** The WebRTC pipeline is verified working
-  end to end in real one-to-one and group calls, all routed through the MCU —
+- **Solid in daily use:** **audio/video calls, simulcast quality
+  switching, and screen sharing.** The WebRTC pipeline works end to end in
+  real one-to-one and group calls, all routed through the MCU —
   hardware H264, three-layer simulcast publishing with auto + manual
   substream selection, screen sharing with live-thumbnail picker — with
   crash barriers so a media failure can't take the app down. A headless
   self-test suite (`talq-call-test`, kept in the development repository, not
   this public one) asserts the entire publish + subscribe path against the
   MCU on every release.
-- **Multi-party (3+ peers):** works, but hasn't been validated as
-  exhaustively as 1:1; field reports from larger meetings are the most
-  useful contribution right now.
+- **Larger meetings:** group calls work and are in daily use, but have had
+  less testing than calls between a few people; field reports from larger
+  meetings are the most useful contribution right now.
 - **Newer, less proven:** the **person card** and the **shift status** it
   can show. Both have been in stable since 0.70 but have less field
   mileage than anything above. The card falls back to name, picture and
