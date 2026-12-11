@@ -9,6 +9,7 @@
 #include "SignalingClient.h"
 #include "VideoFrameProvider.h"
 #include "FrameHandoff.h"
+#include "LossKeyframeRequest.h"
 
 /**
  * Receive-only GStreamer webrtcbin pipeline for MCU subscription.
@@ -92,6 +93,14 @@ private:
     QTimer *m_rxStatsTimer = nullptr;
     quint64 m_rxPrevPushed = 0, m_rxPrevLost = 0, m_rxPrevRtx = 0, m_rxPrevRtxOk = 0;
     void logRxStats();
+    // Keyframe requests on packet loss (#199), the camera receiver's code through
+    // LossKeyframeRequest.h; see createVideoChain. Never null; start() makes a fresh cell per
+    // pipeline (a stopped one never restarts). The rest is main thread only.
+    std::shared_ptr<talq::LossPliCell> m_lossPli{std::make_shared<talq::LossPliCell>()};
+    bool    m_lossPliOn = false;      // false when TALQ_NO_LOSS_PLI switched it off
+    gulong  m_deepAddedId = 0;        // the depayloader watch on m_pipeline
+    QTimer *m_lossTickTimer = nullptr; // 2 s follow-up (talq::losspli::followUpLoss)
+    quint64 m_rxPrevLossPli = 0;      // m_lossPli->plis at the last [SCREENRX] line
     bool m_audioChainCreated = false;
     QString m_videoCodec;    // "VP8", "H264"
     QString m_videoDecoder;  // "NVDEC", "DXVA", "Software"

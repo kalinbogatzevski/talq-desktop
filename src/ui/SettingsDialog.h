@@ -213,6 +213,7 @@ private:
     QComboBox *m_speakerCombo = nullptr;
     QComboBox *m_cameraCombo = nullptr;
     QComboBox *m_cameraQualityCombo = nullptr;
+    QCheckBox *m_keepFullFpsCheck = nullptr;   // "Keep full frame rate in dim light"
     QCheckBox *m_noiseSuppression = nullptr;
     QCheckBox *m_autoGainControl = nullptr;
     QCheckBox *m_echoCancellation = nullptr;

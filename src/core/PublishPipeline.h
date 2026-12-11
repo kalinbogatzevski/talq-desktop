@@ -267,6 +267,11 @@ public:
     // (CallManager::onLoadTick).
     struct EncQueueFlow { long long in = 0; long long out = 0; long long elapsedNs = 0; };
     EncQueueFlow encQueueFlow();
+    // How many times the camera enc-queue was full ("overrun": it then drops a frame) since the
+    // last call, and zeroes the count. A running total of its own: the [VIDQ] line's count is
+    // zeroed every second by logVidq, so it cannot be read over a longer window. For tests
+    // (call_test's camera-toggle pass bar). Main thread: start() replaces the cell there.
+    quint64 takeEncQueueOverruns();
 
     // The send-fps cap the shared videorate applies now: setLoadCaps' fps where the fps-adapt
     // path runs and it is below 30 (applySharedFramerate); 0 = no cap, the camera's rate passes.
@@ -322,6 +327,11 @@ signals:
     // CallManager handles the disable→enable re-arm so the camera comes
     // up via permissive negotiation (the guaranteed-working escape).
     void cameraNegotiationFailed();
+    // The camera delivered its first frame since enableCamera() or since
+    // reArmCameraSource() restarted the source. Main thread. CallManager uses it
+    // for "Keep full frame rate in dim light" (CameraExposurePriority.h). Not
+    // emitted for the TALQ_PUB_TESTSRC test source, which is no camera.
+    void cameraFramesFlowing();
 
 public slots:
     void pollBus();  // called from CallManager's GLib timer
@@ -466,7 +476,8 @@ private:
         std::array<std::atomic<quint64>, 13> counts{};
         std::array<std::atomic<bool>, 13> installed{};
         std::array<std::atomic<quint64>, 3> wireTotals{}; // full-call RTP bytes for [NETQ]
-        std::atomic<quint64> overruns{0};
+        std::atomic<quint64> overruns{0};       // since the last [VIDQ] line (logVidq zeroes it every second)
+        std::atomic<quint64> overrunsTotal{0};  // since the last takeEncQueueOverruns(); nothing else zeroes it
     };
     struct VidqProbeCtx { std::shared_ptr<VidqCell> cell; int point; bool cameraCaps; bool firstBufferSeen = false; };
     std::shared_ptr<VidqCell> m_vidq{std::make_shared<VidqCell>()};
@@ -790,6 +801,9 @@ private:
     // reset to Auto and let CallManager re-arm via permissive.
     bool m_camForcedCapsActive = false;
     std::atomic<bool> m_camFirstFrameSeen{false};
+    // Armed by enableCamera() and reArmCameraSource(), taken by the next preview
+    // frame, which then emits cameraFramesFlowing() once.
+    std::atomic<bool> m_camFramesNoticePending{false};
     QTimer m_camStartWatchdog;
     // 0.52.13 — STALL-AWARE self-heal. The MF source reader can leak ONE frame
     // then stall (Intel MF/D3D concurrency, esp. while a screen-share is using

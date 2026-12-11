@@ -597,6 +597,9 @@ private:
     void startRingtone();
     void stopRingtone();
     int videoDeviceIndex() const;
+    // Turns the camera's auto-exposure priority off when Settings > Camera >
+    // "Keep full frame rate in dim light" is on (CameraExposurePriority.h).
+    void applyKeepFullFpsInDimLight(const char *why);
     bool preferHd1080() const;
     void broadcastMediaState(const QString &media, bool enabled);
     void updateCallFlags();

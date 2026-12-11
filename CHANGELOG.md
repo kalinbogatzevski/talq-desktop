@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.4.1 "UNICEF Day" — STABLE (2026-12-11)
+
+Calls that keep their quality and recover from trouble, a camera option for dark rooms, and a splash screen
+with a little life in it.
+
+- **Call quality comes back after a busy moment**: when TalQ lowered your video because the computer was
+  busy, it could stay low for the rest of the call. It now tries one step better after 30 calm seconds, and
+  waits longer before trying again if the computer still cannot keep up.
+- **The splash screen moves**: while TalQ gets ready, a short voice waveform under the version breathes from
+  left to right. With Windows' animation effects turned off it stands still.
+- **A screen share that lost packets recovers its picture at once** instead of showing damage until the next full
+  picture: TalQ now asks the sharer for a fresh picture as soon as a packet is lost, as it already did for cameras.
+- **Call diagnostics**: the network line of the debug log no longer shows every received-video figure as "n/a" when
+  the connection lists a second, empty video stream.
+- **New: Keep full frame rate in dim light** (Settings > Camera, off by default, per camera). In a dark room many
+  webcams slow down to brighten the picture; measured on one laptop camera, about 8 frames a second instead of 19.
+  With this on, TalQ turns that camera behaviour off while your camera is on in a call, and puts it back afterwards
+  (also after a crash, at the next start). The picture may be darker.
+
 ## v1.4.0 "UNICEF Day" — STABLE (2026-12-11)
 
 Promotes the 1.3.x line: voice messages with a waveform you can read and transcribe, videos with a picture,

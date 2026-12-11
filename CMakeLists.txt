@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.4.0 LANGUAGES CXX)
+project(talq VERSION 1.4.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,6 +105,7 @@ qt_add_executable(talq
     src/models/MessageListModel.cpp
     src/models/ThreadListModel.cpp
     src/core/PublishPipeline.cpp
+    src/core/CameraExposurePriority.cpp
     src/core/AudioDeviceLog.cpp
     src/core/SubscribePipeline.cpp
     src/core/SubscribeWebrtcSrc.cpp
@@ -597,6 +598,11 @@ if(WIN32)
     endif()
     # dxgi: #74 hardware-encoder probe GPU signature (adapter LUID + driver ver).
     target_link_libraries(talq PRIVATE dwmapi winmm ole32 uuid dbghelp dxgi wtsapi32)
+    # "Keep full frame rate in dim light" (src/core/CameraExposurePriority.cpp):
+    # static GUID libraries only, mfuuid (MF_DEVSOURCE_*) and strmiids
+    # (IID_IKsControl). mf.dll / mfplat.dll are loaded at run time on purpose
+    # (not linked): an import would stop talq.exe starting on Windows N editions.
+    target_link_libraries(talq PRIVATE mfuuid strmiids)
 endif()
 
 install(TARGETS talq RUNTIME DESTINATION bin)

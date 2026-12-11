@@ -1,4 +1,5 @@
 #include "core/CallManager.h"
+#include "core/CameraExposurePriority.h"   // "Keep full frame rate in dim light"
 
 #include "core/BackgroundEngine.h"
 #include "core/MicInUse.h"
@@ -644,6 +645,19 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
     if (m_deviceManager)
         connect(m_deviceManager, &MediaDeviceManager::selectedChanged,
                 this, &CallManager::onDeviceSelectionChanged);
+    // "Keep full frame rate in dim light" switched in Settings during a call: off
+    // puts the camera's setting back at once, on applies it at once if the camera
+    // is already delivering frames (otherwise its first frame will).
+    if (m_deviceManager)
+        connect(m_deviceManager, &MediaDeviceManager::keepFullFpsInDimLightChanged, this, [this]() {
+            if (!m_publishPipeline) return;
+            if (m_deviceManager->keepFullFpsInDimLight()) {
+                if (m_publishPipeline->isCameraOn() && m_publishPipeline->cameraFirstFrameSeen())
+                    applyKeepFullFpsInDimLight("setting turned on");
+            } else {
+                CameraExposurePriority::release(m_publishPipeline, "setting turned off");
+            }
+        });
     // A mic or camera switch waits while signaling is down (the rebuilt
     // publisher's offer would be dropped); look again once it is back.
     connect(m_signaling, &SignalingClient::connectedChanged, this, [this]() {
@@ -2854,6 +2868,17 @@ bool CallManager::buildAndStartPublisher(bool ringPrebuild)
             m_publishPipeline->enableCamera(videoDeviceIndex(), preferHd1080());
         });
     });
+
+    // "Keep full frame rate in dim light": the camera is delivering frames (first
+    // frame after a camera-on, or after the stall watchdog restarted the source).
+    // The restore needs no wiring here: PublishPipeline releases it itself when its
+    // camera goes off or it is stopped, a path every teardown below goes through.
+    {
+        PublishPipeline *pp = m_publishPipeline;
+        connect(m_publishPipeline, &PublishPipeline::cameraFramesFlowing, this, [this, pp]() {
+            if (pp == m_publishPipeline) applyKeepFullFpsInDimLight("camera started");
+        });
+    }
 
     connect(m_publishPipeline, &PublishPipeline::iceCandidateReady,
             this, [this, pubSid](const QString &candidate, int mline, const QString &mid) {
@@ -6148,6 +6173,22 @@ void CallManager::setScreenShareQuality(int level)
     const quintptr wh = m_ssWindowHandle;
     stopScreenShare();
     startScreenShare(mi, wh);
+}
+
+// "Keep full frame rate in dim light" (CameraExposurePriority.h): turn the
+// camera's auto-exposure priority off for the live publisher's camera, if the
+// option is on for it. Never blocks: the camera work runs on its own thread.
+void CallManager::applyKeepFullFpsInDimLight(const char *why)
+{
+    if (!m_publishPipeline || !m_deviceManager) return;
+    if (!m_publishPipeline->isCameraOn()) return;
+    if (!m_deviceManager->keepFullFpsInDimLight()) return;
+    // The camera the publisher was built on: the same index it was given.
+    const int idx = videoDeviceIndex();
+    const QVector<MediaDevice> &cams = m_deviceManager->videoInputs();
+    QString id, name;
+    if (idx >= 0 && idx < cams.size()) { id = cams[idx].id; name = cams[idx].name; }
+    CameraExposurePriority::apply(m_publishPipeline, id, name, why);
 }
 
 int CallManager::videoDeviceIndex() const

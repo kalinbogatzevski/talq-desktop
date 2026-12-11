@@ -435,7 +435,7 @@ GstPadProbeReturn onDepayEvent(GstPad *pad, GstPadProbeInfo *info, gpointer user
     if (nextGapMs == 0) {
         cell.skipped.fetch_add(1, std::memory_order_relaxed);
         if (pausing)
-            qInfo().nospace() << "[RXKEY] " << cell.tag.constData()
+            qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData()
                               << ": loss continuous, keyframe requests paused until the loss stops"
                               << keyPeriodText(periodUs).constData();
         return GST_PAD_PROBE_OK;
@@ -449,7 +449,7 @@ GstPadProbeReturn onDepayEvent(GstPad *pad, GstPadProbeInfo *info, gpointer user
     QByteArray seqText;                              // rtpulpfecdec removes the seqnum it could not repair
     if (const GstStructure *ls = gst_event_get_structure(ev); ls && gst_structure_get_uint(ls, "seqnum", &seq))
         seqText = " seq " + QByteArray::number(seq);
-    qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": lost packet" << seqText.constData()
+    qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData() << ": lost packet" << seqText.constData()
                       << " -> keyframe request #" << n
                       << (taken ? "" : " REFUSED upstream (nothing sent)")
                       << ", next one no sooner than " << nextGapMs << " ms"
@@ -544,17 +544,17 @@ void closeKeyframe(SubscribeWebrtcSrc::LossPliCell &cell, qint64 openUs)
         }
     }
     if (!learned.isEmpty())
-        qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << learned.constData();
+        qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData() << learned.constData();
     if (damaged) {
         // Not a repair. Said only while a request waits for its answer, so it stays rare.
         if (awaitedUs != 0)
-            qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": a keyframe came after request #"
+            qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData() << ": a keyframe came after request #"
                               << awaitedN << " but is damaged (a packet of it was lost, or it began below"
                               << " its first slice); still waiting" << keyPeriodText(periodUs).constData();
         return;
     }
     if (awaitedUs != 0)
-        qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": keyframe arrived "
+        qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData() << ": keyframe arrived "
                           << qMax<qint64>(0, (openUs - awaitedUs) / 1000) << " ms after request #" << awaitedN
                           << keyPeriodText(periodUs).constData();
 }
@@ -683,7 +683,7 @@ void requestKeyframeIfStillNeeded(SubscribeWebrtcSrc::LossPliCell &cell)
     if (!due) {
         gst_object_unref(pad);
         if (heldNow)
-            qInfo().nospace() << "[RXKEY] " << cell.tag.constData()
+            qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData()
                               << ": no whole keyframe since the last loss; not asking, the sender's own next one is due in "
                               << heldMs << " ms" << keyPeriodText(periodUs).constData();
         return;
@@ -698,7 +698,7 @@ void requestKeyframeIfStillNeeded(SubscribeWebrtcSrc::LossPliCell &cell)
               + QByteArray::number(waitedMs) + " ms)";
     else                                             // the loss met a watchdog's hold-off, or the pause
         why = ": loss " + QByteArray::number(waitedMs) + " ms ago was held back and no keyframe came since";
-    qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << why.constData()
+    qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData() << why.constData()
                       << " -> keyframe request #" << n << ", try " << tryNo << " of " << kTickTries
                       << (taken ? "" : " REFUSED upstream (nothing sent)")
                       << ", next one no sooner than " << gapMs << " ms"
@@ -741,7 +741,7 @@ void testKeyframeRequest(SubscribeWebrtcSrc::LossPliCell &cell, GstElement *pipe
     } else {
         gst_event_unref(ev);
     }
-    qInfo().nospace() << "[RXKEY] " << cell.tag.constData() << ": TEST keyframe request #" << n
+    qInfo().nospace() << cell.logPrefix.constData() << cell.tag.constData() << ": TEST keyframe request #" << n
                       << " via " << (viaDepay ? "the depayloader's sink pad" : "the pipeline")
                       << (taken ? "" : " (not taken)");
 }
@@ -765,7 +765,7 @@ void onDeepElementAdded(GstBin *, GstBin *, GstElement *el, gpointer user)
         return;
     GstPad *sink = gst_element_get_static_pad(el, "sink");
     if (!sink) {
-        qWarning().nospace() << "SubscribeWebrtcSrc[" << cell->tag.constData() << "]: " << name
+        qWarning().nospace() << cell->owner.constData() << "[" << cell->tag.constData() << "]: " << name
                              << " has no sink pad; no keyframe requests on loss for this stream";
         return;
     }
@@ -782,7 +782,7 @@ void onDeepElementAdded(GstBin *, GstBin *, GstElement *el, gpointer user)
                           deleteDepayWatch);
         gst_object_unref(src);
     }
-    qInfo().nospace() << "SubscribeWebrtcSrc[" << cell->tag.constData() << "]: watching " << name
+    qInfo().nospace() << cell->owner.constData() << "[" << cell->tag.constData() << "]: watching " << name
                       << " for lost packets (keyframe request on loss: 1.5-8 s apart, at least 1.5 s"
                       << " per remote peer, paused while the loss is continuous; asked again up to "
                       << kTickTries << " times while no whole keyframe follows"
@@ -845,6 +845,35 @@ bool readUintProp(GstElement *el, const char *prop, guint &out)
 }
 } // namespace
 
+// The entry points LossKeyframeRequest.h declares, so the screen-share receiver
+// (SubscribePipeline) runs this same loss code. Outside the anonymous namespace above, or they
+// would not link from another file.
+namespace talq::losspli {
+
+gulong watchVideoDepayloaders(GstElement *pipeline, const std::shared_ptr<LossPliCell> &cell)
+{
+    if (!pipeline || !cell)
+        return 0;
+    return g_signal_connect_data(pipeline, "deep-element-added", G_CALLBACK(onDeepElementAdded),
+                                 new LossPliCellPtr(cell), deleteLossPliCellClosure, GConnectFlags(0));
+}
+
+void followUpLoss(LossPliCell &cell)
+{
+    requestKeyframeIfStillNeeded(cell);
+}
+
+void noteKeyframeRequested(LossPliCell &cell, qint64 atUs, bool holdLossRequests)
+{
+    std::lock_guard<std::mutex> lk(cell.mx);
+    // qMax: a stamp can arrive queued, after a loss request made since.
+    if (holdLossRequests)
+        cell.lastPliUs = qMax(cell.lastPliUs, atUs);
+    cell.lastReqUs = qMax(cell.lastReqUs, atUs);   // the tick's follow-up keeps its distance too
+}
+
+} // namespace talq::losspli
+
 void SubscribeWebrtcSrc::setRemotePeerCount(int remotePeers)
 {
     const int n = qMax(1, remotePeers);
@@ -856,10 +885,9 @@ void SubscribeWebrtcSrc::setRemotePeerCount(int remotePeers)
 
 void SubscribeWebrtcSrc::noteKeyframeRequested(qint64 atUs)
 {
-    std::lock_guard<std::mutex> lk(m_lossPli->mx);
-    // qMax: the ICE-connected stamp arrives queued, possibly after a loss request made since.
-    m_lossPli->lastPliUs = qMax(m_lossPli->lastPliUs, atUs);
-    m_lossPli->lastReqUs = qMax(m_lossPli->lastReqUs, atUs);   // the tick's follow-up keeps its distance too
+    // The ICE-connected stamp arrives queued, possibly after a loss request made since: the
+    // shared function keeps the later time.
+    talq::losspli::noteKeyframeRequested(*m_lossPli, atUs);
 }
 
 SubscribeWebrtcSrc::SubscribeWebrtcSrc(const QString &remoteSessionId, QObject *parent)

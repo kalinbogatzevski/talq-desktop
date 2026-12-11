@@ -1,4 +1,5 @@
 #include "core/MediaDeviceManager.h"
+#include "core/CameraExposurePriority.h"   // normaliseLink(): the per-camera settings key
 #include <QDebug>
 #include <QPointer>
 #include <QCoreApplication>
@@ -523,6 +524,43 @@ void MediaDeviceManager::setCameraQualityChoice(const QString &key)
     s.setValue("cameraQuality", key.isEmpty() ? QStringLiteral("auto") : key);
     s.endGroup();
     resolveAndPersistCameraSrcCaps();
+}
+
+QString MediaDeviceManager::selectedCameraSettingsKey() const
+{
+    const int idx = m_selectedVideo >= 0 ? m_selectedVideo
+                  : (m_videoInputs.isEmpty() ? -1 : 0);   // what a call opens with no pick
+    if (idx < 0 || idx >= m_videoInputs.size()) return {};
+    // The device path without its interface class, so the Media Foundation and
+    // KS listings of one camera share the key; the name when there is no path.
+    // QSettings must not see a slash or a backslash inside a key (as Video/CameraCaps).
+    QString key = CameraExposurePriority::normaliseLink(m_videoInputs[idx].id);
+    if (key.isEmpty()) key = m_videoInputs[idx].name;
+    key.replace(QLatin1Char('/'),  QLatin1Char('_'));
+    key.replace(QLatin1Char('\\'), QLatin1Char('_'));
+    return key;
+}
+
+bool MediaDeviceManager::keepFullFpsInDimLight() const
+{
+    const QString key = selectedCameraSettingsKey();
+    if (key.isEmpty()) return false;
+    QSettings s("TalQ", "TalQ");
+    s.beginGroup("Video/keepFullFpsInDimLight");
+    const bool on = s.value(key, false).toBool();
+    s.endGroup();
+    return on;
+}
+
+void MediaDeviceManager::setKeepFullFpsInDimLight(bool on)
+{
+    const QString key = selectedCameraSettingsKey();
+    if (key.isEmpty()) return;
+    QSettings s("TalQ", "TalQ");
+    s.beginGroup("Video/keepFullFpsInDimLight");
+    s.setValue(key, on);
+    s.endGroup();
+    emit keepFullFpsInDimLightChanged();
 }
 
 void MediaDeviceManager::resolveAndPersistCameraSrcCaps()

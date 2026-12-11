@@ -2,6 +2,7 @@
 #include "core/MediaProxy.h"
 #include "core/TurnList.h"
 #include "core/IceStats.h"
+#include "core/CameraExposurePriority.h"   // "Keep full frame rate in dim light"
 #include <QCoreApplication>
 #include <QDir>
 #include <memory>
@@ -181,6 +182,7 @@ PublishPipeline::PublishPipeline(QObject *parent)
 PublishPipeline::~PublishPipeline()
 {
     stop();
+    CameraExposurePriority::release(this, "publisher destroyed");   // no-op unless still ours
     stopAlignController();   // a joinable worker thread must never be destroyed with its cell
 }
 
@@ -1783,6 +1785,8 @@ void PublishPipeline::cleanup()
     // on a GStreamer streaming thread; cleanup() runs on the Qt thread).
     m_shuttingDown.store(true);
     m_vidqTimer.stop();
+    m_camFramesNoticePending.store(false, std::memory_order_relaxed);
+    CameraExposurePriority::release(this, "call media stopped");   // no-op unless ours
     // 0.79.0: retire the reference watchdog and any re-open still running on a pool
     // thread BEFORE the pipeline goes to NULL on its worker below, so a late re-open
     // can neither touch us nor bring a dead source back to PLAYING in a bin that is
@@ -2728,6 +2732,8 @@ void PublishPipeline::enableCamera(int deviceIndex, bool hd1080)
     m_vidqInterval.start();
     m_vidqTimer.start();
     m_camFirstFrameSeen.store(false, std::memory_order_relaxed);
+    if (!qEnvironmentVariableIsSet("TALQ_PUB_TESTSRC"))
+        m_camFramesNoticePending.store(true, std::memory_order_relaxed);
     // 0.52.13 — reset the stall tracker + recovery budget and arm the watchdog for
     // EVERY enable (was gated on m_camForcedCapsActive, so Auto never self-healed).
     m_camFrameCount.store(0, std::memory_order_relaxed);
@@ -2785,6 +2791,9 @@ void PublishPipeline::reArmCameraSource()
     if (!m_cameraEnabled || !m_cameraSrc) return;
     if (m_camRebuildInFlight) return;             // don't stack re-arms
     m_camRebuildInFlight = true;
+    // The source restarts: say so again once frames are back (cameraFramesFlowing).
+    if (!qEnvironmentVariableIsSet("TALQ_PUB_TESTSRC"))
+        m_camFramesNoticePending.store(true, std::memory_order_relaxed);
     // Re-arm on GStreamer's element-pool thread: the parky mfvideosrc NULL must
     // NOT run on the Qt main thread (mirrors disableCamera). No-capture lambda
     // (converts to the C function pointer) that touches ONLY `src` — which
@@ -4271,6 +4280,10 @@ void PublishPipeline::disableCamera()
 {
     if (!m_pipeline || !m_cameraEnabled) return;
     m_camStartWatchdog.stop();
+    m_camFramesNoticePending.store(false, std::memory_order_relaxed);
+    // "Keep full frame rate in dim light": put the camera's own setting back.
+    // A no-op unless this publisher applied it (CameraExposurePriority.h).
+    CameraExposurePriority::release(this, "camera off");
 
     // 1. Flip valves — dummy frames flow, camera frames stop
     if (m_cameraValve) g_object_set(m_cameraValve, "drop", TRUE, nullptr);
@@ -5236,6 +5249,15 @@ GstFlowReturn PublishPipeline::onPreviewSample(GstAppSink *sink, gpointer userDa
     // signature of the Intel MF/D3D-during-share freeze). Atomic; cheap.
     self->m_camFrameCount.fetch_add(1, std::memory_order_relaxed);
     self->m_camFirstFrameSeen.store(true, std::memory_order_relaxed);
+    // First frame since the camera (re)started: tell CallManager on the main
+    // thread. The load keeps the per-frame cost a plain read.
+    if (self->m_camFramesNoticePending.load(std::memory_order_relaxed)
+        && self->m_camFramesNoticePending.exchange(false)) {
+        QPointer<PublishPipeline> g(self);
+        QMetaObject::invokeMethod(self, [g]() {
+            if (g && g->m_cameraEnabled) emit g->cameraFramesFlowing();
+        }, Qt::QueuedConnection);
+    }
 
     // #20 Phase 3.3b — the BG engine now runs UPSTREAM of m_tee (in
     // onBgSample), so by the time pixels reach the preview branch they
@@ -5870,6 +5892,7 @@ void PublishPipeline::onVidqOverrun(GstElement *, gpointer user)
 {
     auto &cell = **static_cast<std::shared_ptr<VidqCell> *>(user);
     cell.overruns.fetch_add(1, std::memory_order_relaxed);
+    cell.overrunsTotal.fetch_add(1, std::memory_order_relaxed);
 }
 
 namespace {
@@ -5932,6 +5955,11 @@ PublishPipeline::EncQueueFlow PublishPipeline::encQueueFlow()
     f.elapsedNs = (m_encQueueFlowLastReadNs > 0) ? (now - m_encQueueFlowLastReadNs) : 0;
     m_encQueueFlowLastReadNs = now;
     return f;
+}
+
+quint64 PublishPipeline::takeEncQueueOverruns()
+{
+    return m_vidq->overrunsTotal.exchange(0, std::memory_order_relaxed);
 }
 
 bool PublishPipeline::buildFarEndTail()

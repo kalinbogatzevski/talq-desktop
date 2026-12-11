@@ -29,6 +29,7 @@
 #include <QTime>
 #include <QtConcurrent>
 #include <QElapsedTimer>
+#include <cmath>
 #include <QPointer>
 #include <csignal>
 #include <cstdlib>
@@ -120,6 +121,83 @@ void talqTerminateHandler()
 } // namespace
 #endif
 
+namespace {
+// The start-up splash with a little life in it: a short voice waveform under
+// the version that breathes while TalQ gets ready (Kalin, 2026-12-11). Its bars
+// have the voice card's shape and colour, so it reads as TalQ's own.
+//
+// The GUI thread is busy during start-up: it only pumps events in the device
+// warm-up loop (about every 70 ms) and is blocked by the font warm-up and the
+// main window's construction. So the bars are placed from the time elapsed,
+// not counted in frames: a late repaint lands on the right shape and never
+// costs the start-up anything. With Windows' "Animation effects" turned off
+// the bars stand still.
+class AnimatedSplash : public QSplashScreen
+{
+public:
+    explicit AnimatedSplash(const QPixmap &canvas)
+        : QSplashScreen(canvas)
+    {
+        bool animate = true;
+#ifdef Q_OS_WIN
+        BOOL on = TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0))
+            animate = on != FALSE;
+#endif
+        m_clock.start();
+        if (animate) {
+            m_tick = new QTimer(this);
+            m_tick->setInterval(33);
+            connect(m_tick, &QTimer::timeout, this, [this]() { QWidget::repaint(m_wave.toAlignedRect()); });
+            m_tick->start();
+        }
+    }
+
+    // Where the bars go: the canvas's own coordinates (380 x 280).
+    static constexpr int kBars = 9;
+    static constexpr qreal kBarW = 3.0, kGap = 4.0, kMaxH = 16.0;
+
+protected:
+    // finish() hides the splash for good: stop waking the GUI thread for it.
+    void hideEvent(QHideEvent *e) override
+    {
+        if (m_tick) m_tick->stop();
+        QSplashScreen::hideEvent(e);
+    }
+
+    void drawContents(QPainter *p) override
+    {
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing);
+        p->setPen(Qt::NoPen);
+        const qreal t = m_clock.elapsed() / 1000.0;
+        const qreal total = kBars * kBarW + (kBars - 1) * kGap;
+        const qreal x0 = (380.0 - total) / 2.0, cy = m_wave.center().y();
+        for (int i = 0; i < kBars; ++i) {
+            // A slow wave travelling left to right (one pass in about 1.4 s),
+            // highest in the middle so the row keeps the shape of a voice.
+            const qreal phase = t * 4.5 - i * 0.7;
+            const qreal envelope = 0.45 + 0.55 * std::sin(3.14159265358979 * (i + 0.5) / kBars);
+            const qreal amp = 0.25 + 0.75 * envelope * (0.5 + 0.5 * std::sin(phase));
+            const qreal h = qMax(kBarW, kMaxH * amp);
+            QColor c(0xe4, 0xe0, 0xda);
+            c.setAlphaF(0.35 + 0.5 * amp);
+            p->setBrush(c);
+            p->drawRoundedRect(QRectF(x0 + i * (kBarW + kGap), cy - h / 2.0, kBarW, h),
+                               kBarW / 2.0, kBarW / 2.0);
+        }
+        p->restore();
+        QSplashScreen::drawContents(p);   // the status line ("Starting TalQ…")
+    }
+
+private:
+    QElapsedTimer m_clock;
+    QTimer *m_tick = nullptr;
+    // The row's box: where "Connecting..." used to be, under the version.
+    const QRectF m_wave{0, 240, 380, 20};
+};
+} // namespace
+
 #include "core/ApiClient.h"
 #include "core/AuthManager.h"
 #include "core/MessageCache.h"
@@ -135,8 +213,10 @@ void talqTerminateHandler()
 #include "models/ThreadListModel.h"
 #include "core/MediaDeviceManager.h"
 #include "core/CallManager.h"
+#include "core/CameraExposurePriority.h"
 #include "core/UserStatusManager.h"
 #include "core/DebugMonitor.h"
+#include "core/HangWatch.h"
 #include "core/AppSettings.h"
 #include "core/EmojiData.h"
 #include "core/TalqLog.h"
@@ -702,6 +782,14 @@ int main(int argc, char *argv[])
     // setApplicationName/setOrganizationName so the right storage is used.
     EmojiData::initialize();
 
+    // "Keep full frame rate in dim light": a session that did not end cleanly
+    // may have left a camera's auto-exposure priority off. Put it back before any
+    // camera can be used. One settings read here; the camera work, if there is
+    // any, runs on its own thread. Primary instance only: a second instance would
+    // undo the setting under the running one's call.
+    if (isPrimary)
+        CameraExposurePriority::recoverAtStartup();
+
     // Probe AppData writability. Corporate Windows profiles sometimes
     // redirect Roaming to a network share that's unreachable (or read-only
     // from sandboxed apps) — silently failing to write the message cache
@@ -811,12 +899,10 @@ int main(int argc, char *argv[])
         p.setFont(verFont);
         p.setPen(QColor("#8a8680"));
         p.drawText(QRect(0, 200, 380, 20), Qt::AlignCenter, "v" + app.applicationVersion());
-
-        // Connecting status
-        p.drawText(QRect(0, 240, 380, 20), Qt::AlignCenter, "Connecting...");
+        // Under the version: the moving waveform AnimatedSplash draws (no text).
         p.end();
 
-        static QSplashScreen splash(splashCanvas);
+        static AnimatedSplash splash(splashCanvas);
         splash.show();
         splashKeep = &splash;
         app.processEvents();   // paint the splash before we block the GUI thread
@@ -1011,6 +1097,12 @@ int main(int argc, char *argv[])
     // Dismiss the splash now that the window exists and all cold device/DLL/font
     // costs are paid — finish() ties the close to the window's first show.
     if (splashKeep) splashKeep->finish(&window);
+
+    // A [HANG] line in the log whenever the GUI thread stops answering for more
+    // than 1.5 s, with what it and the machine were doing (core/HangWatch.h).
+    // Started only now: the warm-up above blocks the GUI thread on purpose.
+    HangWatch hangWatch;
+    hangWatch.start();
 
     // Single-instance IPC: a second launch (notably clicking the pinned
     // taskbar icon while we're hidden in the tray) connects here; we then
@@ -1639,6 +1731,12 @@ int main(int argc, char *argv[])
     });
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &callManager, [&callManager]() {
         callManager.leaveCallBeacon();
+    });
+    // Put back a camera setting "Keep full frame rate in dim light" changed: the
+    // camera keeps it after TalQ exits. Waits at most 2 s; if that runs out the
+    // restore journal makes the next start do it.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, []() {
+        CameraExposurePriority::shutdown(2000);
     });
 
     // Restore session

@@ -737,6 +737,21 @@ QWidget *SettingsDialog::buildAudioVideoTab()
         tr("Auto picks the best mode your camera supports."),
         m_cameraQualityCombo));
 
+    // Turns the camera's own "auto-exposure priority" off while it is on in a
+    // call (CameraExposurePriority.h): with it on, a webcam in a dim room
+    // lengthens its exposure and drops its frame rate (measured: ~8 fps against
+    // ~19 fps with it off). Kept per camera; filled in populateCameraQualityCombo.
+    // Applies to a running call at once (CallManager listens).
+    m_keepFullFpsCheck = new QCheckBox(this);
+    connect(m_keepFullFpsCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_deviceManager->setKeepFullFpsInDimLight(on);
+    });
+    layout->addWidget(makeSettingRow(
+        tr("Keep full frame rate in dim light"),
+        tr("Stops the camera slowing down to brighten a dark room during calls. "
+           "The picture may be darker."),
+        m_keepFullFpsCheck));
+
     // 0.41.4-beta — Presentation mode + Maximum send resolution. The
     // 0.41.0 combo exposed 720p/1080p/1440p/2160p unconditionally; a
     // field report ("both streams froze mid-call at 22.69 Mbps") made
@@ -2458,6 +2473,13 @@ void SettingsDialog::populateCameraQualityCombo()
     m_cameraQualityCombo->setEnabled(m_cameraQualityCombo->count() > 1);
 
     m_cameraQualityCombo->blockSignals(false);
+
+    // The dim-light option is per camera too: show the selected camera's.
+    if (m_keepFullFpsCheck) {
+        const QSignalBlocker block(m_keepFullFpsCheck);
+        m_keepFullFpsCheck->setChecked(m_deviceManager->keepFullFpsInDimLight());
+        m_keepFullFpsCheck->setEnabled(!m_deviceManager->videoInputs().isEmpty());
+    }
 }
 
 void SettingsDialog::loadNotificationSettings()

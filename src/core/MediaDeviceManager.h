@@ -127,10 +127,19 @@ public:
     // refresh, camera switch, and quality change so the pipeline always
     // reads a current value even if Settings was never opened.
     void resolveAndPersistCameraSrcCaps();
+    // "Keep full frame rate in dim light" (Settings > Camera) for the SELECTED
+    // camera, kept per camera: Video/keepFullFpsInDimLight/<camera key>. Off
+    // unless set. Turns the camera's auto-exposure priority off during calls
+    // (CameraExposurePriority.h; CallManager applies it).
+    bool keepFullFpsInDimLight() const;
+    void setKeepFullFpsInDimLight(bool on);   // emits keepFullFpsInDimLightChanged
 
 signals:
     void devicesChanged();
     void selectedChanged();
+    // The option above was switched in Settings. Separate from selectedChanged on
+    // purpose: that one moves a live call to another device.
+    void keepFullFpsInDimLightChanged();
 
 private:
     int m_selectedInput = -1;   // -1 = system default
@@ -152,6 +161,9 @@ private:
     // and CallManager can auto-resume a camera that comes back. NOT auto-switching
     // the active device — just making the change available (the usual call-app behaviour).
     void startHotplugMonitor();
+    // Settings key of the selected camera for per-camera options; empty when no
+    // camera is listed.
+    QString selectedCameraSettingsKey() const;
     static GstBusSyncReply onMonitorBusSync(GstBus *, GstMessage *, gpointer);
     GstDeviceMonitor *m_liveMonitor = nullptr;
     QTimer m_hotplugDebounce;

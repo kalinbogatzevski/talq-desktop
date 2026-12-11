@@ -175,6 +175,21 @@ bool SubscribePipeline::start(const QString &stunServer, const QList<TurnServer>
     }, nullptr);
     gst_object_unref(bus);
 
+    // #199 -- keyframe requests on packet loss, as the camera receiver makes them (see
+    // createVideoChain for why the screen needs them). Hooked BEFORE PLAYING so the depayloader
+    // decodebin plugs later is seen. A fresh cell per pipeline: cleanup() stopped the last one.
+    // The same switch as the camera's: TALQ_NO_LOSS_PLI non-zero turns it off for an A/B.
+    m_lossPli = std::make_shared<talq::LossPliCell>();
+    m_lossPli->tag = m_remoteSessionId.left(12).toUtf8();
+    m_lossPli->logPrefix = QByteArrayLiteral("[SCREENRX] peer=");
+    m_lossPli->owner = QByteArrayLiteral("SubscribePipeline");
+    m_rxPrevLossPli = 0;
+    m_lossPliOn = qEnvironmentVariableIntValue("TALQ_NO_LOSS_PLI") == 0;
+    if (m_lossPliOn)
+        m_deepAddedId = talq::losspli::watchVideoDepayloaders(m_pipeline, m_lossPli);
+    else
+        qInfo() << "SubscribePipeline: TALQ_NO_LOSS_PLI is non-zero; no screen keyframe requests on packet loss";
+
     GstStateChangeReturn ret = gst_element_set_state(m_pipeline, GST_STATE_PLAYING);
     if (ret == GST_STATE_CHANGE_FAILURE) {
         emit error("Failed to start subscribe pipeline");
@@ -229,6 +244,10 @@ bool SubscribePipeline::setAudioOutputDevice(const QString &deviceId)
 void SubscribePipeline::cleanup()
 {
     qDebug() << "SubscribePipeline::cleanup() — begin, pipeline=" << (void*)m_pipeline;
+    m_lossPli->stopped.store(true);   // first: a late loss event or depayloader add then does nothing
+    if (m_lossTickTimer) { m_lossTickTimer->stop(); delete m_lossTickTimer; m_lossTickTimer = nullptr; }
+    if (m_pipeline && m_deepAddedId) g_signal_handler_disconnect(m_pipeline, m_deepAddedId);
+    m_deepAddedId = 0;
     if (m_busWatchId > 0) {
         g_source_remove(m_busWatchId);
         m_busWatchId = 0;
@@ -630,7 +649,44 @@ void SubscribePipeline::createVideoChain(GstPad *pad, const gchar *encoding)
     // emits RTCP PLI. The pad is fetched fresh each call (no raw pad kept
     // across the GStreamer/Qt thread boundary); m_videoDecode is a
     // pipeline-owned element pointer like m_videoConvert.
-    auto sendPLI = [this]() {
+    // #199 -- keyframe requests on packet loss. Until now this chain asked for a keyframe only on
+    // the fixed timer below (at once, 0.5, 1.5 and 3 s, then every 5 s). The camera receiver asks
+    // on every packet it lost. With RTX stripped from this offer (stripReceiveRtxFec) a lost
+    // packet is repaired only if a NACK brings the original back in time, and the decoder
+    // decodebin picks here is usually d3d11h264dec, which paints a damaged picture as garbage
+    // rather than freezing it: on 2026-12-10 a share showed garbage after loss until the next
+    // keyframe.
+    //
+    // The code is the camera receiver's, not a copy (LossKeyframeRequest.h; the rules are
+    // written above onDepayEvent in SubscribeWebrtcSrc.cpp): 1.5-8 s apart with back-off, at
+    // least 1.5 s per remote peer, paused while the loss is continuous, and asked again from a
+    // 2 s tick (created below) while no whole keyframe has come through since the last loss.
+    // Its lines read "[SCREENRX] peer=<id>: lost packet seq N -> keyframe request #M, next one
+    // no sooner than ...", one per request, so the throttle is also the log's rate limit.
+    //
+    // The pad: the RTP depayloader's SINK pad (rtph264depay or rtpvp8depay, which decodebin
+    // plugs from the RTP caps), found by "deep-element-added" on the pipeline (start()). Read in
+    // the GStreamer 1.28 sources, not yet seen on the wire for this chain: webrtcbin runs rtpbin
+    // with do-lost=TRUE, so each receive jitterbuffer pushes a "GstRTPPacketLost" custom event
+    // downstream for every packet it gives up on (after any NACK); rtpptdemux forwards it on the
+    // payload's pad, out of webrtcbin's src pad and into decodebin, whose typefind passes it on to
+    // the depayloader. That pad and not webrtcbin's src pad, because (1) it is the pad the camera
+    // receiver probes, so the shared code is used as it stands; (2) an upstream GstForceKeyUnit
+    // pushed from a sink pad travels the way rtph264depay's own keyframe request does (rtpptdemux
+    // adds the payload, rtpssrcdemux the SSRC, rtpsession sends the RTCP PLI); from a src pad
+    // gst_pad_push_event refuses an upstream event; (3) the depayloader's src pad next to it is
+    // where the keyframes that came through whole are seen, which the follow-up needs.
+    //
+    // The timer requests here are kept as a backstop and tell the shared cell about themselves.
+    // The startup cascade holds a loss request back for its throttle gap (its keyframe is on the
+    // way). The repeating 5 s one does NOT: the gap is at least 1500 ms x the remote peers and
+    // backs off to 8 s, so with 4 peers (6 s) a stamp every 5 s would keep the loss path shut for
+    // good, and with 3 (4.5 s) open only half a second in five. It still counts as a request for
+    // the follow-up's distance and the sender-period learning (which a 5 s request stream keeps
+    // from ever learning a period: every keyframe gap then holds a request of ours). So in a
+    // call with several peers the follow-up tick rarely asks: the 5 s request usually comes first.
+    const std::shared_ptr<talq::LossPliCell> lossCell = m_lossPli;
+    auto sendPLI = [this, lossCell](bool holdLossRequests) {
         if (!m_pipeline) return;
         // 0.52.9 — the keyframe request (GstForceKeyUnit, an UPSTREAM event) MUST
         // travel sink→src to reach webrtcbin's rtpsession, which is what actually
@@ -655,19 +711,31 @@ void SubscribePipeline::createVideoChain(GstPad *pad, const gchar *encoding)
         qInfo().nospace() << "SubscribePipeline: screen PLI -> "
                           << (ok ? "ACCEPTED (RTCP keyframe requested)"
                                  : "REJECTED (no element handled it)");
+        if (ok)
+            talq::losspli::noteKeyframeRequested(*lossCell, g_get_monotonic_time(), holdLossRequests);
     };
-    sendPLI();
+    sendPLI(true);
     QPointer<SubscribePipeline> guard(this);
-    QMetaObject::invokeMethod(this, [guard, sendPLI]() {
+    QMetaObject::invokeMethod(this, [guard, sendPLI, lossCell]() {
         if (!guard) return;
         auto *self = guard.data();
-        QTimer::singleShot(500, self, sendPLI);
-        QTimer::singleShot(1500, self, sendPLI);
-        QTimer::singleShot(3000, self, sendPLI);
+        auto cascadePLI = [sendPLI]() { sendPLI(true); };
+        QTimer::singleShot(500, self, cascadePLI);
+        QTimer::singleShot(1500, self, cascadePLI);
+        QTimer::singleShot(3000, self, cascadePLI);
         self->m_pliTimer = new QTimer(self);
         self->m_pliTimer->setInterval(5000);
-        QObject::connect(self->m_pliTimer, &QTimer::timeout, self, sendPLI);
+        QObject::connect(self->m_pliTimer, &QTimer::timeout, self, [sendPLI]() { sendPLI(false); });
         self->m_pliTimer->start();
+        // The loss path's follow-up (see #199 above): main thread, every 2 s, touches only the cell.
+        // Not for a cell cleanup() already stopped: this call is queued and can land after it.
+        if (self->m_lossPliOn && !self->m_lossTickTimer && !lossCell->stopped.load()) {
+            self->m_lossTickTimer = new QTimer(self);
+            self->m_lossTickTimer->setInterval(2000);
+            QObject::connect(self->m_lossTickTimer, &QTimer::timeout, self,
+                             [lossCell]() { talq::losspli::followUpLoss(*lossCell); });
+            self->m_lossTickTimer->start();
+        }
         if (!self->m_rxStatsTimer) {
             self->m_rxStatsTimer = new QTimer(self);
             self->m_rxStatsTimer->setInterval(10000);
@@ -729,9 +797,15 @@ void SubscribePipeline::logRxStats()
     auto d = [](quint64 now, quint64 &prev) { const quint64 x = now - qMin(now, prev); prev = now; return x; };
     const quint64 dPushed = d(pushed, m_rxPrevPushed), dLost = d(lost, m_rxPrevLost);
     const quint64 dRtx = d(rtx, m_rxPrevRtx), dRtxOk = d(rtxOk, m_rxPrevRtxOk);
+    // lossPli: keyframe requests the loss path sent (#199), skipped: held back while the loss
+    // was continuous. The 5 s timer's requests are not in it.
+    const quint64 lossPli = m_lossPli->plis.load(std::memory_order_relaxed);
+    const quint64 dLossPli = d(lossPli, m_rxPrevLossPli);
     qInfo().nospace() << "[SCREENRX] peer=" << m_remoteSessionId.left(12) << " pushed=" << pushed
                       << "(+" << dPushed << ") lost=" << lost << "(+" << dLost << ") rtx=" << rtx
-                      << "(+" << dRtx << ") rtxOk=" << rtxOk << "(+" << dRtxOk << ")";
+                      << "(+" << dRtx << ") rtxOk=" << rtxOk << "(+" << dRtxOk << ")"
+                      << " lossPli=" << lossPli << "(+" << dLossPli << ") skipped="
+                      << m_lossPli->skipped.load(std::memory_order_relaxed);
 }
 
 void SubscribePipeline::requestKeyframe()
@@ -750,6 +824,9 @@ void SubscribePipeline::requestKeyframe()
     qInfo().nospace() << "SubscribePipeline: screen PLI (on-demand) -> "
                       << (ok ? "ACCEPTED (RTCP keyframe requested)"
                              : "REJECTED (no element handled it)");
+    // A loss right after this request does not ask again (#199, see createVideoChain).
+    if (ok)
+        talq::losspli::noteKeyframeRequested(*m_lossPli, g_get_monotonic_time());
 }
 
 void SubscribePipeline::onDecodebinPad(GstElement *, GstPad *pad, gpointer userData)
