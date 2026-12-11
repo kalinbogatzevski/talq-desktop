@@ -404,8 +404,7 @@ QString PainterTheme::richTextStyleSheet() const
         " white-space:pre-wrap; margin-right:%5px }"
         " code { background-color:%1; color:%2; font-family:Consolas,monospace }"
         " a { color:%3 }"
-        " .mention { color:%4 }"
-        " .transcript { font-style:italic }")
+        " .mention { color:%4 }")
         .arg(codeBg.name(), textPrimary.name(), link.name(), mention.name(),
              QString::number(talq::kCodeChipGutter));
 

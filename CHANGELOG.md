@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.3.3 "Human Rights Day" — BETA (2026-12-11)
+
+The voice message card now looks like the one in TalQ for Android, and its waveform appears. And an interface size.
+
+### New
+* **Interface size.** Settings → Appearance → Interface size makes the whole window larger or smaller, from 80 %
+  to 200 %: text, icons, cards and dialogs together. It takes effect when TalQ restarts; **Restart now** does
+  that at once (not during a call). Ctrl+= and Ctrl+- still zoom the chat text alone.
+
+### Fixed
+* **Voice messages show their waveform and length.** In 1.3.2 the card kept a flat line and never showed the
+  length: TalQ read every file's size as unknown, so it never fetched the clip to draw it. File sizes are read
+  right now, so file cards show their size too.
+
+### Changed
+* **The voice card matches the Android app.** A filled play button while a message waits to be heard or plays,
+  a thin ring once heard; 30 bars in the text colour with the played part darker; a dotted line until the shape
+  is known; the same speed chip and unplayed dot. The transcript sits in a framed box under the card, as wide as
+  the card, in regular type, so a long transcript no longer stretches the message across the chat.
+
 ## v1.3.2 "Human Rights Day" — BETA (2026-12-11)
 
 A new voice message card, and videos with a picture.

@@ -8583,6 +8583,26 @@ void MainWindow::ensureSettingsDialog()
             this, [this](int id) {
                 applyThemeId(static_cast<PainterTheme::Theme>(id));
             });
+    connect(m_settingsDialog, &SettingsDialog::restartRequested, this, [this]() {
+        // Not in a call: a restart would drop it.
+        if (m_callManager->state() != CallManager::Idle) {
+            QMessageBox::information(this, tr("Restart TalQ"),
+                tr("TalQ will use the new size the next time it starts. "
+                   "It does not restart during a call."));
+            return;
+        }
+        if (!QProcess::startDetached(QCoreApplication::applicationFilePath(),
+                                     {QStringLiteral("--restarted")})) {
+            QMessageBox::warning(this, tr("Restart TalQ"),
+                tr("TalQ could not start again. Close it and open it to use the new size."));
+            return;
+        }
+        // As tray Quit: folder sync starts nothing more, and the watchdog makes
+        // sure this process is gone so the new one can take over.
+        stopFolderSyncForQuit();
+        talq::armShutdownWatchdog(6);
+        QTimer::singleShot(0, qApp, &QApplication::quit);
+    });
     connect(m_settingsDialog, &SettingsDialog::chatPatternChanged,
             this, [this](const QString &id) {
                 applyChatPattern(id, /*fromSync*/ false);

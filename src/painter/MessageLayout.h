@@ -43,6 +43,12 @@ struct LinkCardSlot {
  * Pre-computed layout for a single message, produced by LayoutEngine.
  * All Y coordinates are absolute (document-space), not viewport-relative.
  */
+// The voice card's width, and the inner padding of the transcript's well under
+// it. Kept as close as possible to the Android card (272 dp, well padding 7 dp):
+// the two apps' voice messages are meant to look the same.
+constexpr qreal kVoiceCardWidth = 300.0;
+constexpr qreal kTranscriptWellPadX = 8.0;
+
 struct MessageLayout
 {
     // ── Identity ──
@@ -139,6 +145,7 @@ struct MessageLayout
     // File attachment area
     QRectF fileRect;        // image preview or file pill rect
     QRectF transcriptBarRect;   // a voice message's Transcribe control (null: none)
+    QRectF transcriptWellRect;  // the bordered well around that control and the transcript (null: none)
 
     // Edge-to-edge image: a pure-image message (no caption / reply / reactions)
     // where the image IS the bubble — drawn flush to the bubble edges, rounded

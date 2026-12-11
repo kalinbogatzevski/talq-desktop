@@ -1526,6 +1526,7 @@ static void translateLayoutY(MessageLayout &ml, qreal dy)
     ml.quoteRect.translate(0, dy);
     ml.fileRect.translate(0, dy);
     ml.transcriptBarRect.translate(0, dy);
+    ml.transcriptWellRect.translate(0, dy);
     ml.pollRect.translate(0, dy);
     ml.reactBarRect.translate(0, dy);
     ml.albumRect.translate(0, dy);
@@ -4098,7 +4099,7 @@ QRectF ChatPainter::transcriptActionRect(const MessageLayout &ml, const QString 
     else if (action == QLatin1String("again")) label = tr("Transcribe again");
     else if (action == QLatin1String("show")) label = tr("Show transcript");
     else if (action == QLatin1String("hide")) label = tr("Hide");
-    const QFontMetricsF fm(m_theme.timeFont());
+    const QFontMetricsF fm(voiceChipFont());
     const qreal w = fm.horizontalAdvance(label) + 4;
     qreal right = bar.right();
     if (view.state == VoiceTranscriptService::State::Done && action != QLatin1String("again"))
@@ -4109,16 +4110,31 @@ QRectF ChatPainter::transcriptActionRect(const MessageLayout &ml, const QString 
     return QRectF(right - w, bar.top(), w, bar.height());
 }
 
+// The well around a voice message's transcript, as on Android: a rounded box
+// with a faint fill and a 1 px edge in the muted ink. The fill alone barely
+// differs from the bubble; the edge is what shows the well.
+void ChatPainter::paintTranscriptWell(QPainter *p, const QRectF &well) const
+{
+    p->save();
+    p->setRenderHint(QPainter::Antialiasing, true);
+    QColor fill = m_theme.isLight ? m_theme.textPrimary : m_theme.bgPrimary;
+    fill.setAlphaF(m_theme.isLight ? 0.05f : 0.5f);
+    p->setBrush(fill);
+    p->setPen(QPen(m_theme.textMuted, 1.0));
+    p->drawRoundedRect(well.adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0);
+    p->restore();
+}
+
 void ChatPainter::paintTranscriptBar(QPainter *p, const MessageLayout &ml, qreal offsetY)
 {
     if (!transcriptEligible(ml)) return;
     const auto view = m_transcripts->lookup(talq::transcript::customId(m_model->conversationToken(), ml.messageId));
     QRectF bar = ml.transcriptBarRect.translated(0, offsetY);
-    const QFontMetricsF fm(m_theme.timeFont());
+    // As the Android well's header: semibold, the label in the text ink.
+    const QFontMetricsF fm(voiceChipFont());
     p->save();
-    p->setFont(m_theme.timeFont());
-    QColor labelInk = m_theme.textPrimary;
-    labelInk.setAlphaF(0.72);
+    p->setFont(voiceChipFont());
+    const QColor labelInk = m_theme.textPrimary;
     QString label, action;
     switch (view.state) {
     case VoiceTranscriptService::State::Idle: action = tr("Transcribe"); break;
@@ -4279,8 +4295,9 @@ void ChatPainter::paintLinkCards(QPainter *p, const MessageLayout &ml, qreal off
 ChatPainter::VoiceCardRects ChatPainter::voiceCardRects(const QRectF &card) const
 {
     VoiceCardRects r;
-    const qreal d = 34.0;
-    r.button = QRectF(card.left() + 2.0, card.center().y() - d / 2.0, d, d);
+    // The Android card's layout: one row with the play disc, the bars and the
+    // speed chip, and under the bars a line with the length.
+    const qreal d = 40.0;
 
     // The line under the bars: one line of the time font.
     const qreal metaH = QFontMetricsF(m_theme.timeFont()).height();
@@ -4294,12 +4311,13 @@ ChatPainter::VoiceCardRects ChatPainter::voiceCardRects(const QRectF &card) cons
     for (const QString &label : {QStringLiteral("1\u00D7"), QStringLiteral("1.5\u00D7"),
                                  QStringLiteral("2\u00D7")})
         chipW = qMax(chipW, cfm.horizontalAdvance(label));
-    chipW = qMax(34.0, chipW + 12.0);
-    const qreal chipH = qMax(20.0, cfm.height() + 6.0);
+    chipW = qMax(40.0, chipW + 10.0);
+    const qreal chipH = qMax(24.0, cfm.height() + 6.0);
 
-    const qreal waveTop = card.top() + 4.0;
-    const qreal waveBottom = qMax(waveTop + 12.0, r.meta.top() - 2.0);
+    const qreal waveTop = card.top() + 2.0;
+    const qreal waveBottom = qMax(waveTop + 12.0, r.meta.top() - 1.0);
     const qreal waveMid = (waveTop + waveBottom) / 2.0;
+    r.button = QRectF(card.left() + 2.0, waveMid - d / 2.0, d, d);
     r.speed = QRectF(card.right() - kAudioRightPad - chipW, waveMid - chipH / 2.0, chipW, chipH);
     const qreal waveRight = qMax(waveLeft + 8.0, r.speed.left() - 8.0);
     r.wave = QRectF(waveLeft, waveTop, waveRight - waveLeft, waveBottom - waveTop);
@@ -4375,37 +4393,35 @@ void ChatPainter::paintAudioAttachment(QPainter *p, const MessageLayout &ml,
     // than from a token that is only correct on one ground.
     const QColor ink = m_theme.textPrimary;
     QColor muted = ink; muted.setAlphaF(0.72f);
-    QColor rest = ink;  rest.setAlphaF(0.30f);
 
     // ── Play / pause control ──
-    // A RING, not a filled disc. The header's buttons established the rule for
-    // this app: calm at rest, accent reserved for the glyph. While the message
-    // waits to be heard, or plays, the ring is bolder and faintly washed (the
-    // "active" state of the Android card, without its solid fill).
+    // As the Android card: a filled disc while the message waits to be heard or
+    // plays, its glyph in the ink that reads on that fill; once heard, only a
+    // thin ring on the bubble's own ground, so old messages carry no colour.
     const QRectF btn = r.button;
     const qreal d = btn.width();
-    const bool strong = unplayed || playing;
-    const qreal ringW = strong ? 2.2 : 1.4;
-    if (strong) {
-        QColor wash = m_theme.accentText;
-        wash.setAlphaF(0.12f);
+    const bool filled = unplayed || playing;
+    const QColor fill = m_theme.unreadBadge;
+    const QColor glyph = filled ? m_theme.inkOn(fill) : m_theme.textPrimary;
+    if (filled) {
         p->setPen(Qt::NoPen);
-        p->setBrush(wash);
+        p->setBrush(fill);
         p->drawEllipse(btn);
+    } else {
+        p->setBrush(Qt::NoBrush);
+        p->setPen(QPen(m_theme.textSecondary, 1.0));
+        p->drawEllipse(btn.adjusted(0.5, 0.5, -0.5, -0.5));
     }
-    p->setBrush(Qt::NoBrush);
-    p->setPen(QPen(m_theme.accentText, ringW));
-    p->drawEllipse(btn.adjusted(ringW / 2, ringW / 2, -ringW / 2, -ringW / 2));
 
     p->setPen(Qt::NoPen);
-    p->setBrush(m_theme.accentText);
-    const qreal g = d * 0.26;                       // glyph half-extent
+    p->setBrush(glyph);
+    const qreal g = d * 0.22;                       // glyph half-extent
     const QPointF c = btn.center();
     if (playing) {
         // Two bars, drawn rather than glyphs: ⏸/▶ vary wildly by font and
         // render muddy at this size, and the pair needs an exact optical
         // centre that a text baseline will not give.
-        const qreal bw = g * 0.40, gap = g * 0.32;
+        const qreal bw = g * 0.42, gap = g * 0.30;
         p->drawRoundedRect(QRectF(c.x() - gap - bw, c.y() - g, bw, g * 2), 1.2, 1.2);
         p->drawRoundedRect(QRectF(c.x() + gap,      c.y() - g, bw, g * 2), 1.2, 1.2);
     } else {
@@ -4417,43 +4433,38 @@ void ChatPainter::paintAudioAttachment(QPainter *p, const MessageLayout &ml,
         tri.lineTo(c.x() + g * 0.92 + nudge, c.y());
         tri.lineTo(c.x() - g * 0.62 + nudge, c.y() + g * 0.86);
         tri.closeSubpath();
-        p->fillPath(tri, m_theme.accentText);
+        p->fillPath(tri, glyph);
     }
 
     // ── Waveform ──
+    // As the Android card: 30 bars, the played part in the text ink and the
+    // rest muted; while the clip's shape is not known, a dotted line, never
+    // bars that would pass for a waveform.
     const QRectF wave = r.wave;
-    if (shape.isValid() && wave.width() > 16.0) {
-        const int n = VoiceWaveform::kBars;
-        const qreal step = wave.width() / n;
-        const qreal barW = qMax(1.0, step * 0.58);
+    if (wave.width() > 16.0) {
+        const int count = 30;
+        const qreal step = wave.width() / count;
+        const QColor playedInk = m_theme.textPrimary;
+        const QColor futureInk = m_theme.textMuted;
         p->setPen(Qt::NoPen);
-        for (int i = 0; i < n; ++i) {
-            const qreal amp = qBound(0.0, qreal(shape.bars.at(i)), 1.0);
-            const qreal h = qMax(2.0, wave.height() * (0.12 + 0.88 * amp));
-            const QRectF bar(wave.left() + i * step, wave.center().y() - h / 2.0, barW, h);
-            p->setBrush((i + 0.5) / n <= frac ? m_theme.accentText : rest);
-            p->drawRoundedRect(bar, barW / 2.0, barW / 2.0);
+        for (int i = 0; i < count; ++i) {
+            p->setBrush(i < frac * count ? playedInk : futureInk);
+            if (!shape.isValid()) {
+                p->drawEllipse(QPointF(wave.left() + i * step + step * 0.28, wave.center().y()), 1.2, 1.2);
+                continue;
+            }
+            const int src = qMin(int(shape.bars.size()) - 1, i * VoiceWaveform::kBars / count);
+            const qreal amp = src >= 0 ? qBound(0.0, qreal(shape.bars.at(src)), 1.0) : 0.0;
+            const qreal h = wave.height() * (0.18 + 0.55 * amp);
+            const qreal barW = step * 0.56;
+            p->drawRoundedRect(QRectF(wave.left() + i * step, wave.center().y() - h / 2.0, barW, h),
+                               barW / 2.0, barW / 2.0);
         }
-        // The exact position while it moves or is dragged: a bar boundary
-        // alone is too coarse to read.
+        // The exact position while it plays or is dragged.
         if (playing || dragging) {
             const qreal x = wave.left() + wave.width() * frac;
-            p->setPen(QPen(muted, 1.0));
-            p->drawLine(QPointF(x, wave.top() + 1.0), QPointF(x, wave.bottom() - 1.0));
-        }
-    } else if (wave.width() > 8.0) {
-        // Shape not known (yet): the plain thin track, so nothing pretends to
-        // be a waveform.
-        const QRectF bar(wave.left(), wave.center().y() - 1.5, wave.width(), 3.0);
-        p->setPen(Qt::NoPen);
-        p->setBrush(rest);
-        p->drawRoundedRect(bar, 1.5, 1.5);
-        if (frac > 0.0) {
-            p->setBrush(m_theme.accentText);
-            p->drawRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * frac, bar.height()), 1.5, 1.5);
-            // A head marks the exact position, which a filled bar alone is
-            // hard to read to the pixel.
-            p->drawEllipse(QPointF(bar.left() + bar.width() * frac, bar.center().y()), 4.0, 4.0);
+            p->setPen(QPen(playedInk, 1.0));
+            p->drawLine(QPointF(x, wave.top() + 5.0), QPointF(x, wave.bottom() - 5.0));
         }
     }
 
@@ -4463,10 +4474,10 @@ void ChatPainter::paintAudioAttachment(QPainter *p, const MessageLayout &ml,
         // QString::number is locale-free: "1.5", never "1,5".
         const QString label = QString::number(rate) + QChar(0x00D7);
         QColor chipFill = ink;
-        chipFill.setAlpha(m_theme.isLight ? 16 : 14);   // the quote inset's wash
+        chipFill.setAlphaF(0.08f);   // the Android chip's wash
         p->setPen(Qt::NoPen);
         p->setBrush(chipFill);
-        p->drawRoundedRect(r.speed, 7.0, 7.0);
+        p->drawRoundedRect(r.speed, 8.0, 8.0);
         p->setFont(voiceChipFont());
         p->setPen(ink);
         p->drawText(r.speed, Qt::AlignCenter, label);
@@ -4510,9 +4521,9 @@ void ChatPainter::paintAudioAttachment(QPainter *p, const MessageLayout &ml,
         // Waiting to be heard: a small accent disc beside the length (the
         // Android card's countFill, which is accentText there too).
         if (unplayed && x + 14.0 <= meta.right()) {
-            const qreal dotD = 7.0;
+            const qreal dotD = 8.0;
             p->setPen(Qt::NoPen);
-            p->setBrush(m_theme.accentText);
+            p->setBrush(m_theme.unreadBadge);   // the play disc's fill, as on Android
             p->drawEllipse(QRectF(x + 6.0, meta.center().y() - dotD / 2.0, dotD, dotD));
             x += 6.0 + dotD;
         }
@@ -4573,6 +4584,9 @@ void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qrea
     }
 
     if (ml.fileMime.startsWith(QLatin1String("audio/"))) {
+        // The transcript's well first: the transcript text is painted over it.
+        if (!ml.transcriptWellRect.isNull())
+            paintTranscriptWell(p, ml.transcriptWellRect.translated(0, fr.top() - ml.fileRect.top()));
         paintAudioAttachment(p, ml, fr);
         return;
     }

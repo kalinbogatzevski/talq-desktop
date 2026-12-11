@@ -422,7 +422,7 @@ private:
     // always lands on the control the pixels show. kAudioButtonZone is the
     // width reserved on the left for the round button (2 px inset + the button
     // + gap); kAudioRightPad is the room right of the speed chip.
-    static constexpr qreal kAudioButtonZone = 44.0;
+    static constexpr qreal kAudioButtonZone = 48.0;
     static constexpr qreal kAudioRightPad   = 4.0;
     // One voice card's parts, from its fileRect (canvas or widget coordinates
     // alike: the same offset moves all of them). The ONLY place they are worked
@@ -446,6 +446,7 @@ private:
     static constexpr qreal kTranscriptActionGap = 12.0;
     QRectF transcriptActionRect(const MessageLayout &ml, const QString &action) const;
     void paintTranscriptBar(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    void paintTranscriptWell(QPainter *p, const QRectF &well) const;
     bool transcriptEligible(const MessageLayout &ml) const;
     // Timestamp floated over the bottom-right of an edge-to-edge image bubble,
     // on a dark scrim so it stays legible over any photo.

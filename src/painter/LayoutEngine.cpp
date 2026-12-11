@@ -132,7 +132,7 @@ std::pair<qreal, qreal> LayoutEngine::fileRectSize(
     // stretched across the whole bubble reads as a much longer recording than
     // it is. ChatPainter::voiceCardRects divides it up.
     if (mime.startsWith(QLatin1String("audio/")))
-        return {qMin(maxWidth, 300.0), 56.0};
+        return {qMin(maxWidth, kVoiceCardWidth), 64.0};
 
     return {maxWidth, 44.0};
 }
@@ -303,7 +303,13 @@ MessageLayout LayoutEngine::computeLayout(
         docHtml += QStringLiteral("<div class='transcript'>")
             + transcript.text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))
             + QStringLiteral("</div>");
-    ml.bodyDoc = talq::createBodyDoc(docHtml, maxContentW, theme);
+    // A voice message's transcript sits in a well under the card and is as wide
+    // as the card (the Android card: 272 dp with its transcript inside), so a long
+    // transcript does not stretch the bubble and the card's track with it.
+    const bool transcriptWell = transcript.bar && ml.fileMime.startsWith(QLatin1String("audio/"));
+    const bool wellText = transcriptWell && transcript.showText && dropFileNameLine;
+    const qreal wellInnerMax = qMin(maxContentW, kVoiceCardWidth) - 2 * kTranscriptWellPadX;
+    ml.bodyDoc = talq::createBodyDoc(docHtml, wellText ? wellInnerMax : maxContentW, theme);
     // An empty document still measures one blank line: nothing to show takes no room.
     const bool emptyDoc = docHtml.isEmpty();
     qreal bodyIdealW = emptyDoc ? 0.0 : ml.bodyDoc->idealWidth();
@@ -331,7 +337,14 @@ MessageLayout LayoutEngine::computeLayout(
     qreal contentW = qBound(80.0, neededW + 2, maxContentW);
 
     // Re-layout body if width changed
-    if (qAbs(contentW - maxContentW) > 1) {
+    if (wellText) {
+        // The card's width inside the well's padding, whatever the bubble became.
+        const qreal inner = qMin(contentW, kVoiceCardWidth) - 2 * kTranscriptWellPadX;
+        if (qAbs(inner - wellInnerMax) > 1) {
+            ml.bodyDoc = talq::createBodyDoc(docHtml, inner, theme);
+            bodyH = emptyDoc ? 0.0 : ml.bodyDoc->size().height();
+        }
+    } else if (qAbs(contentW - maxContentW) > 1) {
         ml.bodyDoc = talq::createBodyDoc(docHtml, contentW, theme);
         bodyH = emptyDoc ? 0.0 : ml.bodyDoc->size().height();
     }
@@ -361,8 +374,19 @@ MessageLayout LayoutEngine::computeLayout(
     }
 
     // The Transcribe control, one line under the voice card (ChatPainter draws it).
+    // With a voice card it is the top of the transcript's well (the Android
+    // card's): card-wide, its controls and its text inset by the well's padding.
+    qreal wellTop = -1, wellW = 0;
     if (transcript.bar) {
-        ml.transcriptBarRect = QRectF(contentX, y, contentW, fmTime.height() + 8);
+        if (transcriptWell) {
+            wellW = ml.fileRect.isNull() ? qMin(contentW, kVoiceCardWidth) : ml.fileRect.width();
+            wellTop = y;
+            y = wellTop + 2;
+            ml.transcriptBarRect = QRectF(contentX + kTranscriptWellPadX, y,
+                                          wellW - 2 * kTranscriptWellPadX, fmTime.height() + 10);
+        } else {
+            ml.transcriptBarRect = QRectF(contentX, y, contentW, fmTime.height() + 8);
+        }
         y += ml.transcriptBarRect.height();
     }
 
@@ -390,8 +414,16 @@ MessageLayout LayoutEngine::computeLayout(
 
     // Body text
     if (bodyH > 2) {
-        ml.bodyRect = QRectF(contentX, y, contentW, bodyH);
+        if (wellText && wellTop >= 0)
+            ml.bodyRect = QRectF(contentX + kTranscriptWellPadX, y, wellW - 2 * kTranscriptWellPadX, bodyH);
+        else
+            ml.bodyRect = QRectF(contentX, y, contentW, bodyH);
         y += bodyH + 2;
+    }
+    if (wellTop >= 0) {
+        y += 4;   // the well's bottom padding
+        ml.transcriptWellRect = QRectF(contentX, wellTop, wellW, y - wellTop);
+        y += 4;
     }
 
     // Link-preview cards, under the text. Only cards the server has answered

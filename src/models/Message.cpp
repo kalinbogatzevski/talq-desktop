@@ -375,7 +375,10 @@ Message Message::fromJson(const QJsonObject &json)
             } else if (type == "file") {
                 m.fileName = param["name"].toString();
                 m.fileMimetype = param["mimetype"].toString();
-                m.fileSize = param["size"].toInteger();
+                // Talk sends the size as a string ("48213"); toInteger() on a
+                // string is 0, which left every file's size unknown.
+                m.fileSize = param["size"].isString()
+                    ? param["size"].toString().toLongLong() : param["size"].toInteger();
                 m.fileLink = param["link"].toString();
                 m.filePath = param["path"].toString();
                 m.filePermissions = param["permissions"].isString()
