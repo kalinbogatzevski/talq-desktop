@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.4.0 "UNICEF Day" — STABLE (2026-12-11)
+
+Promotes the 1.3.x line: voice messages with a waveform you can read and transcribe, videos with a picture,
+Forward that always delivers the file, and zoom for the whole window. On top of that: a new splash screen, and the
+Home page scrolls sideways when it is zoomed wider than the window.
+
+Everyone on 1.2.2 gets all of the below. If you ran a 1.3 beta, you have most of it already: 1.4.0 is 1.3.4 with
+the two changes under "New in 1.4.0".
+
+### New in 1.4.0
+* **A new splash screen.** TalQ starts on a calm picture behind its logo. Each release line will have its own.
+* **The Home page scrolls sideways** when the window is zoomed so far that the page is wider than the window, so
+  nothing on it is out of reach.
+
+### New
+* **Zoom the whole window.** Ctrl+= and Ctrl+- make everything larger or smaller at once (the lists, the chat,
+  icons, cards and dialogs), from 80 % to 200 %, and Ctrl+0 goes back to 100 %. The window keeps its size on
+  screen. Settings → Appearance → Interface size sets the same, and TalQ starts at the zoom you left it at.
+* **A new voice message card**, the same as in TalQ for Android. It shows the message's own waveform: click or
+  drag on it to jump to any point, also before playing. It shows the length (and the position while it plays),
+  a speed button (1×, 1.5×, 2×; your choice is kept and the voice keeps its pitch), and a dot on received voice
+  messages you have not played yet. Voice messages up to 3 MB are downloaded once when they come into view, so
+  the waveform can be drawn; playing them afterwards needs no second download.
+* **Transcribe voice messages.** Where your Nextcloud server offers speech-to-text, **Transcribe** under a voice
+  message turns it into text, shown in a framed box under the card, which you can select and copy. The audio
+  goes only to your own server. **Transcribe again** lets you pick the language for that one message: a
+  conversation can be in several languages. Not offered in conversations on another server.
+* **Videos show a picture.** A video shows a still from it, with a play mark, where the server makes one.
+
+### Changed
+* **Forwarding someone else's file always delivers it, and stores it once.** The server refuses to share a file
+  you received on further, so the other conversation got only "[File: …]". TalQ now keeps one copy of the file in
+  your own files (Talk/Forwarded), made on the server without passing through your PC, and every forward of that
+  file shares the same copy, with its caption.
+
+### Fixed
+* **File cards show their size**, and voice messages their length: TalQ read every file's size as unknown.
+* **The selection bar is visible**: when you select messages, the bar with Forward, Copy and Delete takes the
+  message box's place on its own surface. A right-click on selected messages opens their actions.
+
 ## v1.3.4 "Human Rights Day" — BETA (2026-12-11)
 
 Zoom now scales the whole window, live.

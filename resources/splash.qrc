@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/splash">
+    <!-- One background per release codename line (the name in TALQ_VERSION_NAME,
+         lower case, spaces as dashes). 1520x1120 JPEG: the 380x280 splash at 4x. -->
+    <file alias="unicef-day.jpg">splash/unicef-day.jpg</file>
+  </qresource>
+</RCC>

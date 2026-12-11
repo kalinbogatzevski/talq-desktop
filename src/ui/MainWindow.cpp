@@ -1655,7 +1655,10 @@ void MainWindow::buildChatPage()
     m_welcomeScroll = new QScrollArea(m_welcomeWidget);
     m_welcomeScroll->setWidgetResizable(true);          // root tracks viewport width
     m_welcomeScroll->setFrameShape(QFrame::NoFrame);
-    m_welcomeScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // As needed, not off: at a large interface zoom the board's narrowest
+    // layout can be wider than the window, and its right side must stay
+    // reachable (Kalin, 1.3.4 zoom test).
+    m_welcomeScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_welcomeScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     welcomeHostLayout->addWidget(m_welcomeScroll);
     chatLayout->addWidget(m_welcomeWidget, 1);

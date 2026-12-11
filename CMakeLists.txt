@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.3.4 LANGUAGES CXX)
+project(talq VERSION 1.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -239,6 +239,7 @@ qt_add_executable(talq
     resources/sounds.qrc
     resources/backgrounds.qrc
     resources/patterns.qrc
+    resources/splash.qrc
     ${CMAKE_CURRENT_BINARY_DIR}/talq.rc
 )
 
@@ -468,6 +469,12 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # United Nations keeps the date as Human Rights Day. Picked for the day the line was released,
 # 2026-12-10, while Kalin had left the release to run on its own; his to rename. Odd minor: beta.
 # Source: un.org/en/observances/human-rights-day.
+#
+# 1.4.x IS "UNICEF Day" -- 11 December, the day in 1946 when the United Nations General Assembly
+# created UNICEF, the United Nations Children's Fund. Kalin's pick, 2026-12-11, the day the line
+# was released. Even minor: stable. It promotes the 1.3.x "Human Rights Day" beta under a new
+# name, as 1.2.x "St Anna" did. Each line has its own splash picture (resources/splash/, Kalin's
+# idea the same day). Source: unicef.org/about-unicef (founded 11 December 1946).
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -476,7 +483,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Human Rights Day\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"UNICEF Day\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

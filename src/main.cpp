@@ -6,6 +6,7 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QScreen>
+#include <QRadialGradient>
 #include <QPainter>
 #include <QSplashScreen>
 #include <QStandardPaths>
@@ -762,12 +763,35 @@ int main(int argc, char *argv[])
     QSplashScreen *splashKeep = nullptr;
     {
         QPixmap logoPix = organisation.logo();
-        // Create a dark splash canvas
-        QPixmap splashCanvas(380, 280);
+        // Create a dark splash canvas, drawn at the screen's pixel ratio so the
+        // picture and the text stay sharp on a high-DPI display.
+        const qreal splashDpr = qMax(1.0, app.primaryScreen() ? app.primaryScreen()->devicePixelRatio() : 1.0);
+        QPixmap splashCanvas(QSize(380, 280) * splashDpr);
+        splashCanvas.setDevicePixelRatio(splashDpr);
         splashCanvas.fill(QColor("#121210"));
         QPainter p(&splashCanvas);
         p.setRenderHint(QPainter::SmoothPixmapTransform);
         p.setRenderHint(QPainter::Antialiasing);
+
+        // The release line's own background, when it has one (one picture per
+        // codename, Kalin 2026-12-11): ":/splash/<codename, lower case, spaces as
+        // dashes>.jpg". It keeps its centre dark for the logo and the name.
+        {
+            const QString slug = QStringLiteral(TALQ_VERSION_NAME).toLower()
+                                     .replace(QLatin1Char(' '), QLatin1Char('-'));
+            const QPixmap bg(QStringLiteral(":/splash/%1.jpg").arg(slug));
+            if (!bg.isNull()) {
+                p.drawPixmap(QRectF(0, 0, 380, 280), bg, QRectF(bg.rect()));
+                // A soft dark wash behind the logo and the text, whatever the
+                // picture puts there: a bright part of it must not wash the name,
+                // the version or "Connecting..." out.
+                QRadialGradient wash(QPointF(190, 165), 175);
+                wash.setColorAt(0.0, QColor(0x12, 0x12, 0x10, 200));
+                wash.setColorAt(0.55, QColor(0x12, 0x12, 0x10, 150));
+                wash.setColorAt(1.0, QColor(0x12, 0x12, 0x10, 0));
+                p.fillRect(QRectF(0, 0, 380, 280), wash);
+            }
+        }
 
         // Draw logo centered
         QPixmap logo = logoPix.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation);
