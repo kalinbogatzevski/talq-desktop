@@ -1,4 +1,6 @@
 #include "core/SubscribeWebrtcSrc.h"
+#include <QCoreApplication>
+#include <gst/rtp/gstrtpbuffer.h>  // GST_RTP_BUFFER_FLAG_RETRANSMISSION (#217 test drop)
 #include "core/VideoFrameProvider.h"
 #include "core/LeakStats.h"
 #include "core/TurnList.h"
@@ -800,6 +802,198 @@ void onDeepElementAdded(GstBin *, GstBin *, GstElement *el, gpointer user)
 using NackCellPtr = std::shared_ptr<SubscribeWebrtcSrc::NackCell>;
 void deleteNackCellClosure(gpointer p, GClosure *) { delete static_cast<NackCellPtr *>(p); }
 
+// TEST ONLY (#217): TALQ_TEST_RX_DROP_PCT=N drops about N % of the first-time video packets
+// at the jitterbuffer's input, after the media server has sent them. The server still holds
+// them, so it can answer the NACKs this causes; packets it resends (flagged retransmission)
+// pass. Unset in the app.
+GstPadProbeReturn testRxDropProbe(GstPad *, GstPadProbeInfo *info, gpointer user)
+{
+    auto *counter = static_cast<std::atomic<guint> *>(user);
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buf || GST_BUFFER_FLAG_IS_SET(buf, GST_RTP_BUFFER_FLAG_RETRANSMISSION))
+        return GST_PAD_PROBE_OK;
+    static const int pct = qBound(0, qEnvironmentVariableIntValue("TALQ_TEST_RX_DROP_PCT"), 50);
+    if (pct <= 0) return GST_PAD_PROBE_OK;
+    const guint n = counter->fetch_add(1, std::memory_order_relaxed);
+    return (n % guint(100 / pct)) == 0 ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+}
+
+// #217: put the video stream's report block first in every RTCP report we send.
+// Janus (ice.c, 1.4.1) files a whole RTCP compound packet under ONE of our media, chosen by
+// the SSRC of the first report block when the packet's sender is not one of its known SSRCs,
+// which is always the case for a receive-only subscriber. GStreamer's rtpsession writes one
+// report block per stream into a single packet, in hash-table order, and on our subscribers
+// the audio block came first. Janus then (1) never computed the video round trip, so it kept
+// no video packets for resending (its NACK queue is sized from that RTT and starts at 0 ms),
+// and (2) treated the video NACKs in that packet as audio ones and ignored them. Result:
+// thousands of NACKs, zero retransmissions, and every lost video packet stayed lost until the
+// next keyframe. Browsers send one compound per stream, so Janus never sees this from them.
+// Swapping the blocks changes no content; only the audio receive stats Janus keeps lose this
+// report (audio has no retransmission). TALQ_RTCP_VIDEO_FIRST=0 turns it off.
+struct VideoFirstCell {
+    std::atomic<guint32> videoSsrc{0};
+    std::atomic<guint>   seen{0};
+    std::mutex           srMx;            // guards the pair below (written on receive, read on send)
+    guint32              lsr = 0;         // middle 32 bits of the NTP time in the video sender's last SR
+    gint64               srArrivalUs = 0; // when that SR arrived (g_get_monotonic_time)
+};
+
+// The media server's Sender Reports, for the report block below: remember the last one for
+// the video stream (its NTP middle 32 bits and when it arrived), as RFC 3550 LSR/DLSR need.
+void onReceivingRtcp(GObject *, GstBuffer *buffer, gpointer user)
+{
+    auto *cell = static_cast<VideoFirstCell *>(user);
+    const guint32 video = cell->videoSsrc.load(std::memory_order_relaxed);
+    if (!buffer || !video) return;
+    GstMapInfo map;
+    if (!gst_buffer_map(buffer, &map, GST_MAP_READ)) return;
+    const guint8 *d = map.data;
+    gsize off = 0;
+    while (off + 8 <= map.size && (d[off] >> 6) == 2) {
+        const gsize plen = (gsize(GST_READ_UINT16_BE(d + off + 2)) + 1) * 4;
+        if (off + plen > map.size) break;
+        if (d[off + 1] == 200 && plen >= 28 && GST_READ_UINT32_BE(d + off + 4) == video) {
+            const guint32 ntpHi = GST_READ_UINT32_BE(d + off + 8);
+            const guint32 ntpLo = GST_READ_UINT32_BE(d + off + 12);
+            std::lock_guard<std::mutex> lk(cell->srMx);
+            cell->lsr = (ntpHi << 16) | (ntpLo >> 16);
+            cell->srArrivalUs = g_get_monotonic_time();
+        }
+        off += plen;
+    }
+    gst_buffer_unmap(buffer, &map);
+}
+
+// GStreamer's rtpsession sends a packet without report blocks whenever an early (NACK) packet
+// is pending, even at the regular report time (rtpsession.c, rtp_session_next_timeout path:
+// is_early stays set). On a lossy video stream NACKs are almost always pending, so in a 50 s
+// test call only 2-3 reports carried blocks, and Janus, which sizes its resend buffer from
+// the round trip it measures in those blocks, kept nothing to resend. So a report-less RR
+// gets one block for the video stream: LSR/DLSR from the last SR (above), loss and sequence
+// fields left 0 (Janus only uses them for its statistics). Returns true when it added one.
+bool addVideoReportBlock(GstBuffer *buffer, VideoFirstCell *cell)
+{
+    const guint32 video = cell->videoSsrc.load(std::memory_order_relaxed);
+    guint32 lsr = 0;
+    gint64 arrived = 0;
+    {
+        std::lock_guard<std::mutex> lk(cell->srMx);
+        lsr = cell->lsr;
+        arrived = cell->srArrivalUs;
+    }
+    if (!video || !lsr || !arrived || !gst_buffer_is_writable(buffer)) return false;
+    GstMapInfo map;
+    if (!gst_buffer_map(buffer, &map, GST_MAP_READ)) return false;
+    const bool emptyRr = map.size >= 8 && (map.data[0] >> 6) == 2 && map.data[1] == 201
+                      && (map.data[0] & 0x1f) == 0 && GST_READ_UINT16_BE(map.data + 2) == 1;
+    if (!emptyRr) { gst_buffer_unmap(buffer, &map); return false; }
+    const gsize oldSize = map.size;
+    guint8 *out = static_cast<guint8 *>(g_malloc(oldSize + 24));
+    memcpy(out, map.data, 8);                                   // RR header + our SSRC
+    memcpy(out + 32, map.data + 8, oldSize - 8);                // the rest of the compound
+    gst_buffer_unmap(buffer, &map);
+    out[0] = (out[0] & 0xe0) | 1;                               // RC = 1
+    GST_WRITE_UINT16_BE(out + 2, 7);                            // (8 + 24) / 4 - 1
+    guint8 *rb = out + 8;
+    memset(rb, 0, 24);
+    GST_WRITE_UINT32_BE(rb, video);
+    const gint64 dlsrUs = qMax<gint64>(0, g_get_monotonic_time() - arrived);
+    GST_WRITE_UINT32_BE(rb + 16, lsr);
+    GST_WRITE_UINT32_BE(rb + 20, guint32((dlsrUs * 65536) / 1000000));
+    gst_buffer_replace_all_memory(buffer, gst_memory_new_wrapped(GstMemoryFlags(0), out,
+                                                                 oldSize + 24, 0, oldSize + 24,
+                                                                 out, g_free));
+    return true;
+}
+
+// Returns a short note on what it found, for the diagnostic log.
+const char *swapVideoReportFirst(GstBuffer *buffer, guint32 videoSsrc, guint *rcOut, guint32 *firstSsrc)
+{
+    if (!buffer || !videoSsrc) return "no-video-ssrc";
+    if (!gst_buffer_is_writable(buffer)) return "not-writable";
+    const char *note = "not-rr";
+    GstMapInfo map;
+    if (!gst_buffer_map(buffer, &map, GST_MAP_READWRITE)) return "map-failed";
+    guint8 *d = map.data;
+    const gsize n = map.size;
+    // The first packet of a compound is an SR (200) or RR (201).
+    if (n >= 8 && (d[0] >> 6) == 2 && (d[1] == 200 || d[1] == 201)) {
+        const guint rc = d[0] & 0x1f;
+        const gsize first = (d[1] == 200) ? 28 : 8;              // SR carries 20 bytes of sender info
+        const gsize plen = (gsize(GST_READ_UINT16_BE(d + 2)) + 1) * 4;
+        *rcOut = rc;
+        if (rc >= 1 && first + 24 <= n) *firstSsrc = GST_READ_UINT32_BE(d + first);
+        note = rc >= 2 ? "already-first" : "one-or-no-block";
+        if (rc >= 2 && plen <= n && first + rc * 24 <= plen) {
+            for (guint i = 1; i < rc; ++i) {
+                guint8 *blk = d + first + i * 24;
+                if (GST_READ_UINT32_BE(blk) != videoSsrc) continue;
+                guint8 tmp[24];
+                memcpy(tmp, d + first, 24);
+                memcpy(d + first, blk, 24);
+                memcpy(blk, tmp, 24);
+                note = "swapped";
+                break;
+            }
+        }
+    }
+    gst_buffer_unmap(buffer, &map);
+    return note;
+}
+
+gboolean onSendingRtcp(GObject *, GstBuffer *buffer, gboolean early, gpointer user)
+{
+    auto *cell = static_cast<VideoFirstCell *>(user);
+    guint rc = 0; guint32 firstSsrc = 0;
+    const char *note = swapVideoReportFirst(buffer, cell->videoSsrc.load(std::memory_order_relaxed),
+                                            &rc, &firstSsrc);
+    if (rc == 0 && addVideoReportBlock(buffer, cell))
+        note = "video-block-added";
+    const guint n = cell->seen.fetch_add(1, std::memory_order_relaxed);
+    if (qEnvironmentVariableIsSet("TALQ_RTCP_TRACE") || n < 6)
+        qInfo().nospace() << "[RTCPTX] #" << n << " early=" << (early ? 1 : 0) << " size="
+                          << (buffer ? gst_buffer_get_size(buffer) : 0) << " rc=" << rc
+                          << " firstBlock=" << firstSsrc << " -> " << note;
+    return FALSE;
+}
+
+void installVideoFirstRtcpNow(GstObject *rtpbin, guint session, guint videoSsrc, const QByteArray &tag)
+{
+    GObject *rtpSession = nullptr;
+    g_signal_emit_by_name(rtpbin, "get-internal-session", session, &rtpSession);
+    if (!rtpSession) return;
+    auto *cell = static_cast<VideoFirstCell *>(g_object_get_data(rtpSession, "talq-video-first"));
+    const bool fresh = !cell;
+    if (fresh) {
+        cell = new VideoFirstCell;
+        g_object_set_data_full(rtpSession, "talq-video-first", cell,
+                               [](gpointer p) { delete static_cast<VideoFirstCell *>(p); });
+        g_signal_connect(rtpSession, "on-sending-rtcp", G_CALLBACK(onSendingRtcp), cell);
+        g_signal_connect(rtpSession, "on-receiving-rtcp", G_CALLBACK(onReceivingRtcp), cell);
+    }
+    cell->videoSsrc.store(videoSsrc, std::memory_order_relaxed);
+    qInfo().nospace() << "SubscribeWebrtcSrc[" << tag.constData() << "]: RTCP reports put video ssrc "
+                      << videoSsrc << " first, so the media server files them (and our NACKs) under"
+                         " video (#217)" << (fresh ? "" : " [updated]");
+    g_object_unref(rtpSession);
+}
+
+// Called from rtpbin's new-jitterbuffer signal, which rtpbin emits holding its session lock.
+// "get-internal-session" takes rtpbin's own lock, and rtpbin elsewhere takes those two in the
+// other order (SSRC removal, pt-map clear), so asking for the session here could deadlock.
+// Hand it to the main thread instead, as logReceiveStats already does.
+void installVideoFirstRtcp(GstElement *jb, guint session, guint videoSsrc, const QByteArray &tag)
+{
+    if (qEnvironmentVariable("TALQ_RTCP_VIDEO_FIRST") == QLatin1String("0")) return;
+    GstObject *rtpbin = gst_element_get_parent(jb);              // the rtpbin inside webrtcbin; ref held
+    if (!rtpbin) return;
+    if (!QCoreApplication::instance()) { gst_object_unref(rtpbin); return; }
+    QMetaObject::invokeMethod(QCoreApplication::instance(), [rtpbin, session, videoSsrc, tag]() {
+        installVideoFirstRtcpNow(rtpbin, session, videoSsrc, tag);
+        gst_object_unref(rtpbin);
+    }, Qt::QueuedConnection);
+}
+
 void onNewJitterbuffer(GstElement *, GstElement *jb, guint session, guint ssrc, gpointer user)
 {
     const NackCellPtr &cell = *static_cast<NackCellPtr *>(user);
@@ -827,6 +1021,18 @@ void onNewJitterbuffer(GstElement *, GstElement *jb, guint session, guint ssrc, 
     }
     gboolean after = FALSE;
     g_object_get(jb, "do-retransmission", &after, nullptr);
+    if (kind == "video")
+        installVideoFirstRtcp(jb, session, ssrc, cell->tag);
+    if (kind == "video" && qEnvironmentVariableIsSet("TALQ_TEST_RX_DROP_PCT")) {
+        if (GstPad *sink = gst_element_get_static_pad(jb, "sink")) {
+            gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, testRxDropProbe,
+                              new std::atomic<guint>(0),
+                              [](gpointer d) { delete static_cast<std::atomic<guint> *>(d); });
+            gst_object_unref(sink);
+            qInfo() << "SubscribeWebrtcSrc: TEST dropping" << qgetenv("TALQ_TEST_RX_DROP_PCT")
+                    << "% of video packets at the jitterbuffer input (TALQ_TEST_RX_DROP_PCT)";
+        }
+    }
     qInfo().nospace() << "SubscribeWebrtcSrc[" << cell->tag.constData() << "]: jitterbuffer for ssrc "
                       << ssrc << " (" << (kind.empty() ? "?" : kind.c_str()) << ", session " << session
                       << "): " << what << "; do-retransmission " << (before ? 1 : 0) << " -> "
@@ -1009,6 +1215,7 @@ bool SubscribeWebrtcSrc::start(const QString &stunServer,
     m_nack->keepAll = qEnvironmentVariableIntValue("TALQ_NACK_ALL") != 0;
     m_rtxRecvReq = m_rtxRecvPkts = m_rtxRecvAssoc = 0;
     m_rtxRecvMissingLogged = false;
+    m_rtxMapLogged = false;
     // A number, like TALQ_RX_STATS_MS: only a non-zero value switches it off, so a tester who
     // writes TALQ_NO_LOSS_PLI=0 to mean "leave it on" gets that.
     m_lossPliOn = qEnvironmentVariableIntValue("TALQ_NO_LOSS_PLI") == 0;
@@ -1637,6 +1844,19 @@ void SubscribeWebrtcSrc::logReceiveStats()
                 if (readUintProp(el, "num-rtx-requests", n)) rtxReq += n;
                 if (readUintProp(el, "num-rtx-packets", n)) rtxPkts += n;
                 if (readUintProp(el, "num-rtx-assoc-packets", n)) rtxAssoc += n;
+                // #217: once per subscriber, which payload types this receiver treats as
+                // retransmissions. An empty map means an RTX packet is never recognised,
+                // so packets= stays 0 even when the media server does resend.
+                if (!m_rtxMapLogged) {
+                    m_rtxMapLogged = true;
+                    GstStructure *map = nullptr;
+                    g_object_get(el, "payload-type-map", &map, nullptr);
+                    gchar *txt = map ? gst_structure_to_string(map) : nullptr;
+                    qInfo().nospace() << "[RXSTATS] rtxreceive payload-type-map: "
+                                      << (txt ? txt : "(none)");
+                    g_free(txt);
+                    if (map) gst_structure_free(map);
+                }
             }
             g_value_reset(&v);
             break;
@@ -1656,12 +1876,52 @@ void SubscribeWebrtcSrc::logReceiveStats()
     // the sender answered none (the NACK was not filed under its video stream, or it no longer
     // had the packet; anything lost before the media server is gone for good). Fewer assoc than
     // packets: some came back but could not be restored. Printed only when a count moved.
+    // #217: how many NACK messages our RTP session actually sent to the media server, per
+    // remote stream (RTPSource "sent-nack-count"). Requests above with no NACKs sent means
+    // they never left this machine; NACKs sent with no packets back means the server did not
+    // answer them.
+    QByteArray nackText;
+    if (GstElement *rtpbin = gst_bin_get_by_name(GST_BIN(m_webrtcbin), "rtpbin")) {
+        GObject *session = nullptr;
+        g_signal_emit_by_name(rtpbin, "get-internal-session", 0u, &session);
+        if (session) {
+            GstStructure *st = nullptr;
+            g_object_get(session, "stats", &st, nullptr);
+            const GValue *arr = st ? gst_structure_get_value(st, "source-stats") : nullptr;
+            if (arr && G_VALUE_HOLDS(arr, G_TYPE_VALUE_ARRAY)) {
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+                GValueArray *va = static_cast<GValueArray *>(g_value_get_boxed(arr));
+                for (guint i = 0; va && i < va->n_values; ++i) {
+                    const GstStructure *ss = gst_value_get_structure(&va->values[i]);
+                    gboolean internal = TRUE, sender = FALSE;
+                    guint ssrc = 0, nacks = 0;
+                    gst_structure_get_boolean(ss, "internal", &internal);
+                    gst_structure_get_boolean(ss, "is-sender", &sender);
+                    if (internal || !sender) continue;
+                    gst_structure_get_uint(ss, "ssrc", &ssrc);
+                    if (!gst_structure_get_uint(ss, "sent-nack-count", &nacks)) continue;
+                    // have-sr: a Sender Report from the media server reached us. Without one our
+                    // Receiver Reports carry no LSR, the server cannot measure the round trip,
+                    // and Janus only keeps packets for resending once it has (#217).
+                    gboolean haveSr = FALSE;
+                    gst_structure_get_boolean(ss, "have-sr", &haveSr);
+                    nackText += " " + QByteArray::number(ssrc) + ":" + QByteArray::number(nacks)
+                              + (haveSr ? "/sr" : "/no-sr");
+                }
+G_GNUC_END_IGNORE_DEPRECATIONS
+            }
+            if (st) gst_structure_free(st);
+            g_object_unref(session);
+        }
+        gst_object_unref(rtpbin);
+    }
     if (rtxRecvFound) {
         if (rtxReq != m_rtxRecvReq || rtxPkts != m_rtxRecvPkts || rtxAssoc != m_rtxRecvAssoc) {
             qInfo().nospace()
                 << "[RXSTATS] rtxreceive requests=" << rtxReq << "(+" << (rtxReq - qMin(rtxReq, m_rtxRecvReq))
                 << ") packets=" << rtxPkts << "(+" << (rtxPkts - qMin(rtxPkts, m_rtxRecvPkts))
-                << ") assoc=" << rtxAssoc << "(+" << (rtxAssoc - qMin(rtxAssoc, m_rtxRecvAssoc)) << ")";
+                << ") assoc=" << rtxAssoc << "(+" << (rtxAssoc - qMin(rtxAssoc, m_rtxRecvAssoc)) << ")"
+                << " nacksSent=[" << nackText.trimmed().constData() << "]";
             m_rtxRecvReq = rtxReq;
             m_rtxRecvPkts = rtxPkts;
             m_rtxRecvAssoc = rtxAssoc;

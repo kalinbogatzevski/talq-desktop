@@ -9,6 +9,11 @@
 inline QString codenameBlurb(const QString &verName)
 {
     if (verName.isEmpty()) return QString();
+    if (verName == QStringLiteral("Ignazhden"))
+        return QObject::tr("Codename \"%1\" — Ignazhden (Игнажден), 20 December, St "
+            "Ignatius' day, when the Christmas season begins in Bulgarian tradition. The "
+            "first visitor of the day, the polazhenik, is said to bring the house its "
+            "luck for the coming year.").arg(verName);
     if (verName == QStringLiteral("July Morning"))
         return QObject::tr("Codename \"%1\" — the Bulgarian tradition of driving "
             "east to the Black Sea cliffs on the night of 30 June and staying "

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.4.1 LANGUAGES CXX)
+project(talq VERSION 1.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -476,6 +476,11 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # was released. Even minor: stable. It promotes the 1.3.x "Human Rights Day" beta under a new
 # name, as 1.2.x "St Anna" did. Each line has its own splash picture (resources/splash/, Kalin's
 # idea the same day). Source: unicef.org/about-unicef (founded 11 December 1946).
+#
+# 1.5.x IS "Ignazhden" -- 20 December, St Ignatius' day, when the Christmas season begins in
+# Bulgarian tradition (the first visitor of the day, the polazhenik, brings the house its luck
+# for the year). Kalin's pick, 2026-12-12. Odd minor: beta. The beta and the stable that later
+# promotes it each get their own splash picture (Kalin, 2026-12-12).
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -484,7 +489,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"UNICEF Day\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Ignazhden\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.5.0 "Ignazhden" — BETA (2026-12-12)
+
+The first beta of the Ignazhden line: video you receive now repairs itself after lost packets.
+
+- **Video you receive repairs lost packets**: the media server never resent a lost video packet to TalQ for
+  desktop, so on a shaky connection the picture broke up until the next full frame. TalQ now reports the video
+  stream's timing the way the server needs it, and the server resends what was lost. In a test with 5 % of the
+  video dropped, the picture stayed at 30 frames a second instead of falling to a handful.
+
 ## v1.4.1 "UNICEF Day" — STABLE (2026-12-11)
 
 Calls that keep their quality and recover from trouble, a camera option for dark rooms, and a splash screen

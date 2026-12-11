@@ -2270,17 +2270,26 @@ bool PublishPipeline::buildCameraChain(int deviceIndex, bool hd1080)
     // buffer straight through unchanged.
     const bool kPubTestSrc = qEnvironmentVariableIsSet("TALQ_PUB_TESTSRC");
     if (kPubTestSrc) {
-        m_cameraSrc = gst_element_factory_make("videotestsrc", nullptr);
-        if (m_cameraSrc)
-            // pattern=snow: full-frame random noise — EVERY pixel of EVERY
-            // frame changes, so (a) the sparse-hash RX distinct counter
-            // detects every frame unambiguously and (b) it is maximal
-            // entropy, the hardest case for the encoder = the exact #111
-            // stress condition. (ball = near-static frame, defeats the
-            // distinct heuristic — invalid for this proxy.)
-            g_object_set(m_cameraSrc, "is-live", TRUE,
-                         "pattern", 1 /* snow */, nullptr);
-        qDebug() << "PublishPipeline: TEST source (videotestsrc snow) — "
+        // pattern=snow: every pixel of every frame changes, so the receiver's sparse-hash
+        // distinct counter sees each frame and it is a hard case for the encoder (the #111
+        // stress condition). It is made at 160x90 and scaled up 8x to the camera size: full-
+        // resolution snow is incompressible, and under our Constrained Baseline caps (CAVLC) a
+        // 720p snow P-frame needs ~19.5 KB even at the coarsest quantiser against a 3.5 Mbps
+        // budget of ~14.6 KB/frame, so the Intel QSV encoder sent an all-skip frame about every
+        // 4th frame. The receiver then saw ~75 % distinct frames and #111 failed on a test-
+        // pattern artefact (#219). Upscaled snow still changes every macroblock every frame but
+        // fits the budget (offline: 150/150 distinct, no skips). Real camera content, even dim
+        // and noisy, did not cause skips in the same test.
+        GError *perr = nullptr;
+        m_cameraSrc = gst_parse_bin_from_description(
+            "videotestsrc is-live=true pattern=snow"
+            " ! video/x-raw,width=160,height=90,framerate=30/1"
+            " ! videoscale", TRUE /* ghost the unlinked src pad as "src" */, &perr);
+        if (perr) {
+            qWarning() << "PublishPipeline: test source bin failed:" << perr->message;
+            g_clear_error(&perr);
+        }
+        qDebug() << "PublishPipeline: TEST source (videotestsrc snow 160x90, upscaled) — "
                     "#111 harness mode";
     } else {
         m_cameraSrc = gst_element_factory_make("mfvideosrc", nullptr);

@@ -334,6 +334,7 @@ private:
     // its absence was logged. Main thread only (logReceiveStats).
     guint              m_rtxRecvReq = 0, m_rtxRecvPkts = 0, m_rtxRecvAssoc = 0;
     bool               m_rtxRecvMissingLogged = false;
+    bool               m_rtxMapLogged = false;   // #217: payload-type-map printed once
     // A keyframe request sent outside onDepayEvent (ICE-connected, bootstrap and liveness
     // watchdogs) at monotonic time atUs: stamps the loss throttle so a loss right after it does
     // not ask the sender again. Main thread (start() replaces m_lossPli there).
