@@ -1,9 +1,9 @@
 #pragma once
 
-// SettingsSyncController -- keeps this account's seven synced settings (theme, chat background, list
-// sort and filter, message sound, call ringtone, "Count muted chats") in step with ONE small file in
-// the user's own Nextcloud Files (/.talq-settings.json in the DAV home), over WebDAV. Opt-in, off by
-// default. GUI thread only; a child of MainWindow, created next to the folder sync controller and
+// SettingsSyncController -- keeps this account's eight synced settings (theme, chat background, list
+// sort and filter, message sound, call ringtone, "Count muted chats", the call background)
+// in step with ONE small file in the user's own Nextcloud Files (/.talq-settings.json in the DAV
+// home), over WebDAV. Opt-in, off by default. GUI thread only; a child of MainWindow, created next to the folder sync controller and
 // independent of it (they never share a request, a timer or a state). It never shows anything.
 // Spec: docs/superpowers/specs/2026-12-07-settings-sync-design.md ("The cycle", "Triggers",
 // "Turning it on, off, signing out"). The pure rules are core/SettingsSyncLogic.h.
@@ -12,7 +12,7 @@
 //   1. guards: on, attached, nothing in flight, the canonical uid known (else Waiting, "account not
 //      ready", nothing sent; the next trigger looks again);
 //   2. snapshot: a fresh QSettings("TalQ", "TalQ") (after sync() where the store is a file; the
-//      Windows registry is read live), so another install of TalQ on this PC is seen; the seven native values, the sidecar and the nudge times; the claims (M1) are
+//      Windows registry is read live), so another install of TalQ on this PC is seen; the eight native values, the sidecar and the nudge times; the claims (M1) are
 //      stamped ONCE here and kept through every re-GET of the cycle;
 //   3. GET (20 s, no redirect followed), decode strictly; a newer or an unreadable file pauses and
 //      is never written over. A 2xx body past 65536 bytes is aborted and Unreadable; any other answer
@@ -122,7 +122,7 @@ public:
     // Whether a TalQ window was active at the last edge (or at attach): MainWindow compares with it.
     bool windowActive() const { return m_windowActive; }
     void onReachabilityRestored();
-    // A writer of one of the seven settings fired. Ignored while an apply runs and when the key's
+    // A writer of one of the eight settings fired. Ignored while an apply runs and when the key's
     // value equals the one recorded at the last agreement; otherwise its time is kept (in memory) and
     // the debounce armed.
     void noteLocalChange(const QString &key);

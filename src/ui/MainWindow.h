@@ -329,7 +329,7 @@ private:
     void openSettings();
 
     // ── Settings sync (#67, spec docs/superpowers/specs/2026-12-07-settings-sync-design.md) ──
-    // The controller (core/SettingsSyncController.h) syncs seven settings through one hidden
+    // The controller (core/SettingsSyncController.h) syncs eight settings through one hidden
     // file in the user's own Nextcloud Files; MainWindow owns the switch key, the Settings row,
     // the single writers it applies through, and the nudges every writer sends it.
     void attachSettingsSync(const QString &scopeKey);
@@ -342,9 +342,10 @@ private:
     // Applies values another device chose, through the same setters a pick uses (no toast, no
     // audition). Only values desktop can show ever arrive here.
     void applySyncedSettings(const talq::settingssync::LocalMap &values);
-    // A local writer of one of the seven settings fired: the controller judges whether it counts.
+    // A local writer of one of the eight settings fired: the controller judges whether it counts.
     void noteSettingsChange(const char *key);
-    // The single writers of three of the seven (the theme's is applyThemeId).
+    // The single writers of three of the eight (the theme's is applyThemeId; the call background's is
+    // talq::settingssync::storeCallBackground, called from applySyncedSettings).
     void applyChatPattern(const QString &id, bool fromSync);
     void applySortMode(int mode);
     void applyFilterMode(int mode);

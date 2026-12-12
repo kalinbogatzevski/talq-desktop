@@ -61,6 +61,7 @@ CallWindow::CallWindow(CallManager *call, ApiClient *api, QWidget *parent)
     connect(m_stage, &CallStage::requestToggleShare, this, &CallWindow::pickShareTarget);
     connect(m_stage, &CallStage::requestOpenBackgroundSettings,
             this, &CallWindow::backgroundSettingsRequested);
+    connect(m_stage, &CallStage::backgroundPicked, this, &CallWindow::backgroundPicked);
     connect(m_pipWidget, &CallPipWidget::restoreRequested, this, &CallWindow::exitPipDock);
     connect(m_pipWidget, &CallPipWidget::minimizeRequested, this, &CallWindow::minimizeDock);
     connect(m_call, &CallManager::stateChanged, this, &CallWindow::onCallState);

@@ -7,8 +7,9 @@
 // Spec: docs/superpowers/specs/2026-12-07-settings-sync-design.md (the interop contract with TalQ
 // for Android: the file and the merge must come out the same in both apps, byte for byte).
 //
-// WHAT IS SYNCED. Seven settings ("The keys"): theme, chat_background, list_sort, list_filter,
-// message_sound, ringtone, count_muted. One hidden file in the user's OWN Nextcloud Files,
+// WHAT IS SYNCED. Eight settings ("The keys"): theme, chat_background, list_sort, list_filter,
+// message_sound, ringtone, count_muted and (since #225) call_background, the call background in
+// calls. One hidden file in the user's OWN Nextcloud Files,
 // /.talq-settings.json, next to the folders file and independent of it.
 //
 // THE MODEL. Each key is a scalar with its value, the wall-clock time of the change ("t", ms since
@@ -135,15 +136,15 @@ using LocalMap = QMap<QString, SettingValue>;     // key -> native wire value; a
 inline const QStringList &knownKeys()
 {
     static const QStringList keys{
-        QStringLiteral("chat_background"), QStringLiteral("count_muted"), QStringLiteral("list_filter"),
-        QStringLiteral("list_sort"),       QStringLiteral("message_sound"), QStringLiteral("ringtone"),
-        QStringLiteral("theme")};
+        QStringLiteral("call_background"), QStringLiteral("chat_background"), QStringLiteral("count_muted"),
+        QStringLiteral("list_filter"),     QStringLiteral("list_sort"),       QStringLiteral("message_sound"),
+        QStringLiteral("ringtone"),        QStringLiteral("theme")};
     return keys;
 }
 
 inline bool isKnownKey(const QString &key) { return knownKeys().contains(key); }
 
-// count_muted is the one boolean key; the other six are token strings.
+// count_muted is the one boolean key; the other seven are token strings.
 inline bool isBoolKey(const QString &key) { return key == QLatin1String("count_muted"); }
 
 // The wire vocabulary of a known token key (empty for count_muted and unknown keys). Desktop's
@@ -170,17 +171,23 @@ inline QStringList vocabulary(const QString &key)
                 QStringLiteral("landline"), QStringLiteral("uk"), QStringLiteral("oldphone"),
                 QStringLiteral("trill"), QStringLiteral("default"), QStringLiteral("none"),
                 QStringLiteral("system"), QStringLiteral("custom")};
+    if (key == QLatin1String("call_background"))
+        return {QStringLiteral("off"),     QStringLiteral("blur"),    QStringLiteral("office"),
+                QStringLiteral("home"),    QStringLiteral("abstract"), QStringLiteral("beach"),
+                QStringLiteral("park"),    QStringLiteral("theater"), QStringLiteral("library"),
+                QStringLiteral("space_station"), QStringLiteral("custom")};
     return {};
 }
 
 // The keys this app has a setting for (it never writes a key it has none for, S6). Desktop owns
-// all seven.
+// all eight.
 inline QStringList desktopOwnedKeys() { return knownKeys(); }
 
 // Whether desktop can show a value of one of its keys: everything in the key's vocabulary but
 // theme "system" (a phone's "Follow phone"), ringtone "system" (no system ringtone here) and
-// "custom" (a sound picked from a phone's own list: its address is never in the file, so NO app
-// can show it). A token outside the vocabulary (a newer app's) cannot be shown either.
+// "custom" (a sound picked from a phone's own list, or the user's own call background picture: the
+// file never holds its address or its bytes, so NO app can show it). A token outside the vocabulary
+// (a newer app's) cannot be shown either.
 inline bool desktopCanShow(const QString &key, const SettingValue &v)
 {
     if (isBoolKey(key))
@@ -193,6 +200,54 @@ inline bool desktopCanShow(const QString &key, const SettingValue &v)
         && (key == QLatin1String("theme") || key == QLatin1String("ringtone")))
         return false;
     return vocabulary(key).contains(v.token);
+}
+
+// -- call_background: the wire value <-> desktop's Talk/Backgrounds/* (amended 2026-12-12, #225) ---
+
+// The eight bundled pictures, in the order of their file numbers: picture i is
+// ":/bg/backgrounds/<i+1>_<name>.jpg" (SettingsDialog's grid, the same files as nextcloud/spreed
+// v23.0.4 img/backgrounds/ and as TalQ for Android's). The wire id is the file name without its
+// number and extension.
+inline const QStringList &callBackgroundPictures()
+{
+    static const QStringList names{QStringLiteral("office"), QStringLiteral("home"),    QStringLiteral("abstract"),
+                                   QStringLiteral("beach"),  QStringLiteral("park"),    QStringLiteral("theater"),
+                                   QStringLiteral("library"), QStringLiteral("space_station")};
+    return names;
+}
+
+// The stored virtualBackgroundUrl of a bundled picture's wire id; empty for anything else ("off",
+// "blur", "custom", a newer app's token).
+inline QString callBackgroundPicturePath(const QString &wireId)
+{
+    const qsizetype i = callBackgroundPictures().indexOf(wireId);
+    if (i < 0)
+        return QString();
+    return QStringLiteral(":/bg/backgrounds/%1_%2.jpg").arg(i + 1).arg(wireId);
+}
+
+// The wire value of what Talk/Backgrounds/* holds, read the way CallManager::applyBackgroundSettings
+// uses it. The caller passes the stored values with the same defaults CallManager reads with (type
+// "blur", url empty) and calls this only when virtualBackgroundEnabled is PRESENT: an absent one is
+// unset (S8), and the type's default "blur" is then no claim.
+//  - enabled false: "off" (the stored type and picture stay; both apps keep them across Off);
+//  - type "image": a bundled picture's url gives its name; no url at all (the grid's "(None)" tile)
+//    gives "off", because CallManager then shows the camera as it is; any other url, the user's own
+//    picture, gives "custom", which no other device can show;
+//  - any other type: "blur" (CallManager blurs for every type but "image").
+inline SettingValue callBackgroundFromStored(bool enabled, const QString &type, const QString &url)
+{
+    if (!enabled)
+        return SettingValue::ofToken(QStringLiteral("off"));
+    if (type != QLatin1String("image"))
+        return SettingValue::ofToken(QStringLiteral("blur"));
+    if (url.isEmpty())
+        return SettingValue::ofToken(QStringLiteral("off"));
+    for (const QString &name : callBackgroundPictures()) {
+        if (url == callBackgroundPicturePath(name))
+            return SettingValue::ofToken(name);
+    }
+    return SettingValue::ofToken(QStringLiteral("custom"));
 }
 
 // -- the alphabets -------------------------------------------------------------------------------

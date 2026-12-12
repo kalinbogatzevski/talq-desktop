@@ -85,6 +85,17 @@ std::optional<SettingValue> readNativeKey(QSettings &s, const QString &key)
                                        QStringLiteral("trill"), QStringLiteral("default"), QStringLiteral("none")};
         return storedId(s, QStringLiteral("Calls/incomingRingtone"), rings, QStringLiteral("classic"));
     }
+    if (key == QLatin1String("call_background")) {
+        // Talk/Backgrounds/*, as CallManager::applyBackgroundSettings reads it. Unset while
+        // virtualBackgroundEnabled is absent: the type's default "blur" is no claim (S8).
+        const QString enabledPath = QStringLiteral("Talk/Backgrounds/virtualBackgroundEnabled");
+        if (!s.contains(enabledPath))
+            return std::nullopt;
+        return callBackgroundFromStored(
+            s.value(enabledPath).toBool(),
+            s.value(QStringLiteral("Talk/Backgrounds/virtualBackgroundType"), QStringLiteral("blur")).toString(),
+            s.value(QStringLiteral("Talk/Backgrounds/virtualBackgroundUrl"), QString()).toString());
+    }
     if (key == QLatin1String("count_muted")) {
         const QString path = QStringLiteral("Notifications/countMuted");
         if (!s.contains(path))
@@ -102,6 +113,30 @@ LocalMap readNative(QSettings &s)
             out.insert(key, *v);
     }
     return out;
+}
+
+bool storeCallBackground(QSettings &s, const QString &token)
+{
+    const QString group = QStringLiteral("Talk/Backgrounds/");
+    if (token == QLatin1String("off")) {
+        // Off keeps the stored type and picture, as the Settings combo's Off and the call window's
+        // Off do, so turning it on again (here or from another device) brings back the same mode.
+        s.setValue(group + QStringLiteral("virtualBackgroundEnabled"), false);
+        return true;
+    }
+    if (token == QLatin1String("blur")) {
+        s.setValue(group + QStringLiteral("virtualBackgroundType"), QStringLiteral("blur"));
+        s.setValue(group + QStringLiteral("virtualBackgroundEnabled"), true);
+        return true;
+    }
+    const QString path = callBackgroundPicturePath(token);
+    if (path.isEmpty())
+        return false;   // "custom" or a token desktop does not have: never stored (M6)
+    // The picture before the switch, so no reader ever sees "on, image" with the old picture.
+    s.setValue(group + QStringLiteral("virtualBackgroundUrl"), path);
+    s.setValue(group + QStringLiteral("virtualBackgroundType"), QStringLiteral("image"));
+    s.setValue(group + QStringLiteral("virtualBackgroundEnabled"), true);
+    return true;
 }
 
 int sortModeFromWire(const QString &token)

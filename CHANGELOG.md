@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.2 "Ignazhden" — BETA (2026-12-12)
+
+- **Your call background follows you to your other devices**: with "Keep my settings in sync" on, the choice of no
+  background, blur or one of the pictures that come with TalQ is the same on your computers and phone. A picture of
+  your own stays on the computer where you chose it; your other devices keep their own choice then.
+
 ## v1.5.1 "Ignazhden" — BETA (2026-12-12)
 
 - **A phone's video appears at once when it may send video again**: when a moderator gave video back to someone

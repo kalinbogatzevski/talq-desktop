@@ -1036,6 +1036,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
         m_settings.endGroup();
         // Mode is a discrete choice — emit immediately, no debounce.
         emit backgroundSettingsChanged();
+        emit callBackgroundPicked();   // settings sync (#225): only a nudge
         // Live preview reflects the new mode immediately too.
         syncBgPreview();
     });
@@ -1198,6 +1199,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
         m_settings.setValue("virtualBackgroundUrl", path);
         m_settings.endGroup();
         emit backgroundSettingsChanged();
+        emit callBackgroundPicked();   // settings sync (#225): only a nudge
         // Preview's image-mode engine reads the new path immediately so
         // selecting a different bundled background updates the live view.
         if (m_bgPreviewEngine
@@ -1276,6 +1278,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
             m_bgImageGrid->setCurrentItem(it);
         }
         emit backgroundSettingsChanged();
+        emit callBackgroundPicked();   // settings sync (#225): only a nudge
     });
 
     // Right-click on a custom thumb opens a small remove menu. Bundled
@@ -1312,6 +1315,9 @@ QWidget *SettingsDialog::buildBackgroundTab()
         m_settings.endGroup();
         delete m_bgImageGrid->takeItem(m_bgImageGrid->row(item));
         emit backgroundSettingsChanged();
+        // A nudge whatever was removed: the controller ignores it unless the stored value moved
+        // (removing the picture in use falls back to Office).
+        emit callBackgroundPicked();
     });
     browseRow->addWidget(m_bgImagePathLabel, 1);
     browseRow->addWidget(browseBtn, 0);
@@ -1918,7 +1924,8 @@ QWidget *SettingsDialog::buildGeneralTab()
     connect(m_settingsSync, &QCheckBox::toggled, this, &SettingsDialog::settingsSyncToggled);
     layout->addWidget(makeSettingRow(
         tr("Keep my settings in sync"),
-        tr("Theme, chat background, list order and filter, message sound and ringtone, on all your devices."),
+        tr("Theme, chat background, list order and filter, message sound, ringtone and call background, "
+           "on all your devices."),
         m_settingsSync));
 
     m_settingsSyncStatus = new QLabel;
@@ -2656,6 +2663,44 @@ void SettingsDialog::reloadSyncedSettings()
     // Both loaders set every control under blockSignals, so nothing here is read as a pick.
     loadGeneralSettings();
     loadNotificationSettings();
+    reloadBackgroundControls();   // the call background (#225)
+}
+
+void SettingsDialog::reloadBackgroundControls()
+{
+    if (!m_bgModeCombo || !m_bgImageGrid)
+        return;   // the Background tab is not built
+    m_settings.beginGroup("Talk/Backgrounds");
+    const bool    enabled = m_settings.value("virtualBackgroundEnabled", false).toBool();
+    const QString type    = m_settings.value("virtualBackgroundType", "blur").toString();
+    const QString url     = m_settings.value("virtualBackgroundUrl", QString()).toString();
+    m_settings.endGroup();
+    {
+        // Blocked: the grid's itemSelectionChanged WRITES the url and the combo's handlers write
+        // the mode; neither may run for a value that settings sync has just stored.
+        const QSignalBlocker comboBlock(m_bgModeCombo);
+        const QSignalBlocker gridBlock(m_bgImageGrid);
+        const int idx = m_bgModeCombo->findData(enabled ? type : QStringLiteral("off"));
+        m_bgModeCombo->setCurrentIndex(idx < 0 ? 0 : idx);
+        QListWidgetItem *match = nullptr;
+        for (int i = 0; i < m_bgImageGrid->count(); ++i) {
+            if (m_bgImageGrid->item(i)->data(Qt::UserRole).toString() == url) {
+                match = m_bgImageGrid->item(i);
+                break;
+            }
+        }
+        if (match)
+            m_bgImageGrid->setCurrentItem(match);
+    }
+    if (m_bgImagePathLabel) {
+        m_bgImagePathLabel->setText(url.isEmpty() || url.startsWith(QStringLiteral(":/"))
+            ? tr("(none — pick a bundled background above, or browse for your own)")
+            : QFileInfo(url).fileName());
+    }
+    if (m_bgImageSection)
+        m_bgImageSection->setVisible(enabled && type == QLatin1String("image"));
+    if (m_bgPreviewSource && m_bgPreviewSource->isRunning())
+        syncBgPreview();   // retargets the running preview, or stops it for Off
 }
 
 // ═══════════════════════════════════════════════════════

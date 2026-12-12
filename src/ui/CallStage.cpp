@@ -2836,6 +2836,7 @@ void CallStage::mousePressEvent(QMouseEvent *e)
                 if (!type.isEmpty()) s2.setValue("virtualBackgroundType", type);
                 s2.endGroup();
                 m_call->applyBackgroundSettings();
+                emit backgroundPicked();   // settings sync (#225): a local change, only a nudge
                 update();
             };
             auto add = [&](const QString &label, bool on, const QString &type, bool checked) {

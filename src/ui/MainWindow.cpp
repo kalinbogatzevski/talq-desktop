@@ -568,7 +568,7 @@ MainWindow::MainWindow(
 
     // Settings sync (#67, spec 2026-12-07-settings-sync-design.md). Its own controller, switch and
     // file, independent of folder sync. It applies what another device chose through the applier
-    // below (the same setters a pick uses), and every local writer of the seven settings nudges it
+    // below (the same setters a pick uses), and every local writer of the eight settings nudges it
     // (noteSettingsChange); it judges everything else. Its slots here only push the Settings row and
     // write the switch key back to off after a refused first cycle.
     m_settingsSync = new SettingsSyncController(m_api, this);
@@ -3091,6 +3091,10 @@ void MainWindow::buildChatPage()
     // home of the blur slider + image picker).
     connect(m_callWindow, &CallWindow::backgroundSettingsRequested,
             this, &MainWindow::openSettingsToBackgrounds);
+    // Settings sync (#225): Off / Blur / Image picked in the call window's Background menu is a
+    // local change of call_background; the controller compares the stored value, this only nudges.
+    connect(m_callWindow, &CallWindow::backgroundPicked, this,
+            [this]() { noteSettingsChange("call_background"); });
 
     // Update userId when logged in
     connect(m_auth, &AuthManager::userInfoChanged, this, [this]() {
@@ -7865,6 +7869,14 @@ void MainWindow::applySyncedSettings(const talq::settingssync::LocalMap &values)
         } else if (key == QLatin1String("ringtone")) {
             // CallManager reads it at the next ring; a ring in progress is not changed.
             m_settings.setValue(QStringLiteral("Calls/incomingRingtone"), v.token);
+        } else if (key == QLatin1String("call_background")) {
+            // The ONE writer of a synced call background (it always stores, M5b, and refuses
+            // "custom"), on its own QSettings with no group open, then the live apply: CallManager
+            // re-reads Talk/Backgrounds/* and changes a call in progress at once, so no hold is
+            // needed. No nudge: settings sync's own apply is not a local change.
+            QSettings bg(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
+            if (ss::storeCallBackground(bg, v.token) && m_callManager)
+                m_callManager->applyBackgroundSettings();
         } else if (key == QLatin1String("count_muted")) {
             // Stored first (M5b): the setter returns early on the value already in effect.
             m_settings.setValue(QStringLiteral("Notifications/countMuted"), v.flag);
@@ -8715,6 +8727,11 @@ void MainWindow::ensureSettingsDialog()
     // The incoming ringtone has one writer, the Settings combo.
     connect(m_settingsDialog, &SettingsDialog::incomingRingtoneChanged, this,
             [this](const QString &) { noteSettingsChange("ringtone"); });
+    // The call background (#225): the Background tab's mode, picture, "Choose your own" and
+    // "Remove from grid" (the blur strength is not synced and does not nudge). The call window's
+    // Background menu nudges through CallWindow::backgroundPicked (wired where it is made).
+    connect(m_settingsDialog, &SettingsDialog::callBackgroundPicked, this,
+            [this]() { noteSettingsChange("call_background"); });
     pushSettingsSyncUi();
 }
 

@@ -26,7 +26,7 @@ namespace ss = talq::settingssync;
 
 namespace {
 
-// The store the seven settings live in, shared by every install of TalQ on this PC (S21).
+// The store the eight settings live in, shared by every install of TalQ on this PC (S21).
 const QString kOrg = QStringLiteral("TalQ");
 const QString kApp = QStringLiteral("TalQ");
 

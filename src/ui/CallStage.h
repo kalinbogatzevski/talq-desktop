@@ -55,6 +55,9 @@ signals:
     // signal asks it to open Settings to the right tab. The device
     // menus' "Audio and video settings…" entry reuses it (same tab).
     void requestOpenBackgroundSettings();
+    // Off / Blur / Image was picked in the Background menu (already stored under
+    // Talk/Backgrounds/*): settings sync's call_background nudge (#225). Never emitted otherwise.
+    void backgroundPicked();
 
 protected:
     void paintEvent(QPaintEvent *) override;

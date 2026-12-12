@@ -47,6 +47,9 @@ signals:
     // SettingsDialog. The dialog opens to its Audio & Video tab (the
     // home of the blur slider + image picker).
     void backgroundSettingsRequested();
+    // Forwarded from CallStage::backgroundPicked: the call background was picked in the call
+    // window's Background menu (settings sync's nudge for call_background, #225).
+    void backgroundPicked();
 
 protected:
     void closeEvent(QCloseEvent *) override;

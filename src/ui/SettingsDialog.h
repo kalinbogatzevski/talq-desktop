@@ -163,6 +163,11 @@ signals:
     // the Backgrounds section. CallManager listens to live-apply during
     // calls instead of waiting for the next call's pipeline rebuild.
     void backgroundSettingsChanged();
+    // The call background was picked here (already stored under Talk/Backgrounds/*): the mode
+    // combo, a picture in the grid, "Choose your own…", or "Remove from grid" on the picture in use.
+    // Settings sync's nudge for call_background (#225); the blur strength is not synced and does
+    // not emit it, and reloadSyncedSettings never does.
+    void callBackgroundPicked();
 
 private:
     // Reads the current Talk/Backgrounds/* settings and either starts /
@@ -170,6 +175,11 @@ private:
     // (Off mode). Called from the mode combo, the strength slider, the
     // image grid, and the dialog show/hide events.
     void syncBgPreview();
+    // reloadSyncedSettings' part for the Background tab: the mode combo, the grid's selection, the
+    // path line and the picker's visibility, all with signals blocked. A camera preview already
+    // running follows the new value; one that is not running is never started from here (a synced
+    // value is no reason to open the camera).
+    void reloadBackgroundControls();
 
     QWidget *buildAudioVideoTab();
     QWidget *buildBackgroundTab();
