@@ -776,6 +776,7 @@ private:
     BackgroundEngine *m_backgroundEngine = nullptr;
     QHash<QString, SubscribeWebrtcSrc*> m_subscribePipelines;
     QHash<QString, QString> m_subscriberSids;  // sessionId -> current MCU sid
+    QSet<QString> m_audioOnlySubs;             // sessionIds whose current subscription has no video section
     // #132 simulcast: per-peer desired receive substream (0/1/2). Default
     // 2 (highest) so a fresh subscription / 1:1 call gets 720p; CallStage
     // refines it down per tile size. Sent via selectStream on connect +

@@ -21,8 +21,11 @@ enum class Kind { Festive, Doodles, Nature, Shapes, Plain };
 // QSettings key, next to the theme's.
 inline QString settingsKey() { return QStringLiteral("Appearance/chatPattern"); }
 
-// What applies until the user picks one.
-inline Kind defaultKind() { return Kind::Festive; }
+// What applies until the user picks one: by the date, as TalQ for Android does.
+// Festive from 1 December to 6 January (Christmas, New Year, Epiphany), Doodles
+// the rest of the year. A picked pattern never changes by itself.
+Kind seasonalKind(int month, int day);
+Kind defaultKind();                      // seasonalKind() of today's local date
 
 QList<Kind> all();                       // in the order the picker lists them
 QString id(Kind k);                      // "festive", "doodles", "nature", "shapes", "plain"

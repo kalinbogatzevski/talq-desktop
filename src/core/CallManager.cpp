@@ -692,6 +692,19 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         bool hasVideo = (newFlags & CALL_FLAG_WITH_VIDEO) != 0;
         applyPeerFlags(m_participants.value(sessionId), newFlags);
         if (!hadVideo && hasVideo) {
+            // A subscription made while the peer published audio only (no video
+            // right, see onOfferReceived) carries no video section, and
+            // requestPeerStream does nothing for a peer that is already subscribed:
+            // the new publisher with video was only picked up when the rx-stall
+            // watchdog rebuilt the feed, about 4 s later (seen 2026-12-12). Rebuild
+            // that subscription now; one that already has video is left alone (a
+            // camera turned back on keeps its publisher, a rebuild would chop it).
+            if (m_subscribePipelines.contains(sessionId) && m_audioOnlySubs.contains(sessionId)) {
+                qInfo() << "CallManager: peer" << sessionId.left(20)
+                        << "enabled video, its subscription is audio-only -- re-subscribing";
+                recoverSubscriber(sessionId, QStringLiteral("video-enabled"));
+                return;
+            }
             qInfo() << "CallManager: peer" << sessionId.left(20)
                     << "enabled video, re-requesting stream";
             // MUST go through requestPeerStream, not a bare one-shot
@@ -2673,6 +2686,7 @@ void CallManager::recoverSubscriber(const QString &sessionId, const QString &rea
         dead->deleteLater();   // we may be inside this sub's own queued signal
     }
     m_subscriberSids.remove(sessionId);
+    m_audioOnlySubs.remove(sessionId);
     m_subStall.remove(sessionId);   // #bug2 -- fresh baseline for the rebuilt feed
     m_subRxStall.remove(sessionId);
     m_signalQuality.remove(sessionId);
@@ -2750,6 +2764,7 @@ void CallManager::dropSubscriber(const QString &sessionId)
         dead->deleteLater();   // may be inside this sub's own queued signal
     }
     m_subscriberSids.remove(sessionId);
+    m_audioOnlySubs.remove(sessionId);
     m_subStall.remove(sessionId);
     m_subRxStall.remove(sessionId);
     m_subIceStall.remove(sessionId);
@@ -7590,6 +7605,7 @@ void CallManager::stopAllPipelines()
     }
     m_subscribePipelines.clear();
     m_subscriberSids.clear();
+    m_audioOnlySubs.clear();
     m_desiredSubstream.clear();
     // Session ids are per-call ephemeral, so entries here can never be hit
     // again — they were pure accumulation. Its siblings were already cleared.
@@ -8245,6 +8261,7 @@ void CallManager::onParticipantLeftCall(const QString &sessionId)
         // NULLs the appsrc first so any in-flight push short-circuits — no UAF).
         if (m_publishPipeline) m_publishPipeline->removeFarEndPeer(sessionId);
         m_subscriberSids.remove(sessionId);
+        m_audioOnlySubs.remove(sessionId);
         m_subStall.remove(sessionId);   // #bug2
         m_subRxStall.remove(sessionId);
         m_subIceStall.remove(sessionId);
@@ -8451,6 +8468,11 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
 
     // Track the MCU's sid — signals use the hash so re-offers update seamlessly
     m_subscriberSids[fromSessionId] = sid;
+    // An offer with m=audio and no m=video: the peer may not publish video here.
+    if (sdp.contains("m=video"))
+        m_audioOnlySubs.remove(fromSessionId);
+    else
+        m_audioOnlySubs.insert(fromSessionId);
 
     // Re-offer for an existing subscriber. A Nextcloud Talk / Janus
     // re-subscribe (e.g. the remote peer enables video) is a BRAND-NEW
@@ -8700,6 +8722,7 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
         qWarning() << "CallManager: failed to start subscriber pipeline for" << fromSessionId.left(20);
         m_subscribePipelines.remove(fromSessionId);
         m_subscriberSids.remove(fromSessionId);
+        m_audioOnlySubs.remove(fromSessionId);
         sub->deleteLater();
         return;
     }

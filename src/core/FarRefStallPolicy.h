@@ -86,6 +86,7 @@ public:
         m_reopenPending = false;
         m_episodeActedOn = false;
         m_gaveUp = false;
+        m_errorPending = false;
     }
     void disarm() { m_armed = false; }
 
@@ -116,6 +117,19 @@ public:
         return actedOn;
     }
 
+    // The reference SOURCE posted an ERROR (#52): it captures nothing from here on, so the
+    // next tick re-opens at once instead of after staleMs of echo. Still bounded by the
+    // attempt budget and the spacing between re-opens, so a flapping device cannot loop.
+    // Idempotent: one failure posts two errors (the source's own, then basesrc's "Internal
+    // data stream error"), and an error while a re-open settles is that re-open's (its
+    // settle window judges it). Returns true when the error was taken (the caller logs it).
+    bool onSourceError()
+    {
+        if (!m_armed || m_gaveUp || m_errorPending || m_reopenPending) return false;
+        m_errorPending = true;
+        return true;
+    }
+
     // Once per watchdog tick (1 s). `drainedMs` = the reading of the caller's
     // monotonic clock when the bus was last emptied -- NOT "now".
     FarRefAction onTick(int64_t drainedMs)
@@ -123,7 +137,9 @@ public:
         if (!m_armed || m_gaveUp) return FarRefAction::None;
         const int64_t base = std::max({ m_lastMsgMs, m_lastReopenMs, m_armedMs });
         const int64_t quiet = drainedMs > base ? drainedMs - base : 0;   // a clock stepping back never fires
-        if (m_reopenPending) {
+        if (m_errorPending) {
+            // A source error is a stall now, whatever the last message's age.
+        } else if (m_reopenPending) {
             if (quiet < m_c.settleMs) return FarRefAction::None;         // give the re-open time to take
             m_reopenPending = false;                                     // it did not
         } else {
@@ -132,12 +148,14 @@ public:
         }
         // Stalled: either fresh, or a previous re-open produced nothing.
         if (m_attempts >= m_c.maxAttempts) {
+            m_errorPending = false;
             m_gaveUp = true;
             m_episodeActedOn = true;
             return FarRefAction::GiveUp;
         }
         if (m_lastReopenMs >= 0 && drainedMs - m_lastReopenMs < backoffFor(m_attempts))
             return FarRefAction::None;                                   // not yet: spacing between re-opens
+        m_errorPending = false;
         ++m_attempts;
         m_lastReopenMs = drainedMs;
         m_reopenPending = true;
@@ -162,6 +180,7 @@ public:
     int attempts() const { return m_attempts; }
     bool gaveUp() const { return m_gaveUp; }
     bool reopenPending() const { return m_reopenPending; }
+    bool errorPending() const { return m_errorPending; }
     const FarRefStallConfig &config() const { return m_c; }
 
 private:
@@ -182,6 +201,7 @@ private:
     bool    m_reopenPending = false;   // a re-open was issued and its settle window is still open
     bool    m_episodeActedOn = false;  // this stall has been acted on (re-open issued / gave up): acknowledge its end
     bool    m_gaveUp = false;
+    bool    m_errorPending = false;    // the source posted an ERROR: re-open at the next tick the budget allows
 };
 
 }  // namespace talq

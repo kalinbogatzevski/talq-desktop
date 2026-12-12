@@ -336,8 +336,13 @@ inline GstElement *makeWebrtcVideoEncoder(bool screen, int bitrateBps,
             // community recipe for screen content (preserves text edges +
             // handles scroll-jumps better than `stillimage` while staying
             // compatible with `tune=zerolatency`). qp-min keeps "easy"
-            // frames from being over-quantised below visible loss; qp-max
-            // caps the upper bound on hard frames.
+            // frames from being over-quantised below visible loss. qp-max is
+            // H.264's own ceiling (51), i.e. no cap (#220): at 42 the rate control
+            // could not go coarse enough on hard frames and the bitrate ran away.
+            // Measured 2026-12-12 at 720p30, target 3.5 Mbps, a test pattern under
+            // sensor-like noise: 10-25 % noise 3.6 Mbps either way; 50 % noise
+            // 16.2 Mbps at 42 vs 3.7 at 51; 75 % 32.8 vs 3.8. A noisy, dark camera
+            // on a weak link then looks coarse instead of flooding the link.
             setArg(enc, "tune", "zerolatency");
             setArg(enc, "speed-preset", "veryfast");
             setArg(enc, "psy-tune", screen ? "animation" : "film");
@@ -346,7 +351,7 @@ inline GstElement *makeWebrtcVideoEncoder(bool screen, int bitrateBps,
             setIfExists(enc, "bframes", 0);
             setIfExists(enc, "byte-stream", FALSE);
             setIfExists(enc, "qp-min", screen ? 14u : 18u);
-            setIfExists(enc, "qp-max", 42u);
+            setIfExists(enc, "qp-max", 51u);
             setIfExists(enc, "vbv-buf-capacity", 1000u);   // ms
             // NO intra-refresh. It emits a rolling intra-refresh band INSTEAD
             // of IDR keyframes — but every SFU (Janus) subscriber that joins

@@ -4579,6 +4579,14 @@ void PublishPipeline::pollBus()
                                    : "PublishPipeline: microphone source OPEN ERROR after an in-place switch --")
                            << errMsg << dbgStr;
                 failMicSwitch(errMsg.isEmpty() ? QStringLiteral("the microphone source failed") : errMsg);
+            } else if (m_farSrc && src == GST_OBJECT(m_farSrc)) {
+                // #52: the AEC reference source failed (a device gone or changed under it).
+                // It captures nothing from here on; without this the watchdog noticed only
+                // after 8 s with no level message, all of it echo. The next watchdog tick
+                // re-opens it (FarRefStallPolicy::onSourceError: budget and spacing still hold).
+                const bool taken = m_farRefPolicy.onSourceError();
+                qWarning() << "PublishPipeline: AEC reference source ERROR --" << errMsg << dbgStr
+                           << (taken ? "(re-opening at the next watchdog tick)" : "(already being handled)");
             } else {
                 qWarning() << "PublishPipeline ERROR:" << errMsg << dbgStr;
                 // Non-branch error (e.g., webrtcbin transport): log only,

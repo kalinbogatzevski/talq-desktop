@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.5.1 "Ignazhden" — BETA (2026-12-12)
+
+- **A phone's video appears at once when it may send video again**: when a moderator gave video back to someone
+  calling from TalQ for Android (or anyone who had been sending sound only), their picture came about 4 seconds
+  late, only after TalQ noticed the stream had stalled. It now picks up their new video stream right away.
+- **The chat background follows the season until you pick one**: Festive from 1 December to 6 January, Doodles
+  the rest of the year, as on TalQ for Android. A background you picked yourself stays.
+- **Echo cancellation recovers faster after a speaker change**: when the sound device TalQ listens to for echo
+  cancellation failed (a headset unplugged, a device switched), TalQ waited 8 seconds of silence before opening it
+  again, and the other side could hear themselves meanwhile. It now opens it again as soon as the device reports
+  the failure.
+- **A noisy camera no longer floods a weak connection**: on computers that encode video in software, a dark or grainy
+  camera picture could make TalQ send several times the bitrate it aimed for. The encoder may now compress such a
+  picture as far as needed to stay on target; it looks coarser instead.
+
 ## v1.5.0 "Ignazhden" — BETA (2026-12-12)
 
 The first beta of the Ignazhden line: video you receive now repairs itself after lost packets.

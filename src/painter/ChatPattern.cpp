@@ -1,6 +1,7 @@
 #include "painter/ChatPattern.h"
 
 #include <QCoreApplication>
+#include <QDate>
 #include <QImage>
 #include <QtMath>
 
@@ -83,6 +84,17 @@ QList<Entry> &cache()
 }
 
 }  // namespace
+
+Kind seasonalKind(int month, int day)
+{
+    return (month == 12 || (month == 1 && day <= 6)) ? Kind::Festive : Kind::Doodles;
+}
+
+Kind defaultKind()
+{
+    const QDate today = QDate::currentDate();
+    return seasonalKind(today.month(), today.day());
+}
 
 QList<Kind> all()
 {
