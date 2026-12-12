@@ -715,6 +715,10 @@ private:
     // ctor to "now" so a fresh launch doesn't immediately count as
     // idle for the past 49 days.
     qint64 m_lastTalqInputMs = 0;
+    // #46: the button Qt holds came from a finger or the pen (a mouse event Qt or Windows made from a
+    // touch or pen contact). Windows' button state may then not show the contact at all (not measured on a
+    // touchscreen), so it must not clear that hold; set on the press, cleared when Qt has no button left.
+    bool m_buttonHeldBySynthesizedPress = false;
     // 0.53.2 — ms-since-epoch of the last moment a CALL was active (refreshed every
     // ~1 s during a call via durationChanged, and on every call-state change). The
     // install gates (the auto-install countdown, and maybeLaunchPendingInstaller for

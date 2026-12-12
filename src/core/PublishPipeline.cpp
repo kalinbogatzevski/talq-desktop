@@ -152,9 +152,12 @@ PublishPipeline::PublishPipeline(QObject *parent)
     m_audDevDebounce.setInterval(750);
     connect(&m_audDevDebounce, &QTimer::timeout, this, [this]() {
         const QString what = m_audDevChanges.join(QLatin1Char(','));
+        const bool renderMoved = std::any_of(m_audDevChanges.cbegin(), m_audDevChanges.cend(),
+            [](const QString &w) { return w.startsWith(QLatin1String("render/")); });
         m_audDevChanges.clear();
         if (m_shuttingDown.load() || !m_pipeline) return;
         logAudioDevicesAsync(QStringLiteral("default device changed (%1)").arg(what));
+        if (renderMoved) followDefaultOutputChange();
     });
 
     // 1.0.7 -- watches an in-place microphone switch (switchMicrophoneInPlace) until it is
@@ -6346,12 +6349,41 @@ void PublishPipeline::setFarEndOutputDevice(const QString &deviceId)
     // start(); a change of the in-app speaker during the call goes through
     // retargetFarEndOutputDevice() instead.
     //
-    // A change of the Windows DEFAULT device is still not listened for: a
-    // reference left on the old endpoint went dead for the last 254 s of the
-    // 2026-10-29 call. What catches that is the watchdog, by effect:
-    // armFarRefWatchdog() / FarRefStallPolicy.h re-open the source when its
-    // level messages stop.
+    // A change of the Windows DEFAULT device while the reference follows the
+    // default is handled by followDefaultOutputChange(); the watchdog
+    // (armFarRefWatchdog() / FarRefStallPolicy.h) stays as the backstop for any
+    // other way the loopback can go quiet.
     m_farOutputDeviceId = deviceId;
+}
+
+void PublishPipeline::followDefaultOutputChange()
+{
+    // Measured (2026-12-12, 8 default-output switches on a two-speaker laptop, AEC on):
+    // playback moves to the new default at once, but a loopback opened on the default
+    // keeps capturing the OLD endpoint and its level messages stop within ~1 s. Only the
+    // watchdog's re-open (8 s of silence) brought it back, and for those seconds the
+    // canceller had no far end: the send level rose by ~40 dB on the new speaker. A fresh
+    // Open resolves the CURRENT default, so re-open now instead of waiting for the stall.
+    //
+    // Only when the reference follows the default: a speaker picked in the app is a fixed
+    // endpoint id, which a default change does not move (retargetFarEndOutputDevice does).
+    if (!m_farOutputDeviceId.isEmpty()) return;
+    GstElement *src = nullptr;
+    {
+        QMutexLocker farLk(&m_farPeerMutex);
+        src = m_farSrc;
+    }
+    // No software reference: AEC off, the OS cancelling, no tail, or no armed watchdog.
+    if (m_shuttingDown.load() || !m_pipeline || !src || !m_farRefCell->alive.load()) return;
+    // A re-open already running may have resolved the default before this change: the
+    // first watchdog tick after it returns opens again, on the default as of then.
+    if (m_farRefCell->inFlight.load(std::memory_order_acquire)) {
+        m_farRefRetargetPending = true;
+        qInfo() << "PublishPipeline: default output changed during an AEC reference re-open; re-opening once it returns";
+        return;
+    }
+    qInfo() << "PublishPipeline: default output changed; re-opening the AEC reference (pub-aec-ref) on the new default";
+    reopenFarRefSource(/*deviceSwitch=*/true);
 }
 
 void PublishPipeline::retargetFarEndOutputDevice(const QString &deviceId)

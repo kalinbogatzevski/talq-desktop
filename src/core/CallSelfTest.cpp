@@ -48,7 +48,11 @@
 namespace {
 
 constexpr int kFramesNeeded      = 30;      // remote video frames that count as "media flowed"
-constexpr int kHoldAfterMediaMs  = 4000;    // keep the call up this long once media flows
+constexpr int kHoldAfterMediaMs  = 4000;    // keep the call up at least this long once media flows
+// ...and until the callee has REPORTED its frames, at most this long after media flowed here (#157): the
+// callee counts frames in its own 6 s window, which can start after our 4 s were up; a hang-up then cut its
+// count to the few frames before it (2 and 6 frames on 2026-12-12, a race, not a media fault).
+constexpr int kAwaitCalleeMs     = 15000;
 constexpr int kQuietAfterIdleMs  = 6000;    // watch the wire this long after state -> Idle
 constexpr int kRoundTimeoutMs    = 100000;
 constexpr int kEarlyMintWaitMs   = 30000;   // early-hang-up round: the offer must be created by then
@@ -456,7 +460,8 @@ private:
                     say(QString("round %1: media flowing (%2 remote frames, %3 ms after startCall)")
                             .arg(r.n).arg(r.localFrames).arg(el));
                 }
-                if (nowMs() - r.mediaSeenMs >= kHoldAfterMediaMs)
+                const qint64 held = nowMs() - r.mediaSeenMs;
+                if (held >= kHoldAfterMediaMs && (r.calleeFrames >= kFramesNeeded || held >= kAwaitCalleeMs))
                     hangUp(r, "self-test hang-up after media");
             }
             if (!r.hangupSent && el > kRoundTimeoutMs) {

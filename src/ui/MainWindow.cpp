@@ -25,6 +25,7 @@
 #include "core/TopicOpenPolicy.h"
 #include "core/UnreadToggleLogic.h"
 #include "core/VoiceRecorder.h"
+#include <QMouseEvent>
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
@@ -3767,7 +3768,18 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     // MouseMove deliberately excluded so the mouse drifting across a
     // TalQ window edge doesn't reset the countdown.
     switch (event->type()) {
+    case QEvent::MouseButtonRelease:
+        if (QApplication::mouseButtons() == Qt::NoButton)
+            m_buttonHeldBySynthesizedPress = false;
+        break;
+    default:
+        break;
+    }
+    switch (event->type()) {
     case QEvent::MouseButtonPress:
+        m_buttonHeldBySynthesizedPress =
+            static_cast<QMouseEvent *>(event)->source() != Qt::MouseEventNotSynthesized;
+        [[fallthrough]];
     case QEvent::KeyPress:
     case QEvent::Wheel:
         m_lastTalqInputMs = QDateTime::currentMSecsSinceEpoch();
@@ -6311,9 +6323,10 @@ void MainWindow::noteInstallGateChange(const talq::InstallGateInputs &gates)
         }
         if (gates.mouseButtonHeld) {
             const int osButtons = osMouseButtonsDown();
-            detail << QStringLiteral("qt buttons=%1, windows buttons=%2")
+            detail << QStringLiteral("qt buttons=%1, windows buttons=%2%3")
                           .arg(int(QApplication::mouseButtons()))
-                          .arg(osButtons >= 0 ? QString::number(osButtons) : QStringLiteral("n/a"));
+                          .arg(osButtons >= 0 ? QString::number(osButtons) : QStringLiteral("n/a"))
+                          .arg(m_buttonHeldBySynthesizedPress ? QStringLiteral(" (touch or pen)") : QString());
         }
         if (!gates.callActive && talq::withinPostCallGrace(gates, kPostCallInstallGraceMs))
             detail << QStringLiteral("grace left %1 s")
@@ -6593,8 +6606,12 @@ talq::InstallGateInputs MainWindow::installGateInputs()
     // Qt's own view sticks when a press inside TalQ is released outside its windows, which held
     // an automatic install for 35 minutes: Windows may clear that hold, never add one (its state
     // is desktop-wide, and a click in another application is not input to TalQ).
+    // A press made from a finger or the pen (#46) is judged by Qt alone (-1 = "Windows cannot be asked"):
+    // whether Windows reports a held touch or pen contact as a button is not known, and a clear here would
+    // let an install start under a finger resting on a scrollbar. Touch and pen events keep their implicit
+    // grab, so their release comes back to TalQ and does not leave Qt's view stuck.
     in.mouseButtonHeld = talq::mouseButtonHeldNow(QApplication::mouseButtons() != Qt::NoButton,
-                                                  osMouseButtonsDown());
+                                                  m_buttonHeldBySynthesizedPress ? -1 : osMouseButtonsDown());
     return in;
 }
 

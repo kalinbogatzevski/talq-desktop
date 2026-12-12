@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.5.3 "Ignazhden" — BETA (2026-12-13)
+
+- **Echo cancellation follows a new speaker at once**: when the Windows default speaker changed during a call (you
+  picked another one, or a headset or USB speaker took over), TalQ kept listening to the old one for echo
+  cancellation for about 9 seconds, and the other side could hear themselves meanwhile. It now follows the new
+  speaker within about 2 seconds.
+- **An update no longer installs under your finger**: on a touchscreen, a finger or pen held on the window (for
+  example on a scrollbar) now holds an automatic update until you let go, as a held mouse button already did.
+- **The call self-test no longer fails a healthy call**: it could hang up before the other side had counted the
+  video it received, and report a fault that was not there.
+
 ## v1.5.2 "Ignazhden" — BETA (2026-12-12)
 
 - **Your call background follows you to your other devices**: with "Keep my settings in sync" on, the choice of no

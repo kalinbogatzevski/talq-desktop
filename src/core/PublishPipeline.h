@@ -641,6 +641,8 @@ private:
     // deviceSwitch: issued for a user's output-device change rather than by the stall
     // watchdog, so it is not counted as a recovery attempt in m_farRefReopens.
     void reopenFarRefSource(bool deviceSwitch = false);
+    // A Windows default-output change while the reference follows the default: re-open it now.
+    void followDefaultOutputChange();
     // Pre-DSP microphone level, the one number the post-DSP erle-proxy line cannot give:
     // what the processor was HANDED, so ducking/gating can be told from a quiet talker
     // without the survivorship bias of conditioning on post > threshold. A pad probe on
