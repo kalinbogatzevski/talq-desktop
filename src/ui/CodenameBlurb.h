@@ -9,6 +9,13 @@
 inline QString codenameBlurb(const QString &verName)
 {
     if (verName.isEmpty()) return QString();
+    if (verName == QStringLiteral("S Levski Do Kraia"))
+        return QObject::tr("Codename \"%1\" — С Левски до края, \"with Levski to the "
+            "end\", for PFC Levski Sofia, \"Sinite\" (the Blues), the maintainer's club. "
+            "Named on the evening of 15 December 2026, when Levski put Ludogorets out of "
+            "the Bulgarian Cup at the Georgi Asparuhov: 2–1 after extra time, with a "
+            "goal disallowed in the 90th minute and captain Kristian Dimitrov scoring the "
+            "winner in the 112th.").arg(verName);
     if (verName == QStringLiteral("Ignazhden"))
         return QObject::tr("Codename \"%1\" — Ignazhden (Игнажден), 20 December, St "
             "Ignatius' day, when the Christmas season begins in Bulgarian tradition. The "

@@ -5,14 +5,14 @@
 ; replaces the old separate "Update" installer — one .exe, both modes.
 AppId={{B7E2A6F4-3D14-4F2A-9B5E-0A1C8F4E2D31}}
 AppName=TalQ
-AppVersion=1.5.3
+AppVersion=1.6.0
 AppPublisher=TalQ
 AppPublisherURL=https://github.com/kalinbogatzevski/talq-desktop
 DefaultDirName={localappdata}\Programs\TalQ
 PrivilegesRequired=lowest
 DefaultGroupName=TalQ
 OutputDir=..\dist
-OutputBaseFilename=TalQ-v1.5.3-Setup
+OutputBaseFilename=TalQ-v1.6.0-Setup
 SetupIconFile=..\resources\talq.ico
 UninstallDisplayIcon={app}\talq.exe
 WizardImageFile=..\resources\talq-wizard.bmp
@@ -34,6 +34,12 @@ RestartApplications=yes
 ; Every run writes "Setup Log <date> #<n>.txt" to the user's %TEMP%, so a
 ; failed update can be read afterwards instead of guessed at.
 SetupLogging=yes
+; scripts/build-release.sh defines SIGNED and the "release" sign tool when a
+; certificate is configured; a plain compile stays unsigned.
+#ifdef SIGNED
+SignTool=release
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -77,7 +83,7 @@ Name: "autostart"; Description: "Start TalQ when Windows starts"; GroupDescripti
 ; the silent update abort ("marked read-only"); nothing of ours should be read-only.
 
 [Files]
-Source: "..\dist\TalQ-v1.5.3-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
+Source: "..\dist\TalQ-v1.6.0-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
 
 [Icons]
 Name: "{group}\TalQ"; Filename: "{app}\talq.exe"; Tasks: startmenuicon

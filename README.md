@@ -10,7 +10,7 @@ Your team chat as a real desktop app: instant open, near-zero idle, built to be 
 
 For your phone: **[TalQ for Android](https://github.com/kalinbogatzevski/talq-android)**, the same design with chat, topics, files, notifications and calls.
 
-<sub>Current lines (odd minor = beta, even = stable): **UNICEF Day** — **1.4.x**, stable, named for 11 December 1946, the day the United Nations created UNICEF; and **Ignazhden** — **1.5.x**, beta, named for 20 December, when the Christmas season begins in Bulgarian tradition. Earlier lines: **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
+<sub>Current lines (odd minor = beta, even = stable): **S Levski Do Kraia** — **1.6.x**, stable, "with Levski to the end", named on the evening of 15 December 2026, when Levski Sofia won a cup tie in extra time. Earlier lines: **Ignazhden** (1.5), **UNICEF Day** (1.4), **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
 
 </div>
 

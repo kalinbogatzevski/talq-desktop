@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.5.3 LANGUAGES CXX)
+project(talq VERSION 1.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -481,6 +481,11 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # Bulgarian tradition (the first visitor of the day, the polazhenik, brings the house its luck
 # for the year). Kalin's pick, 2026-12-12. Odd minor: beta. The beta and the stable that later
 # promotes it each get their own splash picture (Kalin, 2026-12-12).
+#
+# 1.6.x IS "S Levski Do Kraia" -- "with Levski to the end", for PFC Levski Sofia. Kalin's pick,
+# 2026-12-15, the evening Levski put Ludogorets out of the Bulgarian Cup, 2:1 after extra time,
+# with the winner in the 112th minute. Even minor: stable. It promotes the 1.5.x "Ignazhden"
+# beta. Source: focus-news.net/sport/3072729.html.
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -489,7 +494,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Ignazhden\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"S Levski Do Kraia\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

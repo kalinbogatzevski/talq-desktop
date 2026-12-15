@@ -1,5 +1,41 @@
 # Changelog
 
+## v1.6.0 "S Levski Do Kraia" — STABLE (2026-12-15)
+
+The first TalQ signed with a publicly trusted certificate. It also brings the 1.5.x line to everyone: received video
+that repairs itself, echo cancellation that follows your speakers, and your call background on all your devices.
+
+Everyone on 1.4.1 gets all of the below. If you ran a 1.5 beta, you have most of it already: 1.6.0 is 1.5.3 with the
+changes under "New in 1.6.0".
+
+### New in 1.6.0
+* **Signed with a publicly trusted certificate.** The installer, TalQ itself and, for the first time, the uninstaller
+  carry a signature that Windows can check by itself, issued by Certum to "Open Source Developer Kalin Bogatzevski".
+  Windows SmartScreen may still ask before the first installs, until the new certificate has built up a reputation.
+* **A new splash picture**, in blue.
+
+### New
+* **Your call background follows you to your other devices.** With "Keep my settings in sync" on, the choice of no
+  background, blur or one of the pictures that come with TalQ is the same on your computers and phone. A picture of
+  your own stays on the computer where you chose it.
+* **The chat background follows the season until you pick one**: Festive from 1 December to 6 January, Doodles the
+  rest of the year, as on TalQ for Android. A background you picked yourself stays.
+
+### Calls
+* **Video you receive repairs lost packets.** On a shaky connection the picture used to break up until the next full
+  frame. The server now resends what was lost: in a test with 5 % of the video dropped, the picture stayed at 30
+  frames a second instead of falling to a handful.
+* **Echo cancellation follows a new speaker at once.** When the Windows default speaker changed during a call, the
+  other side could hear themselves for about 9 seconds; now TalQ follows within about 2. It also recovers as soon as
+  a sound device reports a failure, instead of after 8 seconds of silence.
+* **A phone's video appears at once when it may send video again**, instead of about 4 seconds late.
+* **A noisy camera no longer floods a weak connection**: on computers that encode video in software, a dark or grainy
+  picture is now compressed as far as needed to stay on target.
+
+### Fixed
+* **An update no longer installs under your finger**: on a touchscreen, a finger or pen held on the window holds an
+  automatic update until you let go, as a held mouse button already did.
+
 ## v1.5.3 "Ignazhden" — BETA (2026-12-13)
 
 - **Echo cancellation follows a new speaker at once**: when the Windows default speaker changed during a call (you
