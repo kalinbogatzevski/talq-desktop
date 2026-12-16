@@ -3465,7 +3465,7 @@ void MessageListModel::startFileSend(const FileSend &fs)
         m_uploadProgress = 0;
         m_uploadFileName = candidate;
         emit uploadProgressChanged();
-        const QString path = QStringLiteral("/remote.php/dav/files/") + m_api->user()
+        const QString path = QStringLiteral("/remote.php/dav/files/") + m_api->davUser()
             + QLatin1Char('/') + attachmentFolder() + QLatin1Char('/') + candidate;
         QMap<QByteArray, QByteArray> checkHeaders;
         checkHeaders.insert("Depth", "0");
@@ -3589,7 +3589,7 @@ void MessageListModel::startFileSend(const FileSend &fs)
 
     qDebug() << "Uploading file:" << fileName << "(" << fileData.size() << "bytes)";
 
-    QString uploadPath = "/remote.php/dav/files/" + m_api->user()
+    QString uploadPath = "/remote.php/dav/files/" + m_api->davUser()
                          + "/" + attachmentFolder() + "/" + fileName;
     auto *uploadReply = m_api->putAbsoluteUrl(uploadPath, fileData);
     m_currentUploadReply = uploadReply;
@@ -4302,9 +4302,9 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
         st->chunkSize = qMax<qint64>(1, qEnvironmentVariable("TALQ_CHUNK_SIZE_BYTES").toLongLong());
 
     const QString uuid = QUuid::createUuid().toString(QUuid::Id128);  // 32 hex chars, no braces
-    st->uploadFolder = "/remote.php/dav/uploads/" + m_api->user() + "/talq-" + uuid;
+    st->uploadFolder = "/remote.php/dav/uploads/" + m_api->davUser() + "/talq-" + uuid;
     st->destUrl = m_api->serverUrl()
-                + "/remote.php/dav/files/" + m_api->user()
+                + "/remote.php/dav/files/" + m_api->davUser()
                 + "/" + attachmentFolder() + "/" + fileName;
 
     qDebug() << "Chunked upload:" << fileName << "(" << st->size << "bytes, "
@@ -4317,7 +4317,7 @@ void MessageListModel::uploadFileChunked(const QString &readPath, const QString 
     // attachmentFolder() as the destination URL above: a hard-coded "Talk" here made a
     // folder the MOVE then did not go to. Only the last level is created; a nested folder
     // whose parent is missing fails here (409) as the MOVE would.
-    const QString destParent = "/remote.php/dav/files/" + m_api->user() + "/" + attachmentFolder();
+    const QString destParent = "/remote.php/dav/files/" + m_api->davUser() + "/" + attachmentFolder();
     auto *mkParent = m_api->davRequest("MKCOL", destParent);
     m_currentUploadReply = mkParent;
     connect(mkParent, &QNetworkReply::finished, this, [this, mkParent, st]() {

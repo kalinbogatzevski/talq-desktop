@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.1 "S Levski Do Kraia" — STABLE (2026-12-16)
+
+### Fixed
+* **Sending screenshots, files and voice messages works again if you sign in with your email address.** On servers
+  updated to Nextcloud 35.0.4, every upload failed with "the server refused the upload (HTTP 404)" when the email you
+  sign in with is not also your account name. Nothing changes for anyone else.
+
 ## v1.6.0 "S Levski Do Kraia" — STABLE (2026-12-15)
 
 The first TalQ signed with a publicly trusted certificate. It also brings the 1.5.x line to everyone: received video
