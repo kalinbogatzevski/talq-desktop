@@ -1,6 +1,6 @@
 #pragma once
 
-// Keeps Windows awake for the duration of a call.
+// Keeps Windows awake and its screen on for the duration of a call.
 //
 // TalQ had NO power-state inhibition of any kind, so a screensaver engaging
 // mid-call and disrupting it was expected behaviour rather than a glitch
@@ -9,7 +9,11 @@
 // THREAD-SCOPED: SetThreadExecutionState applies to the CALLING THREAD. The
 // request must be made and released on ONE thread, or the release silently
 // fails to cancel a request registered on another. This class is main-thread
-// only — CallManager owns it and drives it from call/camera/share state.
+// only — CallManager owns it and drives it from the call state.
+//
+// The screen stays on in every call, not only with the camera or a share: when
+// it turns off, Windows usually locks, in the middle of the call (Kalin,
+// 2026-12-17). A lock by the user (Win+L) or by a company policy still works.
 namespace talq {
 
 class PowerStateInhibitor
@@ -17,17 +21,12 @@ class PowerStateInhibitor
 public:
     ~PowerStateInhibitor();
 
-    // inCall       — any active call: keep the SYSTEM awake.
-    // needsDisplay — camera or a screen share is in use: also keep the DISPLAY
-    //                on. An audio-only call has no reason to hold the screen
-    //                lit, and doing so needlessly drains a laptop.
     // Idempotent: re-applying the same state is a no-op.
-    void update(bool inCall, bool needsDisplay);
+    void update(bool inCall);
 
 private:
-    void apply(bool inCall, bool needsDisplay);
-    bool m_inCall  = false;
-    bool m_display = false;
+    void apply(bool inCall);
+    bool m_inCall = false;
 };
 
 } // namespace talq

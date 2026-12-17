@@ -2258,6 +2258,7 @@ void CallManager::setState(CallState newState)
 {
     if (m_state == newState) return;
     m_state = newState;
+    m_powerInhibit.update(newState != Idle);
     // #155 -- a device switch's Reconnecting ends with any other state (Active
     // again, or the call ending). Cleared before stateChanged below, which the
     // UI also reads isSwitchingDevice() on.
@@ -4722,26 +4723,8 @@ void CallManager::cameraFrameConfirmed()
     emit cameraChanged();
 }
 
-void CallManager::updatePowerInhibit()
-{
-    // A call must not be interrupted by the screensaver or by the machine
-    // sleeping. The display is only held on when there is something to LOOK at
-    // — camera on, we are sharing, or a peer is sharing to us — so an
-    // audio-only call still lets the screen turn off.
-    const bool inCall = m_state != Idle;
-    const bool needsDisplay = inCall && (m_cameraOn || m_screenSharing
-                                         || !m_screenSubscribers.isEmpty());
-    m_powerInhibit.update(inCall, needsDisplay);
-}
-
 void CallManager::updateCameraSuppression()
 {
-    // Piggy-backs on every trigger that already recomputes share state (local
-    // share start/stop, remote-screen change, publisher rebuild), and sits
-    // BEFORE the m_publishPipeline guard below so it still runs when there is
-    // no publisher — e.g. an audio-only call.
-    updatePowerInhibit();
-
     // Any screen share in the room — ours OR a remote peer's — reduces every
     // camera to a small PIP, so drop our camera to a single LOW simulcast layer
     // for its duration. This cuts encode load on every sender AND, just as
@@ -7851,9 +7834,6 @@ void CallManager::teardown(const QString &reason)
     resetCallJoinState(/*outgoing*/false);
     m_departedSids.clear();   // per-call hygiene; a departure while ringing still counts
     setState(Idle);
-    // Release the wake lock now the call is over — must run on teardown, not
-    // only from updateCameraSuppression, which is not called on this path.
-    updatePowerInhibit();
     emit callEnded(reason);
 
     // Server-side leave is fire-and-forget; whatever consumer needs to

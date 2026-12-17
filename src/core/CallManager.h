@@ -1319,9 +1319,6 @@ private:
     // start/stop, remote add via the screen-offer handler, remote remove via
     // removeScreenSubscriber, publisher rebuild).
     void updateCameraSuppression();
-    // Keep the machine awake while a call is up, and the screen on while the
-    // camera or a share is in use. Call wherever call/camera/share state moves.
-    void updatePowerInhibit();
     // Tear down the screen subscriber for `sessionId` (no-op if none): stop +
     // delete its pipeline, drop it from m_screenSubscribers, unbind the rendered
     // screen provider if it was this peer's, and re-evaluate camera suppression

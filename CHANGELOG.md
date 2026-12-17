@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.2 "Koleda" — BETA (2026-12-17)
+
+### Fixed
+* **Windows no longer locks by itself during a call.** TalQ kept the screen on only while your camera or a shared
+  screen was on, and missed a camera that you turned on during the call, so the screen could go dark and lock. The
+  screen now stays on for the whole of every call, with or without video. Locking it yourself (Windows key + L) works
+  as always, and after the call your usual times apply again.
+
 ## v1.7.1 "Koleda" — BETA (2026-12-17)
 
 ### Improved
