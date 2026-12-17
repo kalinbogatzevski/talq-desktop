@@ -1,6 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
 project(talq VERSION 1.7.3 LANGUAGES CXX)
 
+# The compiler cache, where there is one: every build folder gets it, not only the release
+# script's. The test programs share most of their files with the app, and a file that was
+# compiled once comes back in a fraction of a second.
+if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(TALQ_CCACHE ccache)
+    if(TALQ_CCACHE)
+        set(CMAKE_C_COMPILER_LAUNCHER "${TALQ_CCACHE}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${TALQ_CCACHE}")
+    endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -84,6 +95,7 @@ qt_add_executable(talq
     src/core/PushClient.cpp
     src/core/EntryController.cpp
     src/core/SignalingClient.cpp
+    src/core/Version.cpp
     src/core/CtiClient.cpp
     src/core/WebSocketProxy.cpp
     src/core/SystemProxy.cpp
@@ -256,13 +268,11 @@ configure_file(resources/talq.rc.in ${CMAKE_CURRENT_BINARY_DIR}/talq.rc @ONLY)
 
 # Build timestamp
 string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
-# Version / codename / build-timestamp defines are scoped to ONLY the source
-# files that read them — deliberately NOT target-wide. As PRIVATE target defs
-# they were injected into EVERY translation unit, so the per-build TALQ_BUILD_TS
-# (and every version bump) changed every compile command and busted the ENTIRE
-# ccache: each clean release cut recompiled all ~78 objects (~6 min) instead of
-# hitting the cache. Scoped here, a cut recompiles only these few files; the
-# rest are ccache hits. Only these 6 files reference the macros (grep-verified).
+# The version, the codename and the build time reach ONE small file, Version.cpp
+# (talq::appVersion() and friends). As target-wide defines they changed every compile
+# command and emptied the ccache; as defines of the six files that read them they
+# still had the two largest files of the app compiled anew for every build, as the
+# time differs each time. Never put them on another file.
 #
 # Codename RULE: per MINOR LINE, shared across ALL patch releases of that line —
 # do NOT vary it per patch. 150th-anniv April-Uprising thread: 0.39.x "Aprilsko
@@ -490,14 +500,7 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # 1.7.x IS "Koleda" -- Bulgarian Christmas, 25 December; in the night before it the koledari go
 # from house to house and sing for health and a good year. Kalin's pick, 2026-12-17. Odd minor:
 # beta.
-set_source_files_properties(
-    src/main.cpp
-    src/core/CallManager.cpp
-    src/core/SignalingClient.cpp
-    src/core/UpdateChecker.cpp
-    src/ui/SettingsDialog.cpp
-    src/ui/MainWindow.cpp
-    PROPERTIES COMPILE_DEFINITIONS
+set_source_files_properties(src/core/Version.cpp PROPERTIES COMPILE_DEFINITIONS
       "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Koleda\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 

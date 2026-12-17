@@ -11,6 +11,7 @@
 #include <QSplashScreen>
 #include <QStandardPaths>
 #include <QSettings>
+#include "core/Version.h"
 #include "core/GeoLocation.h"
 #include "ui/InterfaceZoom.h"
 #include <QTimer>
@@ -502,7 +503,7 @@ int main(int argc, char *argv[])
             constexpr int kKeepSessions = 12;
             talq::logarchive::pruneArchives(logPath, kKeepSessions);
             talq::updatelog::g_path = talq::updatelog::pathBeside(logPath);
-            talq::updatelog::g_version = QStringLiteral(TALQ_VERSION);
+            talq::updatelog::g_version = QString::fromLatin1(talq::appVersion());
             talq::updatelog::note(QStringLiteral("TalQ started; previous log: ")
                                   + talq::logarchive::summary(archived));
         }
@@ -876,10 +877,11 @@ int main(int argc, char *argv[])
     // The build stamp (month, day, time of the build) only where it tells builds of one version
     // apart: a pre-release or a debug build. A stable release says its plain version, in the window
     // title, Settings and the sign-in page; "1.2.1-1210-1305" read as a dev build.
-#if defined(TALQ_BUILD_TS) && (defined(TALQ_PRERELEASE) || !defined(NDEBUG))
-    app.setApplicationVersion(TALQ_VERSION "-" TALQ_BUILD_TS);
+#if defined(TALQ_PRERELEASE) || !defined(NDEBUG)
+    app.setApplicationVersion(QString::fromLatin1(talq::appVersion()) + QLatin1Char('-')
+                              + QString::fromLatin1(talq::buildStamp()));
 #else
-    app.setApplicationVersion(TALQ_VERSION);
+    app.setApplicationVersion(QString::fromLatin1(talq::appVersion()));
 #endif
 
     // Splash screen — dark themed, centered logo, smooth rendering.
@@ -903,7 +905,7 @@ int main(int argc, char *argv[])
         // codename, Kalin 2026-12-11): ":/splash/<codename, lower case, spaces as
         // dashes>.jpg". It keeps its centre dark for the logo and the name.
         {
-            const QString slug = QStringLiteral(TALQ_VERSION_NAME).toLower()
+            const QString slug = QString::fromLatin1(talq::codename()).toLower()
                                      .replace(QLatin1Char(' '), QLatin1Char('-'));
             const QPixmap bg(QStringLiteral(":/splash/%1.jpg").arg(slug));
             if (!bg.isNull()) {

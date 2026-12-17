@@ -1,3 +1,4 @@
+#include "core/Version.h"
 #include "core/SignalingClient.h"
 #include "core/ClientRef.h"
 #include "core/TalqLog.h"
@@ -1497,12 +1498,12 @@ void SignalingClient::sendTalqClientHello()
     QJsonObject data;
     data["type"] = QStringLiteral("talq.client");
     data["client"] = QStringLiteral("TalQ");
-    data["version"] = QStringLiteral(TALQ_VERSION);
+    data["version"] = QString::fromLatin1(talq::appVersion());
     // Self-identify in the payload itself — the spreedbackend's sender
     // annotation on room-broadcasts is unreliable (sessionid only, no userid
     // on some configs), so receivers should prefer this field.
     data["userid"] = m_userId;
-    qDebug() << "Signaling: announcing TalQ/" TALQ_VERSION " in room" << m_currentRoom;
+    qDebug() << "Signaling: announcing TalQ" << talq::appVersion() << "in room" << m_currentRoom;
     sendBroadcastMessage(data);
 }
 

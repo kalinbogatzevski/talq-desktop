@@ -24,9 +24,7 @@
 #include "core/org/OrgLogin.h"
 #include <QPainter>
 
-#ifndef TALQ_VERSION_NAME
-#define TALQ_VERSION_NAME ""   // per-release codename (set in CMake)
-#endif
+#include "core/Version.h"
 
 #include <QApplication>
 #include <QGuiApplication>
@@ -377,17 +375,13 @@ SettingsDialog::SettingsDialog(
 
     mcLayout->addWidget(monoLabel(QStringLiteral("MISSION CONTROL"), 10, "eyebrow"));
     // Build identifier — version + codename + build timestamp baked in by CMake.
-    const QString verLine = QStringLiteral("v" TALQ_VERSION " · ")
-        + QString::fromLatin1(TALQ_VERSION_NAME)
-#ifdef TALQ_BUILD_TS
-        + QStringLiteral(" · ") + QString::fromLatin1(TALQ_BUILD_TS)
-#endif
-        ;
+    const QString verLine = QStringLiteral("v%1 · %2 · %3").arg(QString::fromLatin1(talq::appVersion()),
+        QString::fromLatin1(talq::codename()), QString::fromLatin1(talq::buildStamp()));
     {
         auto *verLbl = monoLabel(verLine, 11, "settingDesc");
         // 0.53.0 — hover the codename to read what it means (also shown in full as
         // the About-tab credit). Same source so the two never drift.
-        const QString cb = codenameBlurb(QString::fromLatin1(TALQ_VERSION_NAME));
+        const QString cb = codenameBlurb(QString::fromLatin1(talq::codename()));
         if (!cb.isEmpty()) verLbl->setToolTip(cb);
         mcLayout->addWidget(verLbl);
     }
@@ -2062,11 +2056,9 @@ QWidget *SettingsDialog::buildGeneralTab()
                 QStringLiteral("TalQ diagnostics\n================\nGenerated: ")
                 + QDateTime::currentDateTime().toString(Qt::ISODate)
                 + QStringLiteral("\n\n[App]\nVersion:  ")
-                + QString::fromLatin1(TALQ_VERSION) + " \""
-                + QString::fromLatin1(TALQ_VERSION_NAME) + "\"\n";
-#ifdef TALQ_BUILD_TS
-            text += QStringLiteral("Build:    ") + QString::fromLatin1(TALQ_BUILD_TS) + "\n";
-#endif
+                + QString::fromLatin1(talq::appVersion()) + " \""
+                + QString::fromLatin1(talq::codename()) + "\"\n";
+            text += QStringLiteral("Build:    ") + QString::fromLatin1(talq::buildStamp()) + "\n";
 #ifdef TALQ_PRERELEASE
             text += QStringLiteral("Channel:  PRE-RELEASE build\n");
 #else
@@ -2396,7 +2388,7 @@ QWidget *SettingsDialog::buildAccountTab()
     // 1876), marking the 150th anniversary in 2026 of the revolt that
     // led to Bulgaria's liberation. Shown only when a codename is set
     // for the release (TALQ_VERSION_NAME baked in by CMake).
-    const QString verName = QStringLiteral(TALQ_VERSION_NAME);
+    const QString verName = QString::fromLatin1(talq::codename());
     if (!verName.isEmpty()) {
         layout->addSpacing(6);
         // Blurb chosen PER codename so it always matches TALQ_VERSION_NAME.

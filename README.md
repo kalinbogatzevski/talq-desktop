@@ -8,7 +8,7 @@
 
 Your team chat as a real desktop app: instant open, near-zero idle, built to be left running all day.
 
-For your phone: **[TalQ for Android](https://github.com/kalinbogatzevski/talq-android)**, the same design with chat, topics, files, notifications and calls.
+For your phone: **[TalQ for Android on Google Play](https://play.google.com/store/apps/details?id=io.github.kalinbogatzevski.talq)**, the same design with chat, topics, files, notifications and calls ([source](https://github.com/kalinbogatzevski/talq-android)).
 
 <sub>Current lines (odd minor = beta, even = stable): **S Levski Do Kraia** — **1.6.x**, stable, "with Levski to the end", named on the evening of 15 December 2026, when Levski Sofia won a cup tie in extra time; **Koleda** — **1.7.x**, beta, Bulgarian Christmas. Earlier lines: **Ignazhden** (1.5), **UNICEF Day** (1.4), **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
 
@@ -118,22 +118,10 @@ eventually you rebuild the part that's between you and the work.
 
 **[⬇ Download the latest TalQ installer](https://github.com/kalinbogatzevski/talq-desktop/releases/latest)** — Windows 10/11, 64-bit.
 
-**On Android:** the APK is in the [TalQ for Android releases](https://github.com/kalinbogatzevski/talq-android/releases)
-(Android 8.0 or newer; beta). Its source, notes and changelog are in
-[talq-android](https://github.com/kalinbogatzevski/talq-android).
-
-### Help test TalQ for Android
-
-TalQ for Android is in a closed test on Google Play. Google lets an app from a new personal
-developer account go to production only after at least 12 testers have stayed opted in to its closed
-test for 14 days in a row, so every tester helps. You need an account on a Nextcloud server with Talk (see [Requirements](#requirements)).
-
-1. Join the [testers group](https://groups.google.com/g/talq-testers).
-2. [Become a tester](https://play.google.com/apps/testing/io.github.kalinbogatzevski.talq) with the
-   same Google account you use on your phone.
-3. Install TalQ from Google Play and keep it installed for at least 14 days.
-
-Bugs and ideas go to the [Android issues](https://github.com/kalinbogatzevski/talq-android/issues).
+**On Android:** TalQ is [on Google Play](https://play.google.com/store/apps/details?id=io.github.kalinbogatzevski.talq)
+(Android 8.0 or newer). The APKs, its source, notes and changelog are in
+[talq-android](https://github.com/kalinbogatzevski/talq-android), and bugs and ideas go to its
+[issues](https://github.com/kalinbogatzevski/talq-android/issues).
 
 Grab the `TalQ-v<version>-Setup.exe` asset from the latest release and run it,
 then point TalQ at your Nextcloud server. The same installer performs in-place

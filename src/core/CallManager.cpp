@@ -7,6 +7,7 @@
 #include "core/FpsMeter.h"       // fpsFromCount(): the camera enc-queue flow (onLoadTick)
 #include "core/VideoEncoderUtil.h"   // talqAvoidNvenc() latch
 #include "core/HwEncoderProbe.h"   // talqHwEncoderProbeExcludes() — #74 probe exclusions
+#include "core/Version.h"
 #include "core/CallWarmup.h"       // plugin loads moved off the first call's critical path
 #include "core/CallPeerFlagsPolicy.h"   // 2026-11-02: what a REST replay may write onto a tile; adopting a live 1:1 peer
 #include "core/EncodeTier.h"
@@ -502,7 +503,7 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         QSettings vs("TalQ", "TalQ");
         QStringList gpuFp = talq::gpuAdapterNames();
         gpuFp.sort();   // stable regardless of DXGI adapter enumeration order
-        const QString envFp = QStringLiteral(TALQ_VERSION) + QLatin1Char('|')
+        const QString envFp = QString::fromLatin1(talq::appVersion()) + QLatin1Char('|')
                               + gpuFp.join(QLatin1Char(','));
         if (vs.value("Video/encoderLatchEnv").toString() != envFp) {
             vs.remove("Video/avoidNvenc");
@@ -8605,7 +8606,7 @@ void CallManager::onOfferReceived(const QString &fromSessionId, const QString &s
             // have just come up and missed our earlier publish-side message.
             if (m_publishPipeline && m_publishPipeline->isRunning()) {
                 const QByteArray hello = QByteArray(R"({"type":"talq.client","client":"TalQ","version":")")
-                    + TALQ_VERSION + R"("})";
+                    + talq::appVersion() + R"("})";
                 m_publishPipeline->sendStatusMessage(hello);
             }
         }

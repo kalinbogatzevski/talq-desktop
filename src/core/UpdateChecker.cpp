@@ -1,3 +1,4 @@
+#include "core/Version.h"
 #include "UpdateChecker.h"
 #include "InstanceProfile.h"
 
@@ -486,7 +487,7 @@ void UpdateChecker::fetchChecksumThenFinalize(Manifest m, const QString &checksu
 
 void UpdateChecker::finalizeManifest(Manifest m)
 {
-    const QString currentVersion = QStringLiteral(TALQ_VERSION);
+    const QString currentVersion = QString::fromLatin1(talq::appVersion());
     // Offer the install when the channel is NEWER, OR when it explicitly PINS a
     // different version (a controlled rollback off a mis-published too-high build).
     // The pin path still requires version != current so a pinned channel doesn't
@@ -615,7 +616,7 @@ void UpdateChecker::sweepSpentInstallers(const QString &waitingInstaller)
     // what readyToLaunch handed out: kept, as is the one an install is waiting on.
     const talq::InstallerSweepResult r = talq::sweepSpentInstallers(
         QStandardPaths::writableLocation(QStandardPaths::TempLocation),
-        std::string(TALQ_VERSION), {m_downloadPath, waitingInstaller});
+        std::string(talq::appVersion()), {m_downloadPath, waitingInstaller});
     if (r.removed || r.failed)
         qInfo().noquote() << "UpdateChecker: removed" << r.removed
                           << "installer(s) of this version or older,"

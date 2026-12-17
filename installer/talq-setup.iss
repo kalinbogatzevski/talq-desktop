@@ -17,8 +17,11 @@ SetupIconFile=..\resources\talq.ico
 UninstallDisplayIcon={app}\talq.exe
 WizardImageFile=..\resources\talq-wizard.bmp
 WizardSmallImageFile=..\resources\talq-wizard-small.bmp
-Compression=lzma2/ultra64
+Compression=lzma2/max
 SolidCompression=yes
+; Several threads; build-release.sh uses lzma2/fast and more of them for a beta.
+LZMANumBlockThreads=3
+LZMAUseSeparateProcess=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern

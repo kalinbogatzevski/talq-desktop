@@ -5,9 +5,7 @@
 #include "CallWindow.h"
 #include "SettingsDialog.h"
 #include "CodenameBlurb.h"
-#ifndef TALQ_VERSION_NAME
-#define TALQ_VERSION_NAME ""   // per-release codename (set in CMake)
-#endif
+#include "core/Version.h"
 #include "LoginWidget.h"
 #include "ComposerWidget.h"
 #include "SelectionBarWidget.h"
@@ -4820,7 +4818,7 @@ void MainWindow::buildWelcomeContent()
     // Per-release codename pill. A celebratory moment, so it wears the warm
     // amber (secondary), not the accent (the accent stays the one "needs
     // you" signal). Hidden when no codename is set for the release.
-    const QString verName = QStringLiteral(TALQ_VERSION_NAME);
+    const QString verName = QString::fromLatin1(talq::codename());
     if (!verName.isEmpty()) {
         auto *codename = new QLabel(QStringLiteral("✦ ") + verName.toUpper(), root);
         codename->setToolTip(codenameBlurb(verName));   // the real story, not a generic label
