@@ -259,6 +259,13 @@ private:
         talq::motion::Ease ease = talq::motion::Ease::OutCubic;
     };
     QHash<QString, TileAnim> m_anim;
+    // Raised hands: session id -> when it went up (m_motionClock), for the badge's short wave
+    // and for how long the notice names them.
+    QHash<QString, qint64> m_handSince;
+    void tickHands();
+    void paintHandBadge(QPainter &p, const Tile &t, const PainterTheme &th);
+    void paintHandNotice(QPainter &p, const PainterTheme &th, qreal by);
+    QStringList freshHands() const;
     QElapsedTimer m_motionClock;     // MONOTONIC — never wall time (clock-skew history)
 
     bool m_controlsVisible = true;

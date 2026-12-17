@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.1 "Koleda" — BETA (2026-12-17)
+
+### Improved
+* **A raised hand is easy to see.** The person gets a round amber badge with a hand on their picture, which waves for a
+  moment and stays until they lower it, and a notice at the top says who raised a hand.
+
 ## v1.7.0 "Koleda" — BETA (2026-12-17)
 
 The first beta of the Koleda line: raise your hand in a call, and polls you can read at a glance.

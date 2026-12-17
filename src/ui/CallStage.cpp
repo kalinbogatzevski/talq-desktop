@@ -147,6 +147,7 @@ CallStage::CallStage(CallManager *call, QWidget *parent)
         // speaking-glow breathe faster and the chrome snap, which would look like a
         // rendering fault and be miserable to attribute.
         tickSpeakerLatch();
+        tickHands();
         if (animating()) advanceAnimations(m_motionClock.elapsed());
         update();
     });
@@ -1219,7 +1220,9 @@ void CallStage::paintTile(QPainter &p, const Tile &t, const PainterTheme &th, bo
     constexpr qreal kBarW = 3.0, kBarGap = 2.0;
     constexpr qreal kBarsW = 3*kBarW + 2*kBarGap;      // 13
     const qreal barsSlot = showBars ? kBarsW + 6.0 : 0.0;   // + trailing gap to the LED
-    const qreal handSlot = cp->handRaised() ? 20.0 : 0.0;
+    // On a shared screen the plate says it; a person's own tile has the badge.
+    const bool handOnPlate = cp->handRaised() && t.isScreen;
+    const qreal handSlot = handOnPlate ? 20.0 : 0.0;
     QRectF plate(rc.left()+10, rc.bottom()-30,
                  qMin<qreal>(tw+52+meterW+barsSlot+handSlot, rc.width()-20), 22);
     QColor pb = th.bgPrimary; pb.setAlphaF(0.5);
@@ -1256,7 +1259,7 @@ void CallStage::paintTile(QPainter &p, const Tile &t, const PainterTheme &th, bo
                : th.amber;
     p.setBrush(led); p.drawEllipse(QRectF(tx, plate.center().y()-3, 6, 6));
     tx += 13;
-    if (cp->handRaised()) {
+    if (handOnPlate) {
         VectorIcons::draw(p, QStringLiteral("hand"), QRectF(tx, plate.center().y()-8, 16, 16), th.amber);
         tx += handSlot;
     }
@@ -1295,6 +1298,8 @@ void CallStage::paintTile(QPainter &p, const Tile &t, const PainterTheme &th, bo
             p.drawRoundedRect(fillR, 2.5, 2.5);
         }
     }
+
+    if (cp->handRaised() && !t.isScreen) paintHandBadge(p, t, th);
 
     if (t.isScreen) {
         p.setPen(th.accentText); p.setFont(th.timeFont());
@@ -1359,6 +1364,102 @@ void CallStage::paintTile(QPainter &p, const Tile &t, const PainterTheme &th, bo
         p.setPen(th.textPrimary);
         p.drawText(fpsPill, Qt::AlignCenter, fpsLabel);
     }
+}
+
+// ── Raised hands ─────────────────────────────────────────────────────────────
+namespace {
+constexpr qint64 kHandPopMs  = 360;    // the badge grows, a little past its size and back
+constexpr qint64 kHandWaveMs = 900;    // three waves, each smaller
+constexpr qint64 kHandToldMs = 6000;   // the notice goes; the badge stays until the hand is down
+
+qreal handPop(qint64 ms)
+{
+    if (ms >= kHandPopMs) return 1.0;
+    const qreal x = qreal(ms) / kHandPopMs - 1.0;
+    return qMax(0.2, 1.0 + 2.7 * x*x*x + 1.7 * x*x);   // ease out, with an overshoot
+}
+
+qreal handTilt(qint64 ms)
+{
+    if (ms >= kHandWaveMs) return 0.0;
+    const qreal x = qreal(ms) / kHandWaveMs;
+    return 18.0 * (1.0 - x) * qSin(x * 6.0 * M_PI);
+}
+
+void drawWavingHand(QPainter &p, const QRectF &r, const QColor &ink, qreal tilt)
+{
+    const QPointF wrist(r.center().x(), r.bottom());
+    p.save();
+    p.translate(wrist); p.rotate(tilt); p.translate(-wrist);
+    VectorIcons::draw(p, QStringLiteral("hand"), r, ink);
+    p.restore();
+}
+} // namespace
+
+void CallStage::tickHands()
+{
+    if (!m_call) return;
+    QHash<QString, qint64> up;
+    for (CallParticipant *cp : m_call->participants())
+        if (cp->handRaised())
+            up.insert(cp->sessionId(), m_handSince.value(cp->sessionId(), m_motionClock.elapsed()));
+    m_handSince = up;
+}
+
+// An amber disc with the hand, on the person's tile until the hand goes down.
+void CallStage::paintHandBadge(QPainter &p, const Tile &t, const PainterTheme &th)
+{
+    const QRectF rc = t.rect;
+    const qint64 ms = reducedMotion() ? kHandWaveMs
+        : m_motionClock.elapsed() - m_handSince.value(t.p->sessionId(), m_motionClock.elapsed());
+    const qreal d = qBound<qreal>(24.0, qMin(rc.width(), rc.height()) * 0.2, 46.0);
+    // Top left, but under the window's own top row (as painted last time) when the tile reaches it.
+    const qreal inset = d < 30 ? 6.0 : 12.0;
+    const qreal chrome = qMax(m_chromeRowsBottom, m_infoPillsBottom) + 8.0;
+    const qreal top = qMin(qMax(rc.top() + inset, chrome), qMax(rc.top() + inset, rc.center().y() - d));
+    const QPointF c(rc.left() + inset + d/2.0, top + d/2.0);
+    const qreal r = d/2.0 * handPop(ms);
+    p.setPen(Qt::NoPen); p.setBrush(th.amber);
+    p.drawEllipse(c, r, r);
+    const qreal ic = r * 1.24;
+    drawWavingHand(p, QRectF(c.x() - ic/2.0, c.y() - ic/2.0, ic, ic), th.inkOn(th.amber), handTilt(ms));
+}
+
+// Who raised a hand a moment ago, the others only.
+QStringList CallStage::freshHands() const
+{
+    QStringList names;
+    for (CallParticipant *cp : m_call->participants()) {
+        const auto it = m_handSince.constFind(cp->sessionId());
+        if (cp->isSelf() || it == m_handSince.constEnd() || m_motionClock.elapsed() - *it > kHandToldMs) continue;
+        names << (cp->displayName().isEmpty() ? tr("Participant") : cp->displayName());
+    }
+    return names;
+}
+
+void CallStage::paintHandNotice(QPainter &p, const PainterTheme &th, qreal by)
+{
+    const QStringList names = freshHands();
+    if (names.isEmpty()) return;
+    const QString text = names.size() == 1 ? tr("%1 raised their hand").arg(names[0])
+        : names.size() == 2 ? tr("%1 and %2 raised their hands").arg(names[0], names[1])
+                            : tr("%1 and %2 others raised their hands").arg(names[0]).arg(names.size() - 1);
+    qint64 ms = kHandWaveMs;
+    if (!reducedMotion())
+        for (qint64 since : std::as_const(m_handSince)) ms = qMin(ms, m_motionClock.elapsed() - since);
+
+    QFont f = th.systemFont(); f.setBold(true);
+    p.setFont(f);
+    const QFontMetricsF fm(f);
+    const qreal w = qMin<qreal>(fm.horizontalAdvance(text) + 16 + 22 + 10 + 20 + 4, width() - 24.0);
+    const QRectF pill((width() - w) / 2.0, by, w, 40);
+    const QColor ink = th.inkOn(th.amber);
+    p.setPen(Qt::NoPen); p.setBrush(th.amber);
+    p.drawRoundedRect(pill, 20, 20);
+    drawWavingHand(p, QRectF(pill.left() + 16, pill.center().y() - 11, 22, 22), ink, handTilt(ms));
+    const QRectF tr_(pill.left() + 48, pill.top(), pill.width() - 48 - 16, pill.height());
+    p.setPen(ink);
+    p.drawText(tr_, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(text, Qt::ElideRight, tr_.width()));
 }
 
 void CallStage::setShiftStatus(ShiftStatusService *shiftStatus)
@@ -1861,11 +1962,11 @@ void CallStage::paintTopCenterNotices(QPainter &p, const PainterTheme &th)
     // badge (drawn last, full opacity) silently painting over the notice.
     // Collect the currently-ACTIVE notices in priority order (highest first)
     // and lay them out with NoticeStack.h so they can never overlap.
-    enum class Kind { Camera, Mic, Quality, Sharing };
+    enum class Kind { Camera, Mic, Hand, Quality, Sharing };
     std::vector<Kind> kinds;
     std::vector<double> heights;
-    kinds.reserve(4);
-    heights.reserve(4);
+    kinds.reserve(5);
+    heights.reserve(5);
 
     if (m_call && m_call->isCameraUnavailable()) {
         kinds.push_back(Kind::Camera);
@@ -1874,6 +1975,10 @@ void CallStage::paintTopCenterNotices(QPainter &p, const PainterTheme &th)
     if (m_call && m_call->isMicUnavailable()) {
         kinds.push_back(Kind::Mic);
         heights.push_back(micBannerHeight(th));
+    }
+    if (m_call && !freshHands().isEmpty()) {
+        kinds.push_back(Kind::Hand);
+        heights.push_back(40.0);
     }
     if (m_call && !m_call->videoQualityNotice().isEmpty()) {
         kinds.push_back(Kind::Quality);
@@ -1898,6 +2003,7 @@ void CallStage::paintTopCenterNotices(QPainter &p, const PainterTheme &th)
         switch (kinds[i]) {
         case Kind::Camera:  paintCameraBanner(p, th, ys[i]);  break;
         case Kind::Mic:     paintMicBanner(p, th, ys[i]);     break;
+        case Kind::Hand:    paintHandNotice(p, th, ys[i]);    break;
         case Kind::Quality: paintQualityNotice(p, th, ys[i]); break;
         case Kind::Sharing: paintSharingBadge(p, th, ys[i]);  break;
         }
