@@ -9,6 +9,11 @@
 inline QString codenameBlurb(const QString &verName)
 {
     if (verName.isEmpty()) return QString();
+    if (verName == QStringLiteral("Koleda"))
+        return QObject::tr("Codename \"%1\" — Koleda (Коледа), Bulgarian Christmas, "
+            "25 December. In the night before it the koledari, the carol singers, go "
+            "from house to house and sing for health and a good year, and are thanked "
+            "with ring-shaped bread.").arg(verName);
     if (verName == QStringLiteral("S Levski Do Kraia"))
         return QObject::tr("Codename \"%1\" — С Левски до края, \"with Levski to the "
             "end\", for PFC Levski Sofia, \"Sinite\" (the Blues), the maintainer's club. "

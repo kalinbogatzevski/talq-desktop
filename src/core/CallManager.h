@@ -108,6 +108,11 @@ public:
     bool isRecording() const { return recordingState() != 0; }
     // Whether the server offers recording at all (config.call.recording).
     void setRecordingAvailable(bool v) { m_recordingAvailable = v; }
+    // The server advertises `raise-hand`.
+    void setRaiseHandAvailable(bool v) { m_raiseHandAvailable = v; }
+    // Not in a call of two: there is nobody to wait for a turn behind.
+    bool canRaiseHand() const { return m_raiseHandAvailable && !isOneToOneCall(); }
+    bool isHandRaised() const { return m_handRaised; }
     bool recordingAvailable() const { return m_recordingAvailable; }
     // Whether THIS user may start/stop it. Both routes are
     // #[RequireLoggedInModeratorParticipant], so a non-moderator must not be
@@ -269,6 +274,7 @@ public:
     // Idempotent — safe to call when not in a call.
     void leaveCallBeacon();
     Q_INVOKABLE void toggleMute();
+    Q_INVOKABLE void toggleHand();
     Q_INVOKABLE void toggleCamera();
     // presentation=true lifts THIS share's cap to the user's stored level (up
     // to 4K) at 30 fps; false clamps it to 1080p at 15 fps. Per-share only — it
@@ -370,6 +376,7 @@ public slots:
 signals:
     void stateChanged();
     void muteChanged();
+    void handChanged();
     void cameraChanged();
     void durationChanged();
     void callInfoChanged();
@@ -625,6 +632,12 @@ private:
     bool tryAdoptReturningPeer(const QString &sessionId);
     // #bug4 — 1:1 multi-session peer helpers.
     bool isOneToOneCall() const;                          // room type == 1
+    bool sendHand(const QString &sessionId);
+    void sendHandToAll();
+    bool m_handUnsent = false;      // the socket was down: told once it is back
+    bool m_raiseHandAvailable = false;
+    bool m_handRaised = false;      // down again with every new call
+    qint64 m_handChangedAtMs = 0;   // UTC, sent with it
     bool isPeerUserSession(const QString &sessionId) const;
     QString pickPeerSiblingSid() const;
     // The body of onParticipantJoinedCall. `flagsSynthesized` is true only for the

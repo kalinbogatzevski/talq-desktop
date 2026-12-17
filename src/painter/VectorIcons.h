@@ -142,6 +142,24 @@ inline void draw(QPainter &p, const QString &id, const QRectF &box,
         QPainterPath sm; sm.moveTo(8, 14);
         sm.cubicTo(9.6, 17.4, 14.4, 17.4, 16, 14);
         p.drawPath(sm);
+    } else if (id == "hand") {
+        // An open hand: four fingers, and the palm with the thumb.
+        p.drawLine(QPointF(11.0, 11.5), QPointF(11.0, 4.2));
+        p.drawLine(QPointF(13.8, 11.5), QPointF(13.8, 4.8));
+        QPainterPath h;
+        h.moveTo(8.2, 14.8); h.lineTo(8.2, 6.2);
+        h.moveTo(16.6, 7.0); h.lineTo(16.6, 14.5);
+        h.cubicTo(16.6, 18.5, 14.4, 20.5, 11.8, 20.5);
+        h.cubicTo(9.2, 20.5, 7.9, 19.2, 6.7, 17.2);
+        h.lineTo(4.6, 13.7);
+        h.cubicTo(4.0, 12.6, 5.3, 11.7, 6.1, 12.6);
+        h.lineTo(8.2, 14.8);
+        p.drawPath(h);
+    } else if (id == "poll") {
+        // Three bars of a result, lying down.
+        p.drawLine(QPointF(4.5, 5.5), QPointF(16, 5.5));
+        p.drawLine(QPointF(4.5, 12), QPointF(19.5, 12));
+        p.drawLine(QPointF(4.5, 18.5), QPointF(10.5, 18.5));
     } else if (id == "search") {
         p.drawEllipse(QRectF(4, 4, 12, 12));
         p.drawLine(QPointF(14.5, 14.5), QPointF(20.5, 20.5));

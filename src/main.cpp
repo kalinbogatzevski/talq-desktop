@@ -11,6 +11,7 @@
 #include <QSplashScreen>
 #include <QStandardPaths>
 #include <QSettings>
+#include "core/GeoLocation.h"
 #include "ui/InterfaceZoom.h"
 #include <QTimer>
 #include <QThread>
@@ -1191,8 +1192,8 @@ int main(int argc, char *argv[])
         // so it always goes through the one html -> text recipe. A tag-stripping
         // regex left "&lt;", "&amp;" and "&quot;" in the preview -- the characters
         // code is made of. The sidebar paints this as plain text (one elided line).
-        QString text = talq::plainTextFromBodyHtml(
-            messages.data(idx, MessageListModel::MessageTextRole).toString());
+        QString text = talq::plainTextFromBodyHtml(talq::geoLinkDropped(
+            messages.data(idx, MessageListModel::MessageTextRole).toString()));
         if (text.length() > 80) text = text.left(80) + "...";
         conversations.updateLastMessage(messages.conversationToken(), author, text);
     });
@@ -1254,7 +1255,7 @@ int main(int argc, char *argv[])
                 // (NotificationPopup): decoded here, and NOT escaped again, or the
                 // toast would show the entities themselves. Only for the message
                 // actually shown: a reconnect backlog can be 100 of them.
-                text = talq::plainTextFromBodyHtml(shown.bodyHtml);
+                text = talq::plainTextFromBodyHtml(talq::geoLinkDropped(shown.bodyHtml));
                 if (text.length() > 100) text = text.left(100) + "...";
             }
             // The popup text is the newest message that passes; its SOUND is the whole batch's: a

@@ -87,10 +87,10 @@ public:
     void setNextSendSilent(bool s) { m_nextSendSilent = s; }
     // Polls: available on the server (`talk-polls`), and the type of the open
     // conversation — 1 is one-to-one, where the server refuses polls outright.
-    void setPollsAvailable(bool v) { m_pollsAvailable = v; }
+    void setPollsAvailable(bool v);
     void setPollDraftsAvailable(bool v) { m_pollDraftsAvailable = v; }
     void setParticipantType(int t) { m_participantType = t; }
-    void setConversationType(int t) { m_conversationType = t; }
+    void setConversationType(int t);
     // Scheduled messages: available on the server (`scheduled-messages`, Talk 23). Off (the
     // default, failing closed like polls) leaves "Send later" and "Manage scheduled…" out of the
     // send button's menu and makes scheduleAt() refuse: an older server has no such endpoints.
@@ -261,6 +261,10 @@ private:
     TalqIconButton *m_sendBtn = nullptr;
     TalqIconButton *m_attachBtn = nullptr;
     TalqIconButton *m_emojiBtn = nullptr;
+    TalqIconButton *m_pollBtn = nullptr;
+    // Talk takes a poll in a group (2) or public (3) conversation only.
+    bool canPoll() const { return m_pollsAvailable && (m_conversationType == 2 || m_conversationType == 3); }
+    void updatePollButton();
     TalqIconButton *m_micBtn = nullptr;
     QLabel *m_recLabel = nullptr;      // elapsed time while recording
     TalqIconButton *m_recCancelBtn = nullptr;

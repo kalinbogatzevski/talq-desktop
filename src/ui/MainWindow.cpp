@@ -16,6 +16,7 @@
 #include "ImageClipboard.h"
 #include "ImageViewerDialog.h"
 #include "core/AudioPlayer.h"
+#include "core/GeoLocation.h"
 #include "core/ImageCopyLogic.h"
 #include "core/LocalFileName.h"
 #include "core/MarkdownHtml.h"
@@ -167,8 +168,8 @@ static const char kUnreadViewKeys[] = "Ctrl+Shift+U";
 // so there is no raw-text case to branch on here.
 static QString plainBodyText(const QVariantMap &msg)
 {
-    QString body = talq::trimBlankEdges(
-        talq::plainTextFromBodyHtml(msg.value("messageText").toString()));
+    QString body = talq::trimBlankEdges(talq::plainTextFromBodyHtml(
+        talq::geoLinkAsAddress(msg.value("messageText").toString())));
     if (body.isEmpty() && msg.value("hasFile").toBool())
         body = QStringLiteral("[File: %1]").arg(msg.value("fileName").toString());
     return body;
@@ -185,7 +186,7 @@ static QString plainBodyText(const QVariantMap &msg)
 // cannot disagree.
 static QString replyPreviewFromBodyHtml(const QString &bodyHtml)
 {
-    QString plain = talq::plainTextFromBodyHtml(bodyHtml);
+    QString plain = talq::plainTextFromBodyHtml(talq::geoLinkDropped(bodyHtml));
     if (plain.length() > 60) plain = plain.left(60) + QStringLiteral("...");
     return plain;
 }
@@ -2236,8 +2237,8 @@ void MainWindow::buildChatPage()
             if (id <= 0)
                 continue;   // optimistic/not-yet-acked row
             // The stored HTML; same recipe as plainBodyText().
-            const QString plain = talq::trimBlankEdges(talq::plainTextFromBodyHtml(
-                m_messages->data(idx, MessageListModel::MessageTextRole).toString()));
+            const QString plain = talq::trimBlankEdges(talq::plainTextFromBodyHtml(talq::geoLinkAsAddress(
+                m_messages->data(idx, MessageListModel::MessageTextRole).toString())));
             if (plain.isEmpty())
                 continue;
             beginEditingMessage(id, plain);
@@ -2579,7 +2580,7 @@ void MainWindow::buildChatPage()
         // `text` is escaped HTML, so a tag-stripping regex left "a &lt; b" for
         // a message that said "a < b".
         menu->addAction(QStringLiteral("\U0001F4CB  ") + tr("Copy"), this, [text]() {
-            QApplication::clipboard()->setText(talq::plainTextFromBodyHtml(text));
+            QApplication::clipboard()->setText(talq::plainTextFromBodyHtml(talq::geoLinkAsAddress(text)));
         });
         menu->addAction(tr("\u21A9\uFE0F  Reply"), this, [this, msgId, author, text]() {
             m_replyToId = msgId;
@@ -2770,7 +2771,13 @@ void MainWindow::buildChatPage()
     // non-interactive -- see ChatPainter::paintPollCard for why.
     connect(m_chatPainter, &ChatPainter::pollClicked, this, [this](int pollId) {
         if (!m_messages || m_messages->conversationToken().isEmpty()) return;
-        auto *dlg = new PollDialog(m_api, m_messages->conversationToken(), pollId, this);
+        const QString token = m_messages->conversationToken();
+        const int myType = m_conversations->participantTypeForToken(token);
+        auto *dlg = new PollDialog(m_api, token, pollId,
+                                   myType == RoomParticipant::Owner
+                                       || myType == RoomParticipant::Moderator
+                                       || myType == RoomParticipant::GuestModerator,
+                                   this);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         dlg->show();
     });
@@ -3201,6 +3208,8 @@ void MainWindow::buildChatPage()
         // Whether the server has a recording backend at all.
         if (m_callManager)
             m_callManager->setRecordingAvailable(m_auth->recordingAvailable());
+        if (m_callManager)
+            m_callManager->setRaiseHandAvailable(m_auth->hasCapability(QStringLiteral("raise-hand")));
         if (m_composer) {
             m_composer->setPollsAvailable(m_auth->capabilities().supportsPolls());
             m_composer->setPollDraftsAvailable(m_auth->capabilities().supportsPollDrafts());

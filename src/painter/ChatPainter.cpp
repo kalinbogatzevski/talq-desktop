@@ -4073,7 +4073,7 @@ void ChatPainter::paintPollCard(QPainter *p, const MessageLayout &ml, qreal offs
     p->setFont(af);
     p->drawText(QRectF(pr.left() + 12, pr.bottom() - 12 - 18, pr.width() - 24, 18),
                 Qt::AlignVCenter | Qt::AlignLeft,
-                QStringLiteral("\U0001F4CA  ") + tr("Poll — click to vote"));
+                QStringLiteral("\U0001F4CA  ") + tr("Poll — click to vote or see results"));
     p->restore();
 }
 

@@ -284,6 +284,8 @@ signals:
     // landed while this client carried on transmitting.
     void forceMuted();
     void remoteMuteChanged(const QString &sessionId, const QString &media, bool muted);
+    // Talk's raiseHand: a participant raised (or lowered) their hand.
+    void remoteHandChanged(const QString &sessionId, bool raised);
     void screenShareStopped(const QString &sessionId);
     // Peer signalled a DELIBERATE hangup (TalQ-private) — end a 1:1 call now
     // rather than waiting out the peer-grace hold. See CallManager::onPeerHungUp.

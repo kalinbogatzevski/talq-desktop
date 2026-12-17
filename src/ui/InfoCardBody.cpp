@@ -242,8 +242,12 @@ void InfoCardBody::rebuildBody()
                                        | Qt::TextSelectableByKeyboard);
         value->document()->setDocumentMargin(0);
         value->viewport()->setAutoFillBackground(false);
+        // padding: 0 is load-bearing. The app-wide style pads every QTextEdit by
+        // 9 px a side, which `valueWidth` above knows nothing about: an address
+        // that fitted the arithmetic but not the padded box wrapped its last
+        // letter onto a second line nobody had reserved ("...@example.co.z").
         value->setStyleSheet(QStringLiteral("QTextEdit { color: %1; background: transparent;"
-                                            " border: none; }")
+                                            " border: none; padding: 0; }")
                                  .arg(inkForStyle(f.style).name()));
         QFont vf = value->font();
         vf.setPointSize(th.fontSizeSmall);

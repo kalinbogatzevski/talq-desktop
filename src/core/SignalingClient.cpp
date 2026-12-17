@@ -992,6 +992,11 @@ void SignalingClient::onTextMessage(const QString &msg)
             emit remoteMuteChanged(senderSessionId, media, muted);
             return;
         }
+        if (msgType == "raiseHand") {
+            emit remoteHandChanged(senderSessionId,
+                                   msgData["payload"].toObject()["state"].toBool());
+            return;
+        }
 
         // A "control" wrapped in a "message" (internal-signaling shape). Under
         // the HPB it arrives as a top-level "control" instead -- handled below.
@@ -1025,16 +1030,18 @@ void SignalingClient::onTextMessage(const QString &msg)
 
         if (msgType == "startedTyping") {
             QJsonObject senderObj = messageObj["sender"].toObject();
+            QString uid = senderObj["userid"].toString();
+            if (uid.isEmpty())
+                uid = m_sessionToUserId.value(senderObj["sessionid"].toString());
             QString sender = senderObj["displayname"].toString();
-            if (sender.isEmpty()) {
-                // HPB may not provide displayname — use userid as fallback key
-                // and look up the display name from participant data if available
-                sender = m_participantNames.value(
-                    senderObj["userid"].toString(),
-                    senderObj["userid"].toString());
-            }
+            if (sender.isEmpty())
+                sender = m_participantNames.value(uid);
+            // Never the user id: it is an email address for many.
+            if (sender.isEmpty())
+                sender = tr("Someone");
 
-            if (sender != m_userId && !sender.isEmpty()) {
+            // The user's own other devices do not count.
+            if (uid.isEmpty() || uid != m_userId) {
                 m_typingUser = sender;
                 m_typingRoom = m_currentRoom;
                 emit typingUserChanged();
@@ -1146,6 +1153,11 @@ void SignalingClient::onTextMessage(const QString &msg)
                 const QString uid   = jo["userid"].toString();
                 const QString ncSid = jo["roomsessionid"].toString();
                 if (!uid.isEmpty())   m_sessionToUserId[sid] = uid;
+                // The person's name comes with this event and, for somebody who is in
+                // no call, with nothing else: "... is typing" showed their user id,
+                // an email address for many, without it.
+                const QString name = jo["user"].toObject()["displayname"].toString().trimmed();
+                if (!uid.isEmpty() && !name.isEmpty()) m_participantNames[uid] = name;
                 if (!ncSid.isEmpty()) m_ncSessionToHpbSid[ncSid] = sid;
                 TLOG_SIG("room join sid=" << sid.left(20) << "user=" << uid
                          << "ncSid=" << ncSid.left(20));
@@ -1258,10 +1270,9 @@ void SignalingClient::onTextMessage(const QString &msg)
                     emit participantJoinedCall(sid, inCall, displayName);
                 } else if (prevFlags > 0 && inCall == 0) {
                     TLOG_CALL("participant LEFT call sid=" << sid.left(20));
-                    // Prune maps to prevent unbounded growth
+                    // The name stays: they are still in the room, and may type. Both
+                    // maps are cleared when we leave it.
                     m_participantCallFlags.remove(sid);
-                    if (!userId.isEmpty())
-                        m_participantNames.remove(userId);
                     emit participantLeftCall(sid);
                 } else if (prevFlags != inCall && inCall > 0) {
                     TLOG_CALL("participant flags CHANGED sid=" << sid.left(20) << prevFlags << "->" << inCall);

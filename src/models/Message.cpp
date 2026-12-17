@@ -1,8 +1,10 @@
 #include "models/Message.h"
 #include "models/CodePasteHeuristic.h"
 #include "core/BareUrlLogic.h"
+#include "core/GeoLocation.h"
 #include "core/LinkPreviewLogic.h"
 #include "core/MarkdownHtml.h"
+#include <QCoreApplication>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QVector>
@@ -360,6 +362,7 @@ Message Message::fromJson(const QJsonObject &json)
     // Resolve messageParameters — replace {placeholder} with styled mentions
     QJsonObject params = json["messageParameters"].toObject();
     m.messageParameters = params;
+    QString locationHtml;
     for (auto it = params.begin(); it != params.end(); ++it) {
         QJsonObject param = it.value().toObject();
         QString type = param["type"].toString();
@@ -399,6 +402,16 @@ Message Message::fromJson(const QJsonObject &json)
                     m.message.replace(placeholder,
                         "<b class='mention'>\xF0\x9F\x93\x84 " + name.toHtmlEscaped() + "</b>");
                 }
+            } else if (type == "geo-location" && !talq::geoMapUrl(param["id"].toString()).isEmpty()) {
+                // Somebody's place. Anyone can post any id, so it counts only when it
+                // can be read. The link goes in after linkifyBareUrls, which would
+                // link the address inside it once more.
+                locationHtml = QStringLiteral("\U0001F4CD ") + name.toHtmlEscaped()
+                    + QStringLiteral("<br><a href=\"")
+                    + talq::geoMapUrl(param["id"].toString()).toHtmlEscaped()
+                    + QStringLiteral("\">") + QCoreApplication::translate("Message", "Open the map")
+                    + QStringLiteral("</a>");
+                m.message.replace(placeholder, QString(QChar(0xFFFC)));
             } else if (type == "talk-poll") {
                 // A poll is a real object, not a sentence. Before 0.65.3 it
                 // fell through the generic branch below and was flattened to
@@ -420,6 +433,8 @@ Message Message::fromJson(const QJsonObject &json)
     // message that is not markdown: the markdown parser has linked its own.
     if (!m.markdown)
         linkifyBareUrls(m.message);
+    if (!locationHtml.isEmpty())
+        m.message.replace(QChar(0xFFFC), locationHtml);
 
     // Which addresses may get a preview card. From the RAW text, not the HTML
     // built above: that HTML has escaped entities and href markup around the

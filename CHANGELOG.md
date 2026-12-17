@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.7.0 "Koleda" — BETA (2026-12-17)
+
+The first beta of the Koleda line: raise your hand in a call, and polls you can read at a glance.
+
+### New
+* **Raise your hand in a call**: press the hand button or R. Everyone sees the hand on your picture until you lower
+  it, and you see theirs.
+* **Polls show their results as bars**, with the number of votes and the percentage for each answer, and long answers
+  are shown in full. A poll button now sits beside the emoji button.
+* **A shared location shows as a place with a link to the map**.
+
+### Fixed
+* **"... is typing" shows the person's name**, not the email address they sign in with.
+* **A long email address on the person card is no longer cut off** at the last letter.
+
 ## v1.6.1 "S Levski Do Kraia" — STABLE (2026-12-16)
 
 ### Fixed

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.6.1 LANGUAGES CXX)
+project(talq VERSION 1.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -486,6 +486,10 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # 2026-12-15, the evening Levski put Ludogorets out of the Bulgarian Cup, 2:1 after extra time,
 # with the winner in the 112th minute. Even minor: stable. It promotes the 1.5.x "Ignazhden"
 # beta. Source: focus-news.net/sport/3072729.html.
+#
+# 1.7.x IS "Koleda" -- Bulgarian Christmas, 25 December; in the night before it the koledari go
+# from house to house and sing for health and a good year. Kalin's pick, 2026-12-17. Odd minor:
+# beta.
 set_source_files_properties(
     src/main.cpp
     src/core/CallManager.cpp
@@ -494,7 +498,7 @@ set_source_files_properties(
     src/ui/SettingsDialog.cpp
     src/ui/MainWindow.cpp
     PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"S Levski Do Kraia\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Koleda\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

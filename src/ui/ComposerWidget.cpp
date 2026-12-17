@@ -239,6 +239,15 @@ ComposerWidget::ComposerWidget(QWidget *parent)
     // font-size:14px, which overrides setFont() and broke composer zoom.
     layout->addWidget(m_input, 1);
 
+    // Shown only where the server takes a poll (canPoll); also in the attach menu.
+    m_pollBtn = new TalqIconButton(QStringLiteral("poll"), this);
+    m_pollBtn->setFixedSize(34, 34);
+    m_pollBtn->setToolTip(tr("Create a poll"));
+    m_pollBtn->setAccessibleName(tr("Create a poll"));
+    m_pollBtn->setVisible(false);
+    layout->addWidget(m_pollBtn);
+    connect(m_pollBtn, &QAbstractButton::clicked, this, &ComposerWidget::createPollRequested);
+
     m_emojiBtn = new TalqIconButton(QStringLiteral("emoji"), this);
     m_emojiBtn->setText(QStringLiteral("\uE76E"));          // emoji face
     m_emojiBtn->setFixedSize(34, 34);
@@ -316,7 +325,7 @@ ComposerWidget::ComposerWidget(QWidget *parent)
         // someone write a whole poll before being told it was never possible.
         QAction *newPoll = nullptr;
         QAction *pollDrafts = nullptr;
-        if (m_pollsAvailable && m_conversationType != 1) {
+        if (canPoll()) {
             menu.addSeparator();
             newPoll = menu.addAction(QStringLiteral("\U0001F4CA  ") + tr("Poll…"));
             if (m_pollDraftsAvailable &&
@@ -752,6 +761,23 @@ void ComposerWidget::setInputFont(const QFont &font)
     m_attachBtn->setFixedSize(m_minInputH, m_minInputH);
     setMaximumHeight(m_maxInputH + kComposerBarsReserve);
     autoResizeInput();
+}
+
+void ComposerWidget::setPollsAvailable(bool v)
+{
+    m_pollsAvailable = v;
+    updatePollButton();
+}
+
+void ComposerWidget::setConversationType(int t)
+{
+    m_conversationType = t;
+    updatePollButton();
+}
+
+void ComposerWidget::updatePollButton()
+{
+    m_pollBtn->setVisible(canPoll() && !m_recording);
 }
 
 void ComposerWidget::discardOwnedPendingFile()
@@ -1857,6 +1883,7 @@ void ComposerWidget::setRecordingState(bool recording)
 
     m_input->setVisible(!recording);
     m_emojiBtn->setVisible(!recording);
+    updatePollButton();
     m_sendBtn->setVisible(!recording);
     // Attach stays VISIBLE (just disabled) so the button beside it does not
     // move. Hiding it re-packed the row and slid the record control ~120 px

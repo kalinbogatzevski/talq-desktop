@@ -13,6 +13,8 @@ class QLineEdit;
 class QVBoxLayout;
 class QPushButton;
 class QListWidget;
+class QScrollArea;
+class QTimer;
 
 /**
  * View a poll, vote in it, and see the result.
@@ -27,19 +29,23 @@ class QListWidget;
  * (ChatPainter::paintPollCard) and everything interactive happens here, where
  * ordinary widgets handle layout, focus and keyboard for free.
  *
- * Result modes (Talk `resultMode`): 0 = results visible to everyone, 1 = hidden
- * until the poll closes. The server simply omits `votes`/`numVoters` in mode 1
- * while the poll is open, so "no counts" is the normal case, not an error.
+ * Result modes (Talk `resultMode`): 0 = results visible to whoever has voted, 1 =
+ * hidden until the poll closes. Until then the server sends empty `votes`, so "no
+ * counts" is the normal case, not an error. Once the counts are known, an answer
+ * nobody chose is still left out of `votes`: there a missing key means zero.
  */
 class PollDialog : public QDialog
 {
     Q_OBJECT
 
 public:
-    PollDialog(ApiClient *api, const QString &token, int pollId, QWidget *parent = nullptr);
+    // `moderator`: the user moderates this conversation, so may end anybody's poll.
+    PollDialog(ApiClient *api, const QString &token, int pollId, bool moderator,
+               QWidget *parent = nullptr);
 
 private:
     void fetchPoll();
+    void refreshPoll();
     void applyPoll(const QJsonObject &poll);
     void submitVote();
     void closePoll();
@@ -47,11 +53,14 @@ private:
     void showGone();
 
     ApiClient  *m_api;
+    bool        m_moderator = false;
     QString     m_token;
     int         m_pollId;
 
     QLabel       *m_question = nullptr;
     QLabel       *m_status   = nullptr;
+    QScrollArea  *m_scroll   = nullptr;
+    QWidget      *m_optionsHost = nullptr;
     QVBoxLayout  *m_optionsLayout = nullptr;
     QList<QAbstractButton *> m_optionButtons;   // check boxes or radio buttons
     QPushButton  *m_voteBtn  = nullptr;
@@ -61,7 +70,10 @@ private:
     int  m_pollStatus = 0;
     // 0 means unlimited; 1 makes the options mutually exclusive.
     int  m_maxVotes = 0;
-    bool m_isAuthor = false;
+    QJsonObject m_shown;       // the poll as last drawn
+    QButtonGroup *m_group = nullptr;
+    QTimer *m_refresh = nullptr;   // the others' votes, while the dialog is open
+    bool m_busy = false;       // a vote or a close is on its way
 };
 
 /**

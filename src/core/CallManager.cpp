@@ -662,6 +662,8 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
     // publisher's offer would be dropped); look again once it is back.
     connect(m_signaling, &SignalingClient::connectedChanged, this, [this]() {
         if (m_signaling->isConnected() && !callTornDown()) m_deviceSwitchTimer.start();
+        // Raised or lowered while the socket was down.
+        if (m_signaling->isConnected() && m_handUnsent && !callTornDown()) sendHandToAll();
     });
 
     // HPB participant events
@@ -924,6 +926,11 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
         qDebug() << "CallManager: remote" << media << (muted ? "muted" : "unmuted");
     });
 
+    connect(m_signaling, &SignalingClient::remoteHandChanged,
+            this, [this](const QString &sessionId, bool raised) {
+        if (auto *p = m_participants.value(sessionId)) p->setHandRaised(raised);
+    });
+
     // Remote screen share stopped
     connect(m_signaling, &SignalingClient::screenShareStopped,
             this, [this](const QString &sessionId) {
@@ -1023,6 +1030,7 @@ CallManager::CallManager(ApiClient *api, SignalingClient *signaling, MediaDevice
 
     // Keep the self participant mirrored to our own media state.
     for (auto sig : { &CallManager::muteChanged, &CallManager::cameraChanged,
+                      &CallManager::handChanged,
                       &CallManager::screenShareChanged,
                       &CallManager::localVideoProviderChanged })
         connect(this, sig, this, [this]{ syncSelfParticipant(); });
@@ -2328,6 +2336,8 @@ void CallManager::setState(CallState newState)
         // A peer that publishes no media is skipped (talq::resubscribeOnActive).
         if (m_resubscribeOnActive) {
             m_resubscribeOnActive = false;
+            // A new signaling session is somebody new to the others.
+            if (m_handRaised) sendHandToAll();
             for (auto *p : m_participants)
                 if (p && !p->isSelf() && !m_subscribePipelines.contains(p->sessionId())
                     && talq::resubscribeOnActive(m_signaling->callFlagsForSession(p->sessionId()),
@@ -2338,6 +2348,11 @@ void CallManager::setState(CallState newState)
         m_statsTimer.stop();
     }
     if (newState == Idle) {
+        m_handUnsent = false;
+        if (m_handRaised) {
+            m_handRaised = false;
+            emit handChanged();
+        }
         m_callElapsed.invalidate();   // 0.52.10 — reset duration only on a real call end
         clearParticipants();
         // Back to the default for the next call. Here and not in clearParticipants(), which returns
@@ -4420,6 +4435,33 @@ void CallManager::onPeerHungUp(const QString &sessionId)
         && !isPeerUserSession(sessionId)) return;
     qInfo() << "CallManager: peer signalled hangup — ending 1:1 call immediately";
     teardown("Call ended");
+}
+
+void CallManager::toggleHand()
+{
+    if (!m_handRaised && (m_state != Active || !canRaiseHand())) return;
+    m_handRaised = !m_handRaised;
+    m_handChangedAtMs = QDateTime::currentMSecsSinceEpoch();
+    emit handChanged();
+    sendHandToAll();
+}
+
+// Everyone in the call, also people who send nothing (they have no subscriber).
+void CallManager::sendHandToAll()
+{
+    m_handUnsent = false;
+    for (const QString &sid : m_participants.keys())
+        if (!sendHand(sid)) m_handUnsent = true;
+}
+
+// Talk's raiseHand. Once per change and per new person: Talk on the web says "... raised
+// their hand" each time. Its other clients drop it without both fields.
+bool CallManager::sendHand(const QString &sessionId)
+{
+    QJsonObject payload;
+    payload[QStringLiteral("state")]     = m_handRaised;
+    payload[QStringLiteral("timestamp")] = m_handChangedAtMs;
+    return m_signaling->sendSessionMessage(sessionId, QStringLiteral("raiseHand"), payload, QString());
 }
 
 void CallManager::toggleMute() {
@@ -7920,6 +7962,7 @@ void CallManager::syncSelfParticipant()
     m_selfParticipant->setVideoMuted(!m_cameraOn);
     m_selfParticipant->setScreenSharing(m_screenSharing);
     m_selfParticipant->setCamera(m_localVideoProvider);
+    m_selfParticipant->setHandRaised(m_handRaised);
     m_selfParticipant->setSpeaking(m_speaking);
     m_selfParticipant->setAudioLevel(m_audioLevel);
 }
@@ -8231,6 +8274,8 @@ int CallManager::registerPeerTile(const QString &sessionId, const QString &displ
             }
         }
         subscribeFlags = talq::subscribablePeerFlags(fd);
+        // Talk on the web does not tell people who join later; here they see it.
+        if (!participantExisted && m_handRaised) sendHand(sessionId);
     }
     // #bug4 -- track every in-call session of the 1:1 peer USER so leave
     // handling can tell "one device dropped" from "the peer is gone".

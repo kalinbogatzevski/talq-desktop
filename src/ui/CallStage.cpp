@@ -1219,8 +1219,9 @@ void CallStage::paintTile(QPainter &p, const Tile &t, const PainterTheme &th, bo
     constexpr qreal kBarW = 3.0, kBarGap = 2.0;
     constexpr qreal kBarsW = 3*kBarW + 2*kBarGap;      // 13
     const qreal barsSlot = showBars ? kBarsW + 6.0 : 0.0;   // + trailing gap to the LED
+    const qreal handSlot = cp->handRaised() ? 20.0 : 0.0;
     QRectF plate(rc.left()+10, rc.bottom()-30,
-                 qMin<qreal>(tw+52+meterW+barsSlot, rc.width()-20), 22);
+                 qMin<qreal>(tw+52+meterW+barsSlot+handSlot, rc.width()-20), 22);
     QColor pb = th.bgPrimary; pb.setAlphaF(0.5);
     p.setBrush(pb); p.setPen(Qt::NoPen);
     p.drawRoundedRect(plate, 7, 7);
@@ -1255,6 +1256,10 @@ void CallStage::paintTile(QPainter &p, const Tile &t, const PainterTheme &th, bo
                : th.amber;
     p.setBrush(led); p.drawEllipse(QRectF(tx, plate.center().y()-3, 6, 6));
     tx += 13;
+    if (cp->handRaised()) {
+        VectorIcons::draw(p, QStringLiteral("hand"), QRectF(tx, plate.center().y()-8, 16, 16), th.amber);
+        tx += handSlot;
+    }
     if (cp->audioMuted()) {
         p.setPen(th.danger);
         p.drawText(QRectF(tx, plate.top(), 16, plate.height()),
@@ -1552,7 +1557,9 @@ void CallStage::buildButtons()
     if (devicePickers)   ctl << "mic-dev";
     ctl << "cam";
     if (devicePickers)   ctl << "cam-dev";
-    if (active)          ctl << "share" << "telemetry";
+    if (active)          ctl << "share";
+    if (active && m_call->canRaiseHand()) ctl << "hand";
+    if (active)          ctl << "telemetry";
     // Recording is moderator-only server-side and needs a recording backend
     // deployed, so the button appears only where it can actually work.
     if (active && m_call->canControlRecording()) ctl << "record";
@@ -1569,8 +1576,9 @@ void CallStage::buildButtons()
     // misclicked. Geometry derives from ctl so the pill re-centres as
     // controls appear/disappear across call phases. Cells are not all the
     // same width (the device carets are narrow), so the strip is the SUM of
-    // its cells. Widest case, at the 640 px window floor: 8 cells x 56 +
-    // 2 carets x 18 + 2 x 8 pad + 14 gap + 58 hang-up = 572 px.
+    // its cells. Widest case, at the 640 px window floor: 7 cells x 56 + 2 x 44
+    // (with a caret) + 2 carets x 18 + 2 x 8 pad + 14 gap + 58 hang-up =
+    // 604 px. Another cell would not fit.
     const qreal cellW = 56, caretW = 18, cellH = 50, pad = 8, endW = 58, gap = 14;
     // A toggle with its device caret right after it gets a narrower cell, so the
     // caret sits beside its icon instead of a full cell-margin away from it.
@@ -1601,6 +1609,8 @@ void CallStage::buildButtons()
                                   b.tip = tr("Camera"); }
         else if (id=="share") { b.on = m_call->isScreenSharing();
                                 b.tip = b.on ? tr("Stop sharing") : tr("Share screen"); }
+        else if (id=="hand")  { b.on = m_call->isHandRaised();
+                                b.tip = b.on ? tr("Lower hand") : tr("Raise hand"); }
         else if (id=="record"){ b.on = m_call->isRecording();
                                 b.tip = b.on ? tr("Stop recording")
                                              : tr("Record this call"); }
@@ -1655,7 +1665,7 @@ void CallStage::paintControlBar(QPainter &p, const PainterTheme &th)
         return (b.id=="mic" || b.id=="cam" || isDeviceCaret(b.id)) && !b.on;
     };
     auto isAct = [](const Btn &b) {
-        return (b.id=="share"||b.id=="telemetry"||b.id=="roster"||b.id=="layout") && b.on;
+        return (b.id=="share"||b.id=="hand"||b.id=="telemetry"||b.id=="roster"||b.id=="layout") && b.on;
     };
 
     int idx = 0, nCtl = m_buttons.size() - (endBtn ? 1 : 0);
@@ -2871,6 +2881,7 @@ void CallStage::mousePressEvent(QMouseEvent *e)
             else                       m_call->startRecording(/*video*/false);
             update();
         }
+        else if (id=="hand")      { m_call->toggleHand(); update(); }
         else if (id=="telemetry") { m_telemetryOpen=!m_telemetryOpen; update(); }
         else if (id=="roster")    { m_rosterOpen=!m_rosterOpen; update(); }
         else if (id=="layout")    {
@@ -3150,6 +3161,7 @@ void CallStage::keyPressEvent(QKeyEvent *e)
     if (e->isAutoRepeat()) {
         switch (e->key()) {
         case Qt::Key_M: case Qt::Key_V: case Qt::Key_S: case Qt::Key_F: case Qt::Key_T:
+        case Qt::Key_R:
             e->accept(); return;
         default: break;
         }
@@ -3159,6 +3171,9 @@ void CallStage::keyPressEvent(QKeyEvent *e)
     case Qt::Key_V: m_call->toggleCamera(); break;
     case Qt::Key_S: emit requestToggleShare(); break;
     case Qt::Key_F: emit requestToggleFullscreen(); break;
+    case Qt::Key_R:   // as Talk on the web
+        m_call->toggleHand();
+        break;
     case Qt::Key_T: m_telemetryOpen = !m_telemetryOpen; update(); break;
     case Qt::Key_Escape:
         // Escape releases a manual pin — but ONLY when one is held and we are not
