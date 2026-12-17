@@ -415,5 +415,8 @@ Built by **Kalin Bogatzevski**. By day I work on the commercial side —
 **[ISPCQ](https://ispcq.com)**, the multi-tenant ISP/ERP platform. TalQ is
 the same engineering DNA applied to a desktop client.
 
+TalQ is one of the worlds in the **[ISPCQ Universe](https://universe.ispcq.com/)**, a short flight through
+everything we build.
+
 Open-sourced because the tool you live inside all day shouldn't be a black
 box — and because good software is the best advertising I know.
