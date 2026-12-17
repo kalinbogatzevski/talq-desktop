@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.3 "Koleda" — BETA (2026-12-17)
+
+### Fixed
+* **TalQ could crash while a call was ringing** on a slow network or a very busy computer: the address of a relay
+  server that arrived more than a second late was written to memory no longer in use.
+* **After a crash TalQ closes within about 15 seconds**, instead of staying on the screen as a frozen window, and the
+  crash report is more often complete.
+
 ## v1.7.2 "Koleda" — BETA (2026-12-17)
 
 ### Fixed

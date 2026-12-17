@@ -58,10 +58,44 @@
 namespace {
 wchar_t g_crashDumpPath[MAX_PATH] = L"";
 
+// Writing a dump from inside the crashed process can wait for ever: it stops the
+// other threads, and one of them may hold a lock it needs (a library being loaded,
+// the heap). The window then hung for ten minutes instead of closing (2026-12-17).
+// This thread ends the process when the dump takes too long. It is started with the
+// crash handler, because a new thread cannot start while the loader lock is held, and
+// the dump leaves it out, because a thread in the dump is stopped with the others.
+constexpr DWORD kCrashDumpMaxMs = 15000;
+HANDLE g_crashSeen = nullptr;
+DWORD  g_crashWatchdogId = 0;
+
+DWORD WINAPI talqCrashWatchdog(LPVOID)
+{
+    if (WaitForSingleObject(g_crashSeen, INFINITE) != WAIT_OBJECT_0) return 0;
+    Sleep(kCrashDumpMaxMs);
+    TerminateProcess(GetCurrentProcess(), 0xC0000005);
+    return 0;
+}
+
+void talqArmCrashWatchdog()
+{
+    g_crashSeen = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_crashSeen) return;
+    if (HANDLE t = CreateThread(nullptr, 64 * 1024, talqCrashWatchdog, nullptr,
+                                STACK_SIZE_PARAM_IS_A_RESERVATION, &g_crashWatchdogId))
+        CloseHandle(t);
+}
+
+BOOL CALLBACK talqDumpCallback(PVOID, PMINIDUMP_CALLBACK_INPUT in, PMINIDUMP_CALLBACK_OUTPUT)
+{
+    return !(in->CallbackType == IncludeThreadCallback
+             && in->IncludeThread.ThreadId == g_crashWatchdogId);
+}
+
 // Shared dump writer. `info` is non-null only for the SEH path; abort()
 // and std::terminate have no exception record (pass nullptr).
 void talqWriteMiniDump(EXCEPTION_POINTERS *info)
 {
+    if (g_crashSeen) SetEvent(g_crashSeen);
     if (!g_crashDumpPath[0]) return;
     HANDLE f = CreateFileW(g_crashDumpPath, GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -74,9 +108,11 @@ void talqWriteMiniDump(EXCEPTION_POINTERS *info)
     // MiniDumpWithIndirectlyReferencedMemory copied heap pages referenced from
     // stacks, and a shared 2026-09-16 dump carried the user's app password,
     // session cookies and TURN credentials that way (core/CrashDumpFlags.h).
+    MINIDUMP_CALLBACK_INFORMATION callback{};
+    callback.CallbackRoutine = talqDumpCallback;
     const BOOL written = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
                                            kTalqMiniDumpType,
-                                           info ? &mei : nullptr, nullptr, nullptr);
+                                           info ? &mei : nullptr, nullptr, &callback);
     CloseHandle(f);
     fprintf(stderr, written ? "[TalQ FATAL] minidump written\n"
                             : "[TalQ FATAL] minidump write FAILED\n");
@@ -535,6 +571,7 @@ int main(int argc, char *argv[])
                                                 " the log folder), error" << GetLastError();
                 }
                 wcsncpy(g_crashDumpPath, w.c_str(), MAX_PATH - 1);
+                talqArmCrashWatchdog();
                 SetUnhandledExceptionFilter(talqCrashFilter);
                 // abort()/SIGABRT and unhandled C++ exceptions bypass the
                 // SEH filter. A Rust panic in gstrswebrtc or a GLib

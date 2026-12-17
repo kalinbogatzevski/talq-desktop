@@ -5231,7 +5231,10 @@ void CallManager::probeNearestTurnAsync()
     // functor, which releases the shared_ptr and frees the vector — no leak. The
     // sockets are parented to `this`, so ~QObject cleans them up on that same path,
     // and the readyRead / lookupHost lambdas are context=this so they never fire
-    // after destruction.
+    // after destruction. A lookup can outlive the WINDOW, though (a slow DNS answer, a
+    // busy machine): its lambda holds the vector too, and finds its socket gone. With
+    // only a bare pointer it wrote into freed memory, right after the result below was
+    // logged (the likely cause of a crash while a call rang, 2026-12-17).
     struct Probe { QString host; quint16 port; QUdpSocket *sock = nullptr; QByteArray txid; QElapsedTimer t; bool sent = false; int rtt = -1; };
     auto probes = std::make_shared<std::vector<Probe>>();
     for (const QString &h : talq::turnHosts(m_turnServers)) {
@@ -5253,7 +5256,7 @@ void CallManager::probeNearestTurnAsync()
             }
         });
         // Resolve host → IP first (NOT counted in the RTT), then fire the STUN probe.
-        QHostInfo::lookupHost(pr.host, this, [this, prp, gen](const QHostInfo &info) {
+        QHostInfo::lookupHost(pr.host, this, [this, probes, prp, gen](const QHostInfo &info) {
             if (gen != m_turnProbeGen || !prp->sock || info.addresses().isEmpty()) return;
             const QByteArray req = makeStunBindingRequest(prp->txid);
             prp->t.start();
@@ -5264,7 +5267,10 @@ void CallManager::probeNearestTurnAsync()
 
     QTimer::singleShot(1000, this, [this, gen, probes]() {
         auto cleanup = [&] {
-            for (Probe &pr : *probes) if (pr.sock) { pr.sock->disconnect(); pr.sock->close(); pr.sock->deleteLater(); }
+            for (Probe &pr : *probes) if (pr.sock) {
+                pr.sock->disconnect(); pr.sock->close(); pr.sock->deleteLater();
+                pr.sock = nullptr;   // a lookup that answers later sends nothing
+            }
         };
         if (gen != m_turnProbeGen) { cleanup(); return; }   // a newer probe superseded this one
         int best = -1;
