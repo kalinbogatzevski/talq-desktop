@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.7 "Koleda" — BETA (2026-12-18)
+
+### Fixed
+* **You can vote on a poll again.** The Poll window showed the question but none of the answers.
+* **The conversation list shows what the last message is about.** A poll now reads as its question, a file as its
+  name and a mention as @name, instead of words like {object} in braces.
+
 ## v1.7.6 "Koleda" — BETA (2026-12-18)
 
 ### Fixed

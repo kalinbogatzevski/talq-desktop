@@ -2,6 +2,45 @@
 #include "core/ChatSyncLogic.h"
 
 #include <QJsonArray>
+#include <QRegularExpression>
+
+// The room list's last message comes as Talk sends it: "{object}", "{file}",
+// "{mention-user1}" and so on, with what each stands for in messageParameters.
+// The sidebar showed those words as they are ("Test TalQ 2: {object}" for a
+// poll). Filled in the way Message::quoteText fills in a quote, in one pass:
+// a person or a call reads "@name", anything else (a poll's question, a file's
+// name) its name; a placeholder without a name stays as typed.
+static QString previewWithParameters(const QString &text, const QJsonObject &params)
+{
+    if (params.isEmpty() || !text.contains(QLatin1Char('{')))
+        return text;
+    static const QRegularExpression placeholderRx(QStringLiteral(R"(\{([^{}\s]+)\})"));
+    QString out;
+    qsizetype pos = 0;
+    auto it = placeholderRx.globalMatch(text);
+    while (it.hasNext()) {
+        const auto m = it.next();
+        const QJsonValue v = params.value(m.captured(1));
+        if (!v.isObject())
+            continue;
+        const QJsonObject p = v.toObject();
+        QString name = p.value(QStringLiteral("name")).toString();
+        if (name.isEmpty())
+            continue;
+        const QString type = p.value(QStringLiteral("type")).toString();
+        const bool mention = type == QLatin1String("user")
+            || type == QLatin1String("call") || type == QLatin1String("guest");
+        if (type == QLatin1String("talk-poll"))
+            name = QStringLiteral("\U0001F4CA ") + name;
+        out += QStringView{text}.mid(pos, m.capturedStart() - pos);
+        out += mention ? QStringLiteral("@") + name : name;
+        pos = m.capturedEnd();
+    }
+    if (pos == 0)
+        return text;
+    out += QStringView{text}.mid(pos);
+    return out;
+}
 
 Conversation Conversation::fromJson(const QJsonObject &json)
 {
@@ -77,7 +116,8 @@ Conversation Conversation::fromJson(const QJsonObject &json)
     // Extract last message preview
     QJsonObject lastMsg = json["lastMessage"].toObject();
     if (!lastMsg.isEmpty()) {
-        c.lastMessageText = lastMsg["message"].toString();
+        c.lastMessageText = previewWithParameters(lastMsg["message"].toString(),
+                                                  lastMsg["messageParameters"].toObject());
         c.lastMessageAuthor = lastMsg["actorDisplayName"].toString();
         c.lastMessageSilent = lastMsg["silent"].toBool();
         c.lastMessageId = lastMsg["id"].toInt();

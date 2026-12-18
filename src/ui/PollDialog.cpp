@@ -318,6 +318,9 @@ void PollDialog::applyPoll(const QJsonObject &poll)
             col->addWidget(names);
         }
         m_optionsLayout->addWidget(row);
+        // Shown now, not when the layout gets round to it: a row still hidden counts for
+        // nothing in the height measured below, and the answers got a box 0 pixels high.
+        row->show();
 
         connect(btn, &QAbstractButton::toggled, this, [this]() {
             if (m_pollStatus == 0) m_voteBtn->setEnabled(true);

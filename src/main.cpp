@@ -1233,6 +1233,11 @@ int main(int argc, char *argv[])
         // code is made of. The sidebar paints this as plain text (one elided line).
         QString text = talq::plainTextFromBodyHtml(talq::geoLinkDropped(
             messages.data(idx, MessageListModel::MessageTextRole).toString()));
+        // A poll has no text of its own; its question is what the row says.
+        if (text.isEmpty()) {
+            const QString question = messages.data(idx, MessageListModel::PollQuestionRole).toString();
+            if (!question.isEmpty()) text = QStringLiteral("\U0001F4CA ") + question;
+        }
         if (text.length() > 80) text = text.left(80) + "...";
         conversations.updateLastMessage(messages.conversationToken(), author, text);
     });
