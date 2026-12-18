@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.11 "Koleda" — BETA (2026-12-18)
+
+### Changed
+* **About this release shows the Christmas picture across the whole window,** and on a short screen the window
+  scrolls instead of reaching past the screen's edge.
+
 ## v1.7.10 "Koleda" — BETA (2026-12-18)
 
 ### New

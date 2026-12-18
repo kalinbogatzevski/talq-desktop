@@ -16,6 +16,10 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QVBoxLayout>
 
 #include <cmath>
@@ -36,6 +40,8 @@ constexpr const char *kUniverseUrl = "https://universe.ispcq.com";
 
 // The story reads best at about 65 characters a line.
 constexpr int kTextWidth = 460;
+// The picture spans the whole window, edge to edge: the text column plus its margins.
+constexpr int kArtW = kTextWidth + 2 * 30;
 
 QString css(const QColor &c) { return c.name(QColor::HexRgb); }
 
@@ -49,7 +55,7 @@ public:
     SplashView(const QPixmap &art, QWidget *parent)
         : QWidget(parent), m_art(art)
     {
-        setFixedSize(talq::kSplashW, talq::kSplashH);
+        setFixedSize(m_art.size() / m_art.devicePixelRatio());
         bool animate = true;
 #ifdef Q_OS_WIN
         BOOL on = TRUE;
@@ -129,22 +135,33 @@ CodenameAboutDialog::CodenameAboutDialog(const PainterTheme &theme, QWidget *par
     setWindowTitle(tr("About %1").arg(talq::appDisplayName()));
     setAttribute(Qt::WA_DeleteOnClose);
 
-    auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(28, 24, 28, 18);
-    root->setSpacing(0);
-    // As tall as its content: the story wraps, and a window sized before that overlapped the parts.
-    root->setSizeConstraint(QLayout::SetFixedSize);
+    // Everything but Close scrolls: on a short screen (a laptop at 150 %) the window is no taller
+    // than the screen and the content scrolls inside it, Close always in reach.
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 18);
+    outer->setSpacing(0);
+    auto *body = new QWidget;
+    auto *bodyLayout = new QVBoxLayout(body);
+    bodyLayout->setContentsMargins(0, 0, 0, 0);
+    bodyLayout->setSpacing(0);
 
-    // The splash picture, as at start-up, drawn for this screen's pixel ratio.
+    // The splash picture, as at start-up, across the whole window. It is drawn at the larger size
+    // (the splash's 380 x 280 scaled up at the pixel level), so it stays sharp, not stretched.
     {
         Organisation *org = Organisation::instance();
         const QPixmap logo = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
         const qreal dpr = qMax(1.0, devicePixelRatioF());
-        auto *art = new SplashView(talq::splashArt(logo, QStringLiteral("v") + QApplication::applicationVersion(), dpr), this);
+        const qreal scale = qreal(kArtW) / talq::kSplashW;
+        QPixmap pic = talq::splashArt(logo, QStringLiteral("v") + QApplication::applicationVersion(), dpr * scale);
+        pic.setDevicePixelRatio(dpr);
+        auto *art = new SplashView(pic, this);
         art->setAccessibleName(tr("%1 version %2").arg(talq::appDisplayName(), QApplication::applicationVersion()));
-        root->addWidget(art, 0, Qt::AlignHCenter);
+        bodyLayout->addWidget(art, 0, Qt::AlignHCenter);
     }
-    root->addSpacing(22);
+    auto *root = new QVBoxLayout;
+    root->setContentsMargins(30, 22, 30, 0);
+    root->setSpacing(0);
+    bodyLayout->addLayout(root);
 
     if (!name.isEmpty()) {
         // The name, large, in the release's warm amber (as the pill that opened this).
@@ -211,8 +228,9 @@ CodenameAboutDialog::CodenameAboutDialog(const PainterTheme &theme, QWidget *par
         world->setTextInteractionFlags(Qt::TextBrowserInteraction);
         world->setAlignment(Qt::AlignHCenter);
         world->setStyleSheet(QStringLiteral("color:%1;font-size:13px;letter-spacing:1px;").arg(css(theme.amber)));
+        // The product's own name, never an organisation's (an organisation runs TalQ, it is not a world).
         world->setText(QStringLiteral("\u2726&nbsp;&nbsp;") + tr("%1 is one of the worlds of the %2")
-                           .arg(talq::appDisplayName().toHtmlEscaped(), link(kUniverseUrl, tr("ISPCQ Universe")))
+                           .arg(QStringLiteral("TalQ"), link(kUniverseUrl, tr("ISPCQ Universe")))
                        + QStringLiteral("&nbsp;&nbsp;\u2726"));
         root->addWidget(world);
     }
@@ -223,6 +241,29 @@ CodenameAboutDialog::CodenameAboutDialog(const PainterTheme &theme, QWidget *par
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     buttons->button(QDialogButtonBox::Close)->setProperty("variant", "default");
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    root->addWidget(buttons);
+    auto *scroll = new QScrollArea(this);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(body);
+    scroll->viewport()->setAutoFillBackground(false);
+    body->setAutoFillBackground(false);
+    // As tall as the content (the story wraps first: a window sized before that overlapped the
+    // parts), but never taller than the screen it opens on, less the buttons and the title bar.
+    body->adjustSize();
+    const QSize want = body->sizeHint();
+    QScreen *scr = parent && parent->screen() ? parent->screen() : QGuiApplication::primaryScreen();
+    const int room = scr ? scr->availableGeometry().height() - 140 : want.height();
+    const bool scrolls = want.height() > room;
+    // Room for the scroll bar only when there is one: otherwise the picture would stop short of the edge.
+    scroll->setVerticalScrollBarPolicy(scrolls ? Qt::ScrollBarAlwaysOn : Qt::ScrollBarAlwaysOff);
+    scroll->setMinimumWidth(want.width() + (scrolls ? scroll->verticalScrollBar()->sizeHint().width() : 0));
+    scroll->setFixedHeight(qMax(200, qMin(want.height(), room)));
+    outer->addWidget(scroll);
+    outer->addSpacing(12);
+    auto *buttonRow = new QHBoxLayout;
+    buttonRow->setContentsMargins(30, 0, 30, 0);
+    buttonRow->addWidget(buttons);
+    outer->addLayout(buttonRow);
 
 }
