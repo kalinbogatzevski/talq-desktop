@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include "core/OwnMessage.h"
+
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -219,23 +221,39 @@ struct CatchUpResult {
     bool complete = true;
 };
 
+// Does a chat row count toward Talk's unread number at all? A comment (a file share and a voice
+// message included), not a system row, not a deleted one. Whose it is is a separate question
+// (isOwnMessage).
+inline bool countsAsUnreadRow(const QJsonObject &m)
+{
+    const QString type = m.value(QLatin1String("messageType")).toString();
+    return (type == QLatin1String("comment") || type == QLatin1String("voice-message"))
+        && m.value(QLatin1String("systemMessage")).toString().isEmpty();
+}
+
 // Judge the new messages of a chat from a page of GET chat/{token}.
 //
 // Talk's unread count is the number of `comment` / `object_shared` rows after the
-// read marker (ChatManager::getUnreadCount): system rows, deleted ones, commands and
-// our own messages are not in it. So the new messages are exactly the newest
-// `countLimit` such rows from other people (`countLimit` = how many unread messages
-// arrived since the last look) -- which also bounds the page when no floor is known
-// (sensitive rooms have no last message to anchor on) and keeps an older, already
-// seen message out of the judgement.
+// read marker (ChatManager::getUnreadCount): system rows, deleted ones and commands
+// are not in it. Our OWN comments after the marker ARE in it (a post from another
+// device while the marker is held back), but they are never new to us and never a
+// popup. So the new messages are the newest `countLimit` such rows (`countLimit` =
+// how many unread messages arrived since the last look), minus ours -- which also
+// bounds the page when no floor is known (sensitive rooms have no last message to
+// anchor on) and keeps an older, already seen message out of the judgement.
 //   floor   ids at or below it were seen before (0 = unknown)
 //   upTo    ids above it are newer than the room list we are judging (0 = no bound):
 //           they belong to the next look, not this one
 //   limit   how many rows the page was asked for, to tell a short page (the whole
 //           chat) from a full one
+//   afterId the room's read marker (0 = unknown). Rows at or below it are read and
+//           never judged; our own rows above it use up the count (the server counted
+//           them) without becoming a popup. Without it our own rows are skipped and
+//           use up nothing, so a message of someone else is never left out.
 // Silent messages and TalQ's busy marker count as unread but are never a popup.
 inline CatchUpResult catchUpMessages(const QJsonArray &chatMessages, const QString &me,
-                                     int floor, int upTo, int countLimit, int limit)
+                                     int floor, int upTo, int countLimit, int limit,
+                                     int afterId = 0)
 {
     QVector<QJsonObject> rows;
     rows.reserve(chatMessages.size());
@@ -253,22 +271,21 @@ inline CatchUpResult catchUpMessages(const QJsonArray &chatMessages, const QStri
             continue;
         if (upTo > 0 && id > upTo)
             continue;
-        if (floor > 0 && id <= floor) {
+        if ((floor > 0 && id <= floor) || (afterId > 0 && id <= afterId)) {
             reachedFloor = true;
             break;
         }
-        const QString type = m.value(QLatin1String("messageType")).toString();
-        const bool counts = (type == QLatin1String("comment") || type == QLatin1String("voice-message"))
-            && m.value(QLatin1String("systemMessage")).toString().isEmpty();
-        if (!counts)
+        if (!countsAsUnreadRow(m))
             continue;
-        if (m.value(QLatin1String("actorType")).toString() == QLatin1String("users")
-            && !me.isEmpty() && m.value(QLatin1String("actorId")).toString() == me)
+        const bool own = isOwnMessage(m, me);
+        if (own && afterId <= 0)
             continue;                        // ours: never unread to us
         if (r.inspected >= countLimit)
             break;
         ++r.inspected;
         r.highestId = std::max(r.highestId, id);
+        if (own)
+            continue;                        // counted by the server, but never a popup
         if (m.value(QLatin1String("silent")).toBool()
             || m.value(QLatin1String("referenceId")).toString() == QLatin1String("talq/busy"))
             continue;
@@ -302,13 +319,56 @@ inline CatchUpResult catchUpMessages(const QJsonArray &chatMessages, const QStri
 // `silencedTopicUnread` is how many of the room's unread messages sit in topics the user silenced
 // (silencedUnreadCount): they are left out of the chat's number as well, unless muted things are
 // counted. The server counts a room's unread without knowing the topics.
-inline int countedUnread(int roomLevel, int unread, bool countMuted, int silencedTopicUnread = 0)
+// `ownUnread` is how many of the room's unread messages are the user's OWN (ownUnreadCount): Talk
+// counts every comment after the read marker, ours included, and ours are never unread to us, so
+// they are left out of every number, muted things counted or not.
+inline int countedUnread(int roomLevel, int unread, bool countMuted, int silencedTopicUnread = 0,
+                         int ownUnread = 0)
 {
+    const int others = std::max(0, unread - std::max(0, ownUnread));
     if (countMuted)
-        return unread;
+        return others;
     if (roomLevel == Never)
         return 0;
-    return std::max(0, unread - std::max(0, silencedTopicUnread));
+    return std::max(0, others - std::max(0, silencedTopicUnread));
+}
+
+// The grey number: what of the room's unread the coloured number (`counted`, from countedUnread)
+// leaves out, the user's own messages not included. Never below 0.
+inline int mutedUnread(int unread, int ownUnread, int counted)
+{
+    return std::max(0, unread - std::max(0, ownUnread) - std::max(0, counted));
+}
+
+// How many of a room's unread messages are the user's OWN, read off the rows walked back to the
+// room's read marker `afterId`: comment rows (countsAsUnreadRow) after the marker whose actor is the
+// user (isOwnMessage). The server's room `unreadMessages` counts them (a post from another device
+// that lies after a marker held back while muted topics have unread), so the shown numbers subtract
+// them. Rows above `upTo` are newer than the room list the number came from (0 = no bound). No marker
+// known (0) counts nothing: then it cannot be told what the server counted, and a number a little
+// high is the safe side. A walk that did not reach the marker under-counts, with the same effect.
+// `ids`, when given, receives the ids counted.
+inline int ownUnreadCount(const QJsonArray &chatMessages, const QString &me, int afterId, int upTo = 0,
+                          QVector<int> *ids = nullptr)
+{
+    if (me.isEmpty() || afterId <= 0)
+        return 0;
+    int own = 0;
+    for (const QJsonValue &v : chatMessages) {
+        const QJsonObject m = v.toObject();
+        const int id = m.value(QLatin1String("id")).toInt();
+        if (id <= afterId || (upTo > 0 && id > upTo))
+            continue;
+        if (!countsAsUnreadRow(m) || !isOwnMessage(m, me))
+            continue;
+        if (ids) {
+            if (ids->contains(id))
+                continue;                    // the same row twice (overlapping pages)
+            ids->append(id);
+        }
+        ++own;
+    }
+    return own;
 }
 
 // How many of a room's UNREAD messages are in the topics `silencedTopics`, read off a page of
@@ -324,7 +384,9 @@ inline int countedUnread(int roomLevel, int unread, bool countMuted, int silence
 // `ids`, when given, receives the ids of the messages counted as silenced.
 // `afterId`: the room's read marker. Rows at or below it are read and never looked at (0 = no
 // marker known). With it the page may hold more than the unread (several pages fetched back to the
-// marker) and `unread` may be the whole unread count: only what lies after the marker is judged.
+// marker) and `unread` may be the whole unread count: only what lies after the marker is judged, and
+// our own rows after it use up the count as the server counted them (they are never silenced; the
+// numbers leave them out through ownUnreadCount).
 inline int silencedUnreadCount(const QJsonArray &chatMessages, const QString &me, int unread,
                                const QSet<int> &silencedTopics, int upTo = 0, QVector<int> *ids = nullptr,
                                int afterId = 0)
@@ -347,17 +409,16 @@ inline int silencedUnreadCount(const QJsonArray &chatMessages, const QString &me
             continue;                        // newer than the list this was asked for
         if (afterId > 0 && id <= afterId)
             break;                           // read: rows are newest first, so the rest are too
-        const QString type = m.value(QLatin1String("messageType")).toString();
-        const bool counts = (type == QLatin1String("comment") || type == QLatin1String("voice-message"))
-            && m.value(QLatin1String("systemMessage")).toString().isEmpty();
-        if (!counts)
+        if (!countsAsUnreadRow(m))
             continue;
-        if (m.value(QLatin1String("actorType")).toString() == QLatin1String("users")
-            && !me.isEmpty() && m.value(QLatin1String("actorId")).toString() == me)
+        const bool own = isOwnMessage(m, me);
+        if (own && afterId <= 0)
             continue;                        // ours: never unread to us
         if (inspected >= unread)
             break;
         ++inspected;
+        if (own)
+            continue;                        // in the server's number (after the marker), never silenced
         if (m.value(QLatin1String("isThread")).toBool()
             && silencedTopics.contains(m.value(QLatin1String("threadId")).toInt())) {
             ++silenced;

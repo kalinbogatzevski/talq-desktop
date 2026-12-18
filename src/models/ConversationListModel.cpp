@@ -270,6 +270,8 @@ void ConversationListModel::refresh()
                     info.previousUnread = prev;
                     info.lastMessageId = c.lastMessageId;
                     info.previousLastMessageId = oldLastMessageId.value(c.token, 0);
+                    info.lastMessageOwn = c.lastMessageOwn;
+                    info.lastReadMessage = c.lastReadMessage;
                     emit newUnreadMessage(info);
                 }
             }
@@ -638,6 +640,13 @@ bool ConversationListModel::shownMentionOf(const Conversation &c, bool direct) c
     return true;
 }
 
+void ConversationListModel::splitNewer(const Conversation &c, const LocalUnread &lu, int newer,
+                                       int *newerSilenced, int *newerOwn) const
+{
+    *newerSilenced = newer > 0 ? qMin(newer, silencedNewerThan(c, lu.upTo)) : 0;
+    *newerOwn = newer > 0 ? qMin(newer - *newerSilenced, ownNewerThan(c, lu.upTo)) : 0;
+}
+
 int ConversationListModel::countedUnreadOf(const Conversation &c) const
 {
     LocalUnread lu;
@@ -646,13 +655,15 @@ int ConversationListModel::countedUnreadOf(const Conversation &c) const
         // Only what is from others and not seen here (and what came after it, as counted). The
         // muted part is the silenced topics' share, as silencedUnreadOf is otherwise. What came after
         // the local figure (often while the chat was closed) is split by the silenced messages' ids;
-        // without that it all stayed in the coloured number until the chat was opened again.
-        const int newerSilenced = newer > 0 ? qMin(newer, silencedNewerThan(c, lu.upTo)) : 0;
+        // without that it all stayed in the coloured number until the chat was opened again. The
+        // user's own posts among it (written on another device) are split off the same way.
+        int newerSilenced = 0, newerOwn = 0;
+        splitNewer(c, lu, newer, &newerSilenced, &newerOwn);
         return talq::toastgate::countedUnread(c.notificationLevel, lu.unseen + lu.muted + newer,
-                                              m_countMutedChats, lu.muted + newerSilenced);
+                                              m_countMutedChats, lu.muted + newerSilenced, newerOwn);
     }
     return talq::toastgate::countedUnread(c.notificationLevel, c.unreadMessages, m_countMutedChats,
-                                          silencedUnreadOf(c));
+                                          silencedUnreadOf(c), ownUnreadOf(c));
 }
 
 int ConversationListModel::mutedUnreadOf(const Conversation &c) const
@@ -665,9 +676,15 @@ int ConversationListModel::mutedUnreadOf(const Conversation &c) const
     // while muted chats and topics are counted in the coloured number.
     const int topicMuted = m_countMutedChats ? 0
         : m_topicMutedUnread.value(c.token, m_backgroundTopicMutedUnread.value(c.token, 0));
-    if (localUnreadOf(c, &lu, &newer))
-        return qMax(qMax(0, lu.unseen + lu.muted + newer - countedUnreadOf(c)), topicMuted);
-    return qMax(qMax(0, c.unreadMessages - countedUnreadOf(c)), topicMuted);
+    // The user's own messages are in neither number.
+    if (localUnreadOf(c, &lu, &newer)) {
+        int newerSilenced = 0, newerOwn = 0;
+        splitNewer(c, lu, newer, &newerSilenced, &newerOwn);
+        return qMax(talq::toastgate::mutedUnread(lu.unseen + lu.muted + newer, newerOwn, countedUnreadOf(c)),
+                    topicMuted);
+    }
+    return qMax(talq::toastgate::mutedUnread(c.unreadMessages, ownUnreadOf(c), countedUnreadOf(c)),
+                topicMuted);
 }
 
 void ConversationListModel::setTopicMutedUnread(const QString &token, int count)
@@ -779,8 +796,7 @@ void ConversationListModel::refreshBackgroundTopicMuted()
                                 if ((type != QLatin1String("comment") && type != QLatin1String("voice-message"))
                                     || !m.value(QLatin1String("systemMessage")).toString().isEmpty())
                                     continue;
-                                if (m.value(QLatin1String("actorType")).toString() == QLatin1String("users")
-                                    && !me.isEmpty() && m.value(QLatin1String("actorId")).toString() == me)
+                                if (talq::isOwnMessage(m, me))
                                     continue;
                                 ++unread;
                             }
@@ -793,34 +809,60 @@ void ConversationListModel::refreshBackgroundTopicMuted()
     }
 }
 
-int ConversationListModel::silencedUnreadOf(const Conversation &c) const
+const ConversationListModel::SilencedUnread *ConversationListModel::walkFigureOf(const Conversation &c) const
 {
-    if (m_countMutedChats || c.unreadMessages <= 0)
-        return 0;
+    if (c.unreadMessages <= 0)
+        return nullptr;
     const auto it = m_silencedUnread.constFind(c.token);
     if (it == m_silencedUnread.constEnd())
-        return 0;
+        return nullptr;
     // Valid only for the read position it was worked out at, and only while the unread has not
     // shrunk below what it was worked out for. Anything else (the chat was read, or partly read,
     // elsewhere) and the figure is not applied: showing the full number for a moment is safe,
-    // hiding a message that is not silenced is not.
+    // hiding a message that is not silenced (or not ours) is not.
     if (it->lastRead != c.lastReadMessage || c.unreadMessages < it->forUnread)
-        return 0;
+        return nullptr;
     // The same unread count but another newest message: one was deleted and another arrived, so the
     // figure may no longer fit. (A larger unread keeps the old figure as a lower bound until the
     // next answer, which can only leave the number a little high.)
     if (c.unreadMessages == it->forUnread && c.lastMessageId != it->lastMsg)
+        return nullptr;
+    return &it.value();
+}
+
+int ConversationListModel::silencedUnreadOf(const Conversation &c) const
+{
+    if (m_countMutedChats)
         return 0;
-    return qMin(it->silenced, c.unreadMessages);
+    const SilencedUnread *w = walkFigureOf(c);
+    return w ? qMin(w->silenced, c.unreadMessages) : 0;
 }
 
 int ConversationListModel::silencedNewerThan(const Conversation &c, int afterId) const
 {
     if (silencedUnreadOf(c) <= 0)          // its validity rules
         return 0;
-    const auto it = m_silencedUnread.constFind(c.token);
+    const SilencedUnread *w = walkFigureOf(c);
     int n = 0;
-    for (int id : it->ids)
+    for (int id : w->ids)
+        if (id > afterId)
+            ++n;
+    return n;
+}
+
+int ConversationListModel::ownUnreadOf(const Conversation &c) const
+{
+    const SilencedUnread *w = walkFigureOf(c);
+    return w ? qMin(w->own, c.unreadMessages) : 0;
+}
+
+int ConversationListModel::ownNewerThan(const Conversation &c, int afterId) const
+{
+    const SilencedUnread *w = walkFigureOf(c);
+    if (!w)
+        return 0;
+    int n = 0;
+    for (int id : w->ownIds)
         if (id > afterId)
             ++n;
     return n;
@@ -926,7 +968,10 @@ void ConversationListModel::fetchUnreadWindow(const QString &token, int lastRead
 // After the list was replaced: for every chat that has a silenced topic and unread messages, make sure
 // the figure of how many of them are in silenced topics is up to date, and ask for it if not. One read
 // of the chat's newest messages (setReadMarker=0: nothing is marked read), only for a chat whose unread
-// or silenced topics changed since the last answer.
+// or silenced topics changed since the last answer. The same walk counts the user's OWN messages after
+// the marker (the server's unread includes them; they are held behind a marker kept back while silenced
+// topics have unread, here or on another device), and the shown numbers leave those out too. So every
+// room with unread is walked, once per change of its unread, marker or newest message.
 void ConversationListModel::reclassifySilenced()
 {
     constexpr qint64 kReverifyMs = 3 * 60 * 1000;   // how long a figure above 0 is believed unasked
@@ -936,14 +981,20 @@ void ConversationListModel::reclassifySilenced()
         QSet<int> topics;
         if (!m_countMutedChats && c.unreadMessages > 0 && c.notificationLevel != 3)
             topics = silencedTopicsFor(c.token);
-        if (topics.isEmpty()) {
+        const auto have = m_silencedUnread.constFind(c.token);
+        // The user's own posts may lie after the marker (written on another device while the
+        // marker was held back, or before someone else answered), and the server counts them as
+        // unread. Every room with unread is walked once per change of its unread, marker or newest
+        // message, whatever its level or the "count muted" setting (own posts count nowhere): a
+        // small page per new message, against an own post showing in the coloured number.
+        const bool ownWatch = c.unreadMessages > 0;
+        if (topics.isEmpty() && !ownWatch) {
             // Nothing to leave out here (or nothing unread): forget the old figure.
             if (m_silencedUnread.remove(c.token) > 0)
                 dropped = true;
             continue;
         }
         const QString key = talq::topiclevels::topicsKey(topics);
-        const auto have = m_silencedUnread.constFind(c.token);
         if (have != m_silencedUnread.constEnd() && have->forUnread == c.unreadMessages
             && have->lastRead == c.lastReadMessage && have->lastMsg == c.lastMessageId
             && have->topicsKey == key
@@ -976,9 +1027,14 @@ void ConversationListModel::reclassifySilenced()
                     return i >= 0 && guard->m_conversations[i].unreadMessages > 0
                            && guard->m_conversations[i].lastReadMessage == lastRead;
                 };
+                // The user's own messages after the marker (another device's posts while the marker is
+                // held back): the server's unread counts them, the shown numbers leave them out.
+                QVector<int> ownIds;
+                const int own = talq::toastgate::ownUnreadCount(page, me, lastRead, lastMsg, &ownIds);
                 // `keyIds` is the silenced set the figure is keyed by (what the next refresh compares).
-                auto apply = [guard, token, unread, lastRead, lastMsg](const QSet<int> &keyIds, int silenced,
-                                                                       const QVector<int> &ids) {
+                auto apply = [guard, token, unread, lastRead, lastMsg, own, ownIds](const QSet<int> &keyIds,
+                                                                                    int silenced,
+                                                                                    const QVector<int> &ids) {
                     SilencedUnread su;
                     su.forUnread = unread;
                     su.lastRead = lastRead;
@@ -986,6 +1042,8 @@ void ConversationListModel::reclassifySilenced()
                     su.topicsKey = talq::topiclevels::topicsKey(keyIds);
                     su.silenced = silenced;
                     su.ids = ids;
+                    su.own = own;
+                    su.ownIds = ownIds;
                     su.verifiedAtMs = QDateTime::currentMSecsSinceEpoch();
                     guard->m_silencedUnread.insert(token, su);
                     const int i = guard->indexOfToken(token);

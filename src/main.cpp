@@ -12,6 +12,7 @@
 #include <QStandardPaths>
 #include <QSettings>
 #include "core/Version.h"
+#include "ui/SplashArt.h"
 #include "core/GeoLocation.h"
 #include "ui/InterfaceZoom.h"
 #include <QTimer>
@@ -895,53 +896,8 @@ int main(int argc, char *argv[])
         // Create a dark splash canvas, drawn at the screen's pixel ratio so the
         // picture and the text stay sharp on a high-DPI display.
         const qreal splashDpr = qMax(1.0, app.primaryScreen() ? app.primaryScreen()->devicePixelRatio() : 1.0);
-        QPixmap splashCanvas(QSize(380, 280) * splashDpr);
-        splashCanvas.setDevicePixelRatio(splashDpr);
-        splashCanvas.fill(QColor("#121210"));
-        QPainter p(&splashCanvas);
-        p.setRenderHint(QPainter::SmoothPixmapTransform);
-        p.setRenderHint(QPainter::Antialiasing);
-
-        // The release line's own background, when it has one (one picture per
-        // codename, Kalin 2026-12-11): ":/splash/<codename, lower case, spaces as
-        // dashes>.jpg". It keeps its centre dark for the logo and the name.
-        {
-            const QString slug = QString::fromLatin1(talq::codename()).toLower()
-                                     .replace(QLatin1Char(' '), QLatin1Char('-'));
-            const QPixmap bg(QStringLiteral(":/splash/%1.jpg").arg(slug));
-            if (!bg.isNull()) {
-                p.drawPixmap(QRectF(0, 0, 380, 280), bg, QRectF(bg.rect()));
-                // A soft dark wash behind the logo and the text, whatever the
-                // picture puts there: a bright part of it must not wash the name,
-                // the version or "Connecting..." out.
-                QRadialGradient wash(QPointF(190, 165), 175);
-                wash.setColorAt(0.0, QColor(0x12, 0x12, 0x10, 200));
-                wash.setColorAt(0.55, QColor(0x12, 0x12, 0x10, 150));
-                wash.setColorAt(1.0, QColor(0x12, 0x12, 0x10, 0));
-                p.fillRect(QRectF(0, 0, 380, 280), wash);
-            }
-        }
-
-        // Draw logo centered
-        QPixmap logo = logoPix.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        p.drawPixmap((380 - logo.width()) / 2, 60, logo);
-
-        // App name
-        QFont nameFont;
-        nameFont.setPixelSize(24);
-        nameFont.setWeight(QFont::DemiBold);
-        p.setFont(nameFont);
-        p.setPen(QColor("#e4e0da"));
-        p.drawText(QRect(0, 170, 380, 30), Qt::AlignCenter, talq::appDisplayName());
-
-        // Version
-        QFont verFont;
-        verFont.setPixelSize(12);
-        p.setFont(verFont);
-        p.setPen(QColor("#8a8680"));
-        p.drawText(QRect(0, 200, 380, 20), Qt::AlignCenter, "v" + app.applicationVersion());
+        QPixmap splashCanvas = talq::splashArt(logoPix, "v" + app.applicationVersion(), splashDpr);
         // Under the version: the moving waveform AnimatedSplash draws (no text).
-        p.end();
 
         static AnimatedSplash splash(splashCanvas);
         splash.show();
@@ -1382,7 +1338,11 @@ int main(int argc, char *argv[])
                     callManager.onPeerBusy(messages.data(idx, MessageListModel::ActorNameRole).toString());
                 continue;
             }
-            if (messages.data(idx, MessageListModel::ActorIdRole).toString() == me) continue;
+            // Ours (this device or another one of the account): never a popup or a sound. Judged by
+            // actor type and id, so a guest or a bot with the same id is still someone else.
+            if (talq::isOwnActor(messages.data(idx, MessageListModel::ActorTypeRole).toString(),
+                                 messages.data(idx, MessageListModel::ActorIdRole).toString(), me))
+                continue;
             // Honor the sender's "Send silently" choice — same wire flag the
             // web client checks. Without this, a scheduled-silent or right-click
             // silent message would still pop a desktop toast on the recipient.
@@ -1454,10 +1414,20 @@ int main(int argc, char *argv[])
                                                           info.messageParameters, me);
 
         const int newUnread = info.unreadMessages - info.previousUnread;
-        if (!talq::toastgate::needsCatchUp(info.notificationLevel, info.sensitive,
-                                           cheap.gate.mentionsMe,
-                                           info.unreadMention && !info.newUnreadMention,
-                                           newUnread, info.threadId)) {
+        // The room list's last message is the user's own, written on another device (Talk counts it
+        // as unread while the read marker is held behind it). It is never a popup: with nothing else
+        // new there is nothing to say, and otherwise only the chat's real messages can tell what
+        // else arrived. A chat on Never would judge the last message alone, so it stays quiet too.
+        if (info.lastMessageOwn
+            && (newUnread <= 1 || info.notificationLevel == talq::toastgate::Never)) {
+            qInfo() << "NotificationManager: chat popup skipped -- the new message is our own";
+            return;
+        }
+        if (!info.lastMessageOwn
+            && !talq::toastgate::needsCatchUp(info.notificationLevel, info.sensitive,
+                                              cheap.gate.mentionsMe,
+                                              info.unreadMention && !info.newUnreadMention,
+                                              newUnread, info.threadId)) {
             raiseChatToast(QVector<ToastItem>{cheap}, true, token, info.notificationLevel, info.type);
             return;
         }
@@ -1488,8 +1458,10 @@ int main(int argc, char *argv[])
             QVector<ToastItem> items;
             bool useCheap = !ok;
             if (ok) {
+                // The read marker bounds the look: what is at or below it is read, and our own
+                // messages after it (in the server's count) use up the count without a popup.
                 const talq::toastgate::CatchUpResult r = talq::toastgate::catchUpMessages(
-                    page, me, floor, info.lastMessageId, wanted, limit);
+                    page, me, floor, info.lastMessageId, wanted, limit, info.lastReadMessage);
                 if (r.highestId > 0)
                     catchUpSeen->insert(token, qMax(catchUpSeen->value(token, 0), r.highestId));
                 for (const talq::toastgate::CatchUpMessage &m : r.messages) {
@@ -1505,8 +1477,10 @@ int main(int argc, char *argv[])
                     useCheap = true;
                 }
             }
-            if (useCheap)
-                items.prepend(cheap);       // the newest message, as the room list saw it
+            // The newest message, as the room list saw it -- never when it is our own: then only
+            // what the read found is shown, and a failed read shows nothing (the number still does).
+            if (useCheap && !info.lastMessageOwn)
+                items.prepend(cheap);
             if (items.isEmpty()) {
                 qInfo() << "NotificationManager: chat popup skipped -- nothing new worth a popup";
                 return;

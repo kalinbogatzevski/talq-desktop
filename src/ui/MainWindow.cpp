@@ -5,6 +5,7 @@
 #include "CallWindow.h"
 #include "SettingsDialog.h"
 #include "CodenameBlurb.h"
+#include "CodenameAboutDialog.h"
 #include "core/Version.h"
 #include "LoginWidget.h"
 #include "ComposerWidget.h"
@@ -4827,12 +4828,22 @@ void MainWindow::buildWelcomeContent()
     // you" signal). Hidden when no codename is set for the release.
     const QString verName = QString::fromLatin1(talq::codename());
     if (!verName.isEmpty()) {
-        auto *codename = new QLabel(QStringLiteral("✦ ") + verName.toUpper(), root);
-        codename->setToolTip(codenameBlurb(verName));   // the real story, not a generic label
+        // A button that looks like the pill: it opens "About this release" (the splash, the
+        // codename's story, the credits and the project's links).
+        auto *codename = new QPushButton(QStringLiteral("✦ ") + verName.toUpper(), root);
+        codename->setToolTip(tr("About this release: the story behind \"%1\"").arg(verName));
+        codename->setAccessibleName(tr("About this release, codename %1").arg(verName));
+        codename->setCursor(Qt::PointingHandCursor);
+        codename->setFocusPolicy(Qt::TabFocus);
         codename->setStyleSheet(QString(
-            "color:%1;font-family:%2;font-size:10px;font-weight:bold;"
-            "letter-spacing:1px;border:1px solid %1;border-radius:6px;padding:4px 8px;")
-            .arg(wcss(wt.amber), wmono));
+            "QPushButton{color:%1;background:transparent;font-family:%2;font-size:10px;font-weight:bold;"
+            "letter-spacing:1px;border:1px solid %1;border-radius:6px;padding:4px 8px;}"
+            "QPushButton:hover{background:%3;}")
+            .arg(wcss(wt.amber), wmono, QStringLiteral("rgba(%1,%2,%3,0.15)").arg(wt.amber.red()).arg(wt.amber.green()).arg(wt.amber.blue())));
+        connect(codename, &QPushButton::clicked, this, [this]() {
+            auto *about = new CodenameAboutDialog(PainterTheme(m_themeId, m_fontScale), this);
+            about->show();
+        });
         cmdBar->addWidget(codename);
     }
     cmdBar->addStretch();

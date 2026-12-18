@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.7.10 "Koleda" — BETA (2026-12-18)
+
+### New
+* **About this release.** Click the codename on the home screen to open it: the splash with snow falling, the story
+  behind the codename, and links to the source, what's new, the credits, the licence and the ISPCQ Universe.
+* **A Christmas splash.** TalQ's world from the ISPCQ Universe, its towers and message ribbons, on a snowy Christmas
+  night with the carol singers on their way.
+
+### Fixed
+* **Your own messages never count as unread and never notify you,** also those you wrote on another device: no
+  coloured or grey number, no badge, no popup and no sound for them.
+
 ## v1.7.9 "Koleda" — BETA (2026-12-18)
 
 ### New

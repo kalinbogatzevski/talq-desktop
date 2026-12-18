@@ -128,6 +128,13 @@ Conversation Conversation::fromJson(const QJsonObject &json)
         const bool own = !roomActorId.isEmpty()
             && lastMsg["actorId"].toString() == roomActorId
             && lastMsg["actorType"].toString() == json["actorType"].toString();
+        // Only an own COMMENT (what Talk's unread counts): an own system row (a call the user
+        // started on another device) is never in the unread, so it must not stand for the new
+        // message of someone else that arrived just before it.
+        const QString lastType = lastMsg["messageType"].toString();
+        c.lastMessageOwn = own
+            && (lastType == QLatin1String("comment") || lastType == QLatin1String("voice-message"))
+            && lastMsg["systemMessage"].toString().isEmpty();
         c.lastMessageReadable = talq::lastEntryIsReadable(
             lastMsg["messageType"].toString().toStdString(),
             lastMsg["systemMessage"].toString().toStdString(), own);

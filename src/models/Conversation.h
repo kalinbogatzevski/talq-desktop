@@ -59,6 +59,10 @@ public:
     // comment, or our own message. TRUE when unknown (no lastMessage), which
     // never lets the read marker skip anything.
     bool lastMessageReadable = true;
+    // The last entry is a comment written by this user (the room's own actorType and actorId), on
+    // this device or another one: it is never a popup. False for a system row of theirs and when
+    // unknown (no lastMessage).
+    bool lastMessageOwn = false;
     qint64 lastActivity = 0;
     int lastReadMessage = 0;
     int participantType = 0;

@@ -1,6 +1,7 @@
 #include "ChatPainter.h"
 #include "core/AudioPlayer.h"
 #include "core/MarkdownHtml.h"
+#include "core/OwnMessage.h"
 #include "LayoutEngine.h"
 #include "models/MessageListModel.h"
 #include <QPainter>
@@ -1590,6 +1591,11 @@ void ChatPainter::rebuildAllLayouts()
             // call event. If the only new rows are system events, no divider
             // shows at all (firstUnreadLayoutIdx stays -1).
             if (m_model->data(mi, MessageListModel::IsSystemRole).toBool())
+                continue;
+            // Nor above the user's own message (one written on another device can lie past the
+            // read marker): it is never "new" to them. Only own rows new: no divider.
+            if (talq::isOwnActor(m_model->data(mi, MessageListModel::ActorTypeRole).toString(),
+                                 m_model->data(mi, MessageListModel::ActorIdRole).toString(), m_myUserId))
                 continue;
             firstUnreadLayoutIdx = i;
             break;

@@ -35,6 +35,10 @@ struct NewUnreadInfo {
     int previousUnread = 0;
     int lastMessageId = 0;
     int previousLastMessageId = 0;    // the newest message of this room seen before (0 = unknown)
+    // The last message is the user's own (Conversation::lastMessageOwn), written on another device:
+    // the room list's text is then never a popup. The server's unread counts it all the same.
+    bool lastMessageOwn = false;
+    int lastReadMessage = 0;          // the room's read marker (0 = unknown)
 };
 Q_DECLARE_METATYPE(NewUnreadInfo)
 
@@ -320,8 +324,12 @@ private:
     // server last confirmed the silenced topics; a figure above 0 is only believed for a few minutes
     // (a topic may be switched back on from another device at any time) and then asked again.
     // `ids`: the silenced messages themselves, so messages newer than a local figure can be split too.
+    // `own` / `ownIds`: the user's OWN messages after the marker, found by the same walk (Talk's unread
+    // counts them; core/ToastGatePolicy.h ownUnreadCount). Same validity rules as `silenced`, but
+    // applied whether or not muted things are counted: an own message is never unread.
     struct SilencedUnread { int forUnread = 0; int lastRead = 0; int lastMsg = 0; QString topicsKey;
-                            int silenced = 0; qint64 verifiedAtMs = 0; QVector<int> ids; };
+                            int silenced = 0; qint64 verifiedAtMs = 0; QVector<int> ids;
+                            int own = 0; QVector<int> ownIds; };
     QHash<QString, SilencedUnread> m_silencedUnread;
     // Per-topic seen points can leave unread topics after the room's unread reaches zero.
     QHash<QString, int> m_topicMutedUnread;
@@ -340,9 +348,15 @@ private:
     talq::debuglog::HideRule m_debugRoomRule;
     QSet<QString> m_hiddenTokens;   // what the last refresh held back (setDebugRoomRule)
     int m_silencedGen = 0;          // bumped on an account change: older answers are dropped
+    // The walk's figures for `c` when they still apply (its validity rules), else null.
+    const SilencedUnread *walkFigureOf(const Conversation &c) const;
     int silencedUnreadOf(const Conversation &c) const;
     // Of those, how many are newer than `afterId` (0 while the figure does not apply).
     int silencedNewerThan(const Conversation &c, int afterId) const;
+    // The user's own messages among the room's unread (0 while no figure applies), and how many of
+    // them are newer than `afterId`.
+    int ownUnreadOf(const Conversation &c) const;
+    int ownNewerThan(const Conversation &c, int afterId) const;
     void reclassifySilenced();
     // Every message of room `token` after its read marker `lastRead`, newest pages first, for
     // reclassifySilenced: one page of the newest, then 200 at a time further back until a page
@@ -358,6 +372,9 @@ private:
     // The local figures of `c` when they still hold, and in `newer` what the server counts after
     // them; false when the server's number is to be shown.
     bool localUnreadOf(const Conversation &c, LocalUnread *out, int *newer) const;
+    // Of `newer` (localUnreadOf), the silenced share and the user's own share, never more than it.
+    void splitNewer(const Conversation &c, const LocalUnread &lu, int newer,
+                    int *newerSilenced, int *newerOwn) const;
     // The room's unread-mention flag as shown: off when every message that could carry it was seen
     // here (setLocalUnread).
     bool shownMentionOf(const Conversation &c, bool direct) const;
