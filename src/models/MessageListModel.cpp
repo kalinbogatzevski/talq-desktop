@@ -1879,7 +1879,7 @@ Message MessageListModel::tempMessageFor(const OutboxEntry &e) const
     m.id = e.tempId;
     m.token = e.token;
     m.actorType = "users";
-    m.actorId = m_api->user();
+    m.actorId = m_api->davUser();   // as the server will write it: the uid, not the login name (#233)
     m.actorDisplayName = "";
     // #26 — auto-prepended @<bot> visible in own bubble.
     //
@@ -5181,7 +5181,7 @@ void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
     Conversation room;
     const bool haveRoom = m_conversations && m_conversations->conversationForToken(run.token, &room);
     // Ours: the room's own actor is this user, as the room list judges it (Conversation.cpp).
-    const QString me = (haveRoom && !room.actorId.isEmpty()) ? room.actorId : m_api->user();
+    const QString me = (haveRoom && !room.actorId.isEmpty()) ? room.actorId : m_api->davUser();
     std::vector<talq::ReadEntry> after;
     after.reserve(size_t(page.size()));
     for (const QJsonValue &v : page) {

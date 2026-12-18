@@ -779,7 +779,7 @@ void ThreadListModel::fetchThreads()
                     info.lastIsOwn = last.value(QStringLiteral("actorType")).toString()
                                          == QLatin1String("users")
                                      && last.value(QStringLiteral("actorId")).toString()
-                                         == m_api->user();
+                                         == m_api->davUser();   // the uid, not the login name (#233)
                     m_serverThreads.insert(id, info);
                 }
                 // The server's word on the topics it listed wins; a topic it did not list (it only
@@ -853,7 +853,7 @@ void ThreadListModel::scanThreadsFromMessages()
             bool fromServerOnly = false;
             bool serverLastIsOwn = false;
         };
-        const QString me = m_api->user();
+        const QString me = m_api->davUser();   // the uid, not the login name (#233)
         QHash<int, ThreadAccumulator> threadMap;
         int scanNewestId = 0;
         // The oldest message the window holds: a read floor at or above it means everything unread

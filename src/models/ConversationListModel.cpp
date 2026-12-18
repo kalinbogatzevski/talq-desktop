@@ -778,7 +778,7 @@ void ConversationListModel::refreshBackgroundTopicMuted()
                             // A topic never seen on this device counts from the room's read marker,
                             // as the topic strip seeds it when the room is first opened here.
                             const int roomRead = guard->m_conversations[row].lastReadMessage;
-                            const QString me = guard->m_selfUserId.isEmpty() ? guard->m_api->user()
+                            const QString me = guard->m_selfUserId.isEmpty() ? guard->m_api->davUser()
                                                                               : guard->m_selfUserId;
                             int unread = 0;
                             for (const QJsonValue &v : page) {
@@ -1018,7 +1018,7 @@ void ConversationListModel::reclassifySilenced()
             [guard, token, unread, lastRead, lastMsg, gen, topics, wanted](bool ok, const QJsonArray &page, int) {
                 if (!guard || guard->m_silencedGen != gen) return;   // gone, or another account since
                 if (!ok) { guard->m_silencedInFlight.remove(token); return; }   // retried on the next refresh
-                const QString me = guard->m_selfUserId.isEmpty() ? guard->m_api->user()
+                const QString me = guard->m_selfUserId.isEmpty() ? guard->m_api->davUser()
                                                                   : guard->m_selfUserId;
                 // The answer is applied only if the chat is still the way it was asked about: it may
                 // have been read (here or elsewhere) while the request was out.

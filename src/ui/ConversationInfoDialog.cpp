@@ -790,7 +790,7 @@ void ConversationInfoDialog::populateParticipants(const QVector<RoomParticipant>
 {
     m_memberCount->setText(tr("MEMBERS · %1").arg(items.size()));
     for (const RoomParticipant &p : items) {
-        const bool isMe = (p.userId == m_api->user() && !p.userId.isEmpty());
+        const bool isMe = (p.userId == m_api->davUser() && !p.userId.isEmpty());
         const QString name = p.displayName.isEmpty() ? p.userId : p.displayName;
         const QString id   = p.userId.isEmpty() ? tr("(guest)") : p.userId;
         const QString role = roleLabel(p.participantType);
@@ -923,7 +923,7 @@ void ConversationInfoDialog::onRemoveMember(QListWidgetItem *item)
     const qint64  attendeeId = item->data(kAttendeeIdRole).toLongLong();
     const int     type       = item->data(kParticipantTypeRole).toInt();
     if (attendeeId == 0) return;
-    const bool isMe = (actorId == m_api->user() && !actorId.isEmpty());
+    const bool isMe = (actorId == m_api->davUser() && !actorId.isEmpty());
     const QString displayName =
         item->text().section(QLatin1Char(' '), 2, 2, QString::SectionSkipEmpty);
 

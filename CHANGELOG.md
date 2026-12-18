@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.12 "Koleda" — BETA (2026-12-18)
+
+### Fixed
+* **If you sign in with your email address, TalQ now always knows which messages are yours:** in topic numbers, in
+  the members list, while a message is being sent, and when your own messages are left out of the unread numbers.
+
 ## v1.7.11 "Koleda" — BETA (2026-12-18)
 
 ### Changed
