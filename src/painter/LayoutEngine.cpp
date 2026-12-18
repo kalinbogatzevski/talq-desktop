@@ -205,13 +205,16 @@ MessageLayout LayoutEngine::computeLayout(
     y += ml.isGrouped ? PainterTheme::messageSpacingGrouped
                       : PainterTheme::messageSpacingNormal;
 
-    // Skip empty messages — prevents empty gaps
+    // Skip empty messages — prevents empty gaps. A poll has no text of its own
+    // (its question is drawn in the poll card), so it must never count as empty:
+    // until 1.7.6 every poll was laid out at height 0 and never shown.
     {
         QString strippedBody = ml.bodyHtml;
         strippedBody.remove(s_htmlTagRe);
         strippedBody = strippedBody.trimmed();
         bool hasRealFile = ml.hasFile && !ml.fileName.isEmpty();
-        if (strippedBody.isEmpty() && !hasRealFile && ml.replyToText.isEmpty()) {
+        if (strippedBody.isEmpty() && !hasRealFile && ml.pollId <= 0
+            && ml.replyToText.isEmpty()) {
             ml.totalHeight = ml.showDateSep ? (y - startY) : 0;
             return ml;
         }
@@ -298,7 +301,10 @@ MessageLayout LayoutEngine::computeLayout(
     // selected and copied like the text. Only the document gets it: ml.bodyHtml
     // stays the message's own (the menu's Copy, Reply and Forward read it). A div,
     // not a <p>, which Qt gives 12 px margins above and below. Server text: escaped.
-    QString docHtml = dropFileNameLine ? QString() : ml.bodyHtml;
+    // A poll's text is only the emptied {object} placeholder: the card carries the
+    // question, so the body adds no blank line under it.
+    const bool pollOnly = ml.pollId > 0 && QString(ml.bodyHtml).remove(s_htmlTagRe).trimmed().isEmpty();
+    QString docHtml = (dropFileNameLine || pollOnly) ? QString() : ml.bodyHtml;
     if (transcript.showText)
         docHtml += QStringLiteral("<div class='transcript'>")
             + transcript.text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))
@@ -333,6 +339,11 @@ MessageLayout LayoutEngine::computeLayout(
     // two-word message under a link must not squeeze the card into a sliver.
     if (!linkCards.isEmpty())
         neededW = qMax(neededW, qMin(maxContentW, talq::linkpreview::kCardMinWidth));
+
+    // The poll card's question and its "click to vote" line need a readable width;
+    // a poll has no text of its own to widen the bubble.
+    if (ml.pollId > 0)
+        neededW = qMax(neededW, qMin(maxContentW, kPollCardMinWidth));
 
     qreal contentW = qBound(80.0, neededW + 2, maxContentW);
 

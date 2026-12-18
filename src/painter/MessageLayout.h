@@ -47,6 +47,8 @@ struct LinkCardSlot {
 // it. Kept as close as possible to the Android card (272 dp, well padding 7 dp):
 // the two apps' voice messages are meant to look the same.
 constexpr qreal kVoiceCardWidth = 300.0;
+// The narrowest a poll card gets (its question and the "click to vote" line).
+constexpr qreal kPollCardMinWidth = 300.0;
 constexpr qreal kTranscriptWellPadX = 8.0;
 
 struct MessageLayout

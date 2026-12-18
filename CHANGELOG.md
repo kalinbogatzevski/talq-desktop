@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.6 "Koleda" — BETA (2026-12-18)
+
+### Fixed
+* **Polls show in the chat again.** A poll, whether made in TalQ or elsewhere, now appears as its card with the
+  question; click it to vote or see the results. Until now a poll took no room in the chat and could not be seen.
+
 ## v1.7.5 "Koleda" — BETA (2026-12-18)
 
 ### Fixed
