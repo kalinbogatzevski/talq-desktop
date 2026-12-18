@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.8 "Koleda" — BETA (2026-12-18)
+
+### Fixed
+* **A last message with an emoji is no longer cut short in the conversation list.** When the line was too long, all
+  the text after an emoji disappeared (a poll read just "📊…"); now the text is shortened to fit instead.
+
 ## v1.7.7 "Koleda" — BETA (2026-12-18)
 
 ### Fixed

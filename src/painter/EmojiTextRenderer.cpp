@@ -58,12 +58,22 @@ void elide(QVector<Run> &runs, qreal maxWidth, const QFontMetricsF &fm)
     const QString ell = QStringLiteral("…");
     const qreal ellW = fm.horizontalAdvance(ell);
 
-    // Drop whole trailing runs while even prefix + ellipsis can't fit. Track a
-    // running total instead of recomputing totalWidth() each step.
+    // Drop a trailing run only when the runs BEFORE it cannot fit with the
+    // ellipsis; a text run that merely overflows is cut inside below. (This
+    // dropped every run that overflowed, so "Ann: 📊 <long question>" lost the
+    // whole question and read "Ann: 📊…".) An emoji cannot be cut, so one that
+    // does not fit with the ellipsis goes as a whole. Track a running total
+    // instead of recomputing totalWidth() each step.
     qreal total = totalWidth(runs);
-    while (runs.size() > 1 && total + ellW > maxWidth) {
-        total -= runs.last().width;
-        runs.removeLast();
+    while (runs.size() > 1) {
+        const Run &tail = runs.last();
+        const qreal before = total - tail.width;
+        if (before + ellW > maxWidth || (tail.isEmoji && total + ellW > maxWidth)) {
+            total = before;
+            runs.removeLast();
+            continue;
+        }
+        break;
     }
     if (runs.isEmpty()) { runs.append({false, ell, ellW}); return; }
 
