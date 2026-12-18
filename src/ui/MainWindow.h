@@ -213,6 +213,7 @@ private:
     void openStatusPopover();
     void refreshStatusIndicator();
     void buildSearchBar(QWidget *chatCol);
+    void connectPollActions();   // the composer's poll buttons; needs m_composer
     void runSearchQuery();
     void scheduleReminder(int messageId, const QDateTime &when);
     QDateTime askReminderTime();

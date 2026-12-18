@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.5 "Koleda" — BETA (2026-12-18)
+
+### Fixed
+* **Creating a poll works again.** The poll button beside the message box, and New poll and Poll drafts in the
+  attachment menu, did nothing when clicked.
+
 ## v1.7.4 "Koleda" — BETA (2026-12-18)
 
 ### New

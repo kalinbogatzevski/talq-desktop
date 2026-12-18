@@ -2267,6 +2267,8 @@ void MainWindow::buildChatPage()
         if (m_messages) m_messages->markAsRead();
     });
 
+    connectPollActions();
+
     // Drag-and-drop files onto chat → show confirmation in composer
     connect(m_chatPainter, &ChatPainter::filesDropped, m_composer, &ComposerWidget::showPendingFiles);
 
@@ -3515,68 +3517,10 @@ void MainWindow::buildChatPage()
     m_stack->addWidget(m_chatPage);
 }
 
-void MainWindow::buildSearchBar(QWidget *chatCol)
+void MainWindow::connectPollActions()
 {
-    m_searchBar = new QWidget(chatCol);
-    m_searchBar->hide();
-    auto *lay = new QHBoxLayout(m_searchBar);
-    lay->setContentsMargins(8, 4, 8, 4);
-    m_searchInput = new QLineEdit(m_searchBar);
-    m_searchInput->setPlaceholderText(tr("Search in this conversation\u2026"));
-    lay->addWidget(m_searchInput, 1);
-    auto *closeBtn = new QPushButton("\u2715", m_searchBar);
-    closeBtn->setFixedSize(28, 28);
-    closeBtn->setFlat(true);
-    connect(closeBtn, &QPushButton::clicked, this, [this]() {
-        m_searchBar->hide();
-        if (m_searchResults) m_searchResults->hide();
-    });
-    lay->addWidget(closeBtn);
-
-    auto *v = qobject_cast<QVBoxLayout*>(chatCol->layout());
-    if (v) v->insertWidget(0, m_searchBar);
-
-    m_searchDebounce = new QTimer(this);
-    m_searchDebounce->setSingleShot(true);
-    m_searchDebounce->setInterval(300);
-    connect(m_searchDebounce, &QTimer::timeout, this, &MainWindow::runSearchQuery);
-    connect(m_searchInput, &QLineEdit::textChanged, this, [this](const QString &) {
-        m_searchDebounce->start();
-    });
-
-    m_searchResults = new QListWidget(this);
-    m_searchResults->setWindowFlags(Qt::Popup);
-    m_searchResults->installEventFilter(this);   // typing goes back to the field (eventFilter)
-    // Themed in restyleChrome() (called once during construction and again on
-    // every theme switch) so Ctrl+D doesn't leave this popup on the old theme.
-
-    connect(m_searchResults, &QListWidget::itemActivated, this, [this](QListWidgetItem *it) {
-        int msgId = it->data(Qt::UserRole).toInt();
-        if (msgId <= 0) return;
-        m_searchResults->hide();
-        m_topicPullToken.clear();   // the jump names the place (#182)
-        // A cross-conversation hit carries its own room token. Open that room
-        // first, then jump -- otherwise the id means nothing in the room the
-        // user happens to be looking at.
-        const QString hitToken = it->data(Qt::UserRole + 1).toString();
-        if (!hitToken.isEmpty() && m_messages
-            && hitToken != m_messages->conversationToken()) {
-            openConversation(hitToken);
-            // Give the room switch a beat to load before chasing the message;
-            // loadHistoryUntil resolves it from there (one request now that the
-            // context endpoint is used, so this is a short hop, not a page walk).
-            QTimer::singleShot(500, this, [this, msgId]() { jumpToMessage(msgId); });
-            return;
-        }
-        jumpToMessage(msgId);
-    });
-
-    connect(m_header, &HeaderPainter::searchRequested, this, [this]() {
-        m_searchBar->show();
-        m_searchInput->setFocus();
-        m_searchInput->selectAll();
-    });
-
+    // Wired after the composer exists: these lived in buildSearchBar(), which runs before the
+    // composer is made, so both connects got a null sender and "Create a poll" did nothing.
     connect(m_composer, &ComposerWidget::createPollRequested, this, [this]() {
         if (!m_messages || m_messages->conversationToken().isEmpty()) return;
         const QString token = m_messages->conversationToken();
@@ -3658,6 +3602,69 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
                 m_messages->refresh();
         });
         dlg->show();
+    });
+}
+
+void MainWindow::buildSearchBar(QWidget *chatCol)
+{
+    m_searchBar = new QWidget(chatCol);
+    m_searchBar->hide();
+    auto *lay = new QHBoxLayout(m_searchBar);
+    lay->setContentsMargins(8, 4, 8, 4);
+    m_searchInput = new QLineEdit(m_searchBar);
+    m_searchInput->setPlaceholderText(tr("Search in this conversation\u2026"));
+    lay->addWidget(m_searchInput, 1);
+    auto *closeBtn = new QPushButton("\u2715", m_searchBar);
+    closeBtn->setFixedSize(28, 28);
+    closeBtn->setFlat(true);
+    connect(closeBtn, &QPushButton::clicked, this, [this]() {
+        m_searchBar->hide();
+        if (m_searchResults) m_searchResults->hide();
+    });
+    lay->addWidget(closeBtn);
+
+    auto *v = qobject_cast<QVBoxLayout*>(chatCol->layout());
+    if (v) v->insertWidget(0, m_searchBar);
+
+    m_searchDebounce = new QTimer(this);
+    m_searchDebounce->setSingleShot(true);
+    m_searchDebounce->setInterval(300);
+    connect(m_searchDebounce, &QTimer::timeout, this, &MainWindow::runSearchQuery);
+    connect(m_searchInput, &QLineEdit::textChanged, this, [this](const QString &) {
+        m_searchDebounce->start();
+    });
+
+    m_searchResults = new QListWidget(this);
+    m_searchResults->setWindowFlags(Qt::Popup);
+    m_searchResults->installEventFilter(this);   // typing goes back to the field (eventFilter)
+    // Themed in restyleChrome() (called once during construction and again on
+    // every theme switch) so Ctrl+D doesn't leave this popup on the old theme.
+
+    connect(m_searchResults, &QListWidget::itemActivated, this, [this](QListWidgetItem *it) {
+        int msgId = it->data(Qt::UserRole).toInt();
+        if (msgId <= 0) return;
+        m_searchResults->hide();
+        m_topicPullToken.clear();   // the jump names the place (#182)
+        // A cross-conversation hit carries its own room token. Open that room
+        // first, then jump -- otherwise the id means nothing in the room the
+        // user happens to be looking at.
+        const QString hitToken = it->data(Qt::UserRole + 1).toString();
+        if (!hitToken.isEmpty() && m_messages
+            && hitToken != m_messages->conversationToken()) {
+            openConversation(hitToken);
+            // Give the room switch a beat to load before chasing the message;
+            // loadHistoryUntil resolves it from there (one request now that the
+            // context endpoint is used, so this is a short hop, not a page walk).
+            QTimer::singleShot(500, this, [this, msgId]() { jumpToMessage(msgId); });
+            return;
+        }
+        jumpToMessage(msgId);
+    });
+
+    connect(m_header, &HeaderPainter::searchRequested, this, [this]() {
+        m_searchBar->show();
+        m_searchInput->setFocus();
+        m_searchInput->selectAll();
     });
 
     connect(m_header, &HeaderPainter::remindersRequested,
