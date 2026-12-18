@@ -1,5 +1,47 @@
 # Changelog
 
+## v1.8.0 "Koleda" — STABLE (2026-12-18)
+
+The Christmas release. It brings the 1.7.x line to everyone: raised hands and better polls, topics you read once and
+not on every device, unread numbers that add up, and a screen that stays on during calls.
+
+Everyone on 1.6.1 gets all of the below. If you ran the 1.7.12 beta, you have all of it already.
+
+### New
+* **Raise your hand in a call**: press the hand button or R. Everyone sees a round amber badge with a hand on your
+  picture until you lower it, and a notice at the top says who raised a hand.
+* **Polls show their results as bars**, with the number of votes and the percentage for each answer, and long answers
+  are shown in full. A poll button now sits beside the emoji button.
+* **Topics you read on one device count as read on your others.** Where the server offers it, TalQ shares how far you
+  have read in each topic between your devices.
+* **Close TalQ to the tray.** Settings > General > "When closing the window" offers three choices for the X button:
+  minimize to the taskbar (as before), minimize to the tray, or quit. Thanks to Christian-Mohr-D for the request and
+  the careful proposal (#3).
+* **About this release.** Click the codename on the home screen to open it: the splash with snow falling, the story
+  behind the codename, and links to the source, what's new, the credits, the licence and the ISPCQ Universe.
+* **A Christmas splash.** TalQ's world from the ISPCQ Universe, its towers and message ribbons, on a snowy Christmas
+  night with the carol singers on their way.
+* **A shared location shows as a place with a link to the map.**
+
+### Calls
+* **Windows no longer locks by itself during a call**, with or without video. Locking it yourself (Windows key + L)
+  works as always, and after the call your usual times apply again.
+* **TalQ could crash while a call was ringing** on a slow network or a very busy computer. Fixed.
+
+### Unread messages and notifications
+* **Your own messages never count as unread and never notify you,** also those you wrote on another device.
+* **Unread counts of a conversation with muted topics add up.** With many unread messages, the older ones in muted
+  topics were counted in the coloured number as well as the grey one.
+
+### Fixed
+* **The conversation list shows what the last message is about.** A poll reads as its question, a file as its name and
+  a mention as @name, instead of words like {object}; text after an emoji is no longer lost when the line is too long.
+* **If you sign in with your email address, TalQ always knows which messages are yours.**
+* **"... is typing" shows the person's name**, not the email address they sign in with.
+* **A long email address on the person card is no longer cut off** at the last letter.
+* **After a crash TalQ closes within about 15 seconds**, instead of staying on the screen as a frozen window, and the
+  crash report is more often complete.
+
 ## v1.7.12 "Koleda" — BETA (2026-12-18)
 
 ### Fixed

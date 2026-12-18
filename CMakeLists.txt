@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.7.12 LANGUAGES CXX)
+project(talq VERSION 1.8.0 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -504,6 +504,9 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # 1.7.x IS "Koleda" -- Bulgarian Christmas, 25 December; in the night before it the koledari go
 # from house to house and sing for health and a good year. Kalin's pick, 2026-12-17. Odd minor:
 # beta.
+#
+# 1.8.x KEEPS "Koleda": the stable line that promotes the 1.7.x beta, released a week before
+# the day itself. Kalin's word, 2026-12-18: "We keep Koleda".
 set_source_files_properties(src/core/Version.cpp PROPERTIES COMPILE_DEFINITIONS
       "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Koleda\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
