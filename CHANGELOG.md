@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.7.4 "Koleda" — BETA (2026-12-18)
+
+### New
+* **Close TalQ to the tray.** Settings > General > "When closing the window" now offers three choices for the X
+  button: **Minimize to the taskbar** (as before, with your unread count on the taskbar button), **Minimize to the
+  tray** (TalQ leaves the taskbar and Alt+Tab; its icon next to the clock shows your unread count and brings it
+  back) and **Quit**. Your current choice is kept. Thanks to Christian-Mohr-D for the request and the careful
+  proposal (#3).
+
 ## v1.7.3 "Koleda" — BETA (2026-12-17)
 
 ### Fixed

@@ -10,6 +10,8 @@
 #include <QPushButton>
 #include <QSettings>
 
+#include "ui/CloseBehavior.h"
+
 class QLineEdit;
 class QListWidget;
 class QSlider;
@@ -136,7 +138,7 @@ public:
     void showInterfaceScale(double scale);
 
 signals:
-    void closeToTrayChanged(bool enabled);
+    void closeBehaviorChanged(CloseBehavior::Mode mode);
     void linkPreviewsChanged(bool enabled);
     void themeIdChanged(int themeId);   // PainterTheme::Theme as int
     // Interface size picked (a step of talq::zoom::kSteps); already stored.
@@ -278,7 +280,7 @@ private:
     // General tab
     QCheckBox *m_autoStart = nullptr;
     QCheckBox *m_startMinimized = nullptr;
-    QCheckBox *m_closeToTray = nullptr;
+    QComboBox *m_closeBehaviorCombo = nullptr;
     QCheckBox *m_linkPreviews = nullptr;
     // Folder sync row; filled only by setFolderSyncUi().
     QCheckBox *m_folderSync = nullptr;

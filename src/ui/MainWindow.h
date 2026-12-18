@@ -21,6 +21,7 @@
 #include "core/UpdateInstallGatePolicy.h"
 #include "core/VoiceRoomPolicy.h"
 #include "painter/PainterTheme.h"
+#include "ui/CloseBehavior.h"
 
 class ApiClient;
 class AuthManager;
@@ -772,7 +773,7 @@ private:
     qreal m_fontScale = 1.0;
     bool m_showTopics = false;
     bool m_sidebarSqueezed = false;
-    bool m_closeToTray = true;
+    CloseBehavior::Mode m_closeBehavior = CloseBehavior::Mode::MinimizeToTaskbar;  // what X does
     bool m_linkPreviews = true;     // Settings > Link previews
     // Windows: RegisterWindowMessage id for the "TaskbarButtonCreated"
     // broadcast Windows sends whenever our taskbar button is created (first

@@ -1836,18 +1836,35 @@ QWidget *SettingsDialog::buildGeneralTab()
     layout->addSpacing(kGroupGap - kRowGap);
     layout->addWidget(makeSectionHeader("Behavior"));
 
-    m_closeToTray = new QCheckBox;
-    connect(m_closeToTray, &QCheckBox::toggled, this, [this](bool checked) {
+    m_closeBehaviorCombo = new QComboBox;
+    {
+        using CloseBehavior::Mode;
+        const struct { Mode mode; QString label, tip; } choices[] = {
+            { Mode::MinimizeToTaskbar, tr("Minimize to the taskbar"),
+              tr("TalQ stays on the taskbar, with your unread count on its button.") },
+            { Mode::MinimizeToTray, tr("Minimize to the tray"),
+              tr("TalQ leaves the taskbar and Alt+Tab; its icon next to the clock "
+                 "shows your unread count and brings it back.") },
+            { Mode::Quit, tr("Quit"), tr("TalQ closes.") },
+        };
+        for (const auto &c : choices) {
+            m_closeBehaviorCombo->addItem(c.label, CloseBehavior::id(c.mode));
+            m_closeBehaviorCombo->setItemData(m_closeBehaviorCombo->count() - 1, c.tip,
+                                              Qt::ToolTipRole);
+        }
+    }
+    connect(m_closeBehaviorCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        const QString id = m_closeBehaviorCombo->currentData().toString();
         m_settings.beginGroup("General");
-        m_settings.setValue("closeToTray", checked);
+        m_settings.setValue(CloseBehavior::settingsKey(), id);
         m_settings.endGroup();
-        emit closeToTrayChanged(checked);
+        emit closeBehaviorChanged(CloseBehavior::fromStored(id));
     });
     layout->addWidget(makeSettingRow(
-        tr("Minimize when closing"),
-        tr("Clicking X minimizes TalQ to the taskbar — keeping your unread "
-           "count visible there — instead of quitting."),
-        m_closeToTray));
+        tr("When closing the window"),
+        tr("What clicking X does. In the tray, TalQ keeps running and "
+           "notifying you."),
+        m_closeBehaviorCombo));
 
     m_linkPreviews = new QCheckBox;
     connect(m_linkPreviews, &QCheckBox::toggled, this, [this](bool checked) {
@@ -2547,7 +2564,8 @@ void SettingsDialog::loadGeneralSettings()
     m_settings.beginGroup("General");
     bool autoStart = m_settings.value("autoStart", false).toBool();
     bool startMin = m_settings.value("startMinimized", false).toBool();
-    bool closeTray = m_settings.value("closeToTray", true).toBool();
+    const CloseBehavior::Mode closeMode =
+        CloseBehavior::fromStored(m_settings.value(CloseBehavior::settingsKey()));
     bool linkPreviews = m_settings.value("linkPreviews", true).toBool();
     m_settings.endGroup();
 
@@ -2559,9 +2577,10 @@ void SettingsDialog::loadGeneralSettings()
     m_startMinimized->setChecked(startMin);
     m_startMinimized->blockSignals(false);
 
-    m_closeToTray->blockSignals(true);
-    m_closeToTray->setChecked(closeTray);
-    m_closeToTray->blockSignals(false);
+    m_closeBehaviorCombo->blockSignals(true);
+    m_closeBehaviorCombo->setCurrentIndex(
+        qMax(0, m_closeBehaviorCombo->findData(CloseBehavior::id(closeMode))));
+    m_closeBehaviorCombo->blockSignals(false);
 
     m_linkPreviews->blockSignals(true);
     m_linkPreviews->setChecked(linkPreviews);

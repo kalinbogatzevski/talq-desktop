@@ -462,7 +462,7 @@ MainWindow::MainWindow(
     m_settings.endGroup();
 
     m_settings.beginGroup("General");
-    m_closeToTray = m_settings.value("closeToTray", true).toBool();
+    m_closeBehavior = CloseBehavior::fromStored(m_settings.value(CloseBehavior::settingsKey()));
     m_linkPreviews = m_settings.value("linkPreviews", true).toBool();
     m_settings.endGroup();
 
@@ -5457,18 +5457,26 @@ void MainWindow::closeEvent(QCloseEvent *event)
     // watchdog's force-exit (aboutToQuit never came). A requested quit must close.
     if (quitRequested)
         qInfo() << "[SHUTDOWN] main window: closing for the requested quit";
-    if (m_chatMode && m_closeToTray && !quitRequested) {
+    if (m_chatMode && m_closeBehavior != CloseBehavior::Mode::Quit && !quitRequested) {
         event->ignore();
         // Capture fullscreen separately — isMaximized() returns false while
         // fullscreen, so without this we'd silently downgrade fullscreen
         // users to "normal" on restore from tray.
         m_wasFullScreen = isFullScreen();
         m_wasMaximized = !m_wasFullScreen && isMaximized();
-        // Minimize to the taskbar instead of hide()-to-tray. A minimized window
-        // KEEPS its taskbar button, so the unread-count overlay badge stays
-        // visible there — hide() removed the button entirely, leaving only the
-        // tray badge. The tray icon remains available for Show / Quit.
-        showMinimized();
+        if (m_closeBehavior == CloseBehavior::Mode::MinimizeToTray) {
+            // Hidden: no taskbar button and no Alt+Tab entry; the tray icon (with
+            // its unread badge) shows it again. The status popover is its own
+            // top-level window and would stay on the desktop.
+            if (m_statusPopover)
+                m_statusPopover->hide();
+            hide();
+        } else {
+            // Minimized: the window KEEPS its taskbar button, so the unread-count
+            // overlay badge stays visible there. The tray icon still offers
+            // Show / Quit.
+            showMinimized();
+        }
     } else {
         // A real close: the window goes away and, as the last one, quits the app.
         // Set BEFORE the hide that follows, so it starts no folder-sync push (D18).
@@ -8624,8 +8632,8 @@ void MainWindow::ensureSettingsDialog()
         if (m_settingsDialog)
             m_settingsDialog->setCallActive(m_callManager->state() != CallManager::Idle);
     });
-    connect(m_settingsDialog, &SettingsDialog::closeToTrayChanged,
-            this, [this](bool enabled) { m_closeToTray = enabled; });
+    connect(m_settingsDialog, &SettingsDialog::closeBehaviorChanged,
+            this, [this](CloseBehavior::Mode mode) { m_closeBehavior = mode; });
     connect(m_settingsDialog, &SettingsDialog::linkPreviewsChanged,
             this, [this](bool enabled) {
                 m_linkPreviews = enabled;
