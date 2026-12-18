@@ -564,6 +564,10 @@ void AuthManager::fetchServerInfo()
                 featureList.push_back(name.toStdString());
         }
         m_capabilities.setFeatures(featureList);
+        // Per-topic seen positions synced through the server app (its own capabilities key).
+        const QJsonObject threadRead = caps.value(QStringLiteral("talq_thread_read")).toObject();
+        m_capabilities.setThreadRead(threadRead.value(QStringLiteral("version")).toInt(0),
+                                     threadRead.value(QStringLiteral("push")).toBool(false));
 
         qDebug() << "Server info: NC" << m_ncVersion << "Talk" << m_talkVersion
                  << "Signaling:" << m_signalingMode

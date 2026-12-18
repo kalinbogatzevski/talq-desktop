@@ -135,7 +135,22 @@ public:
     {
         m_features.clear();
         m_fetched = false;
+        m_threadReadVersion = 0;
+        m_threadReadPush = false;
     }
+
+    // The server app that keeps per-topic seen positions across the user's devices
+    // (`capabilities.talq_thread_read = { version, push }`, outside `spreed`). Set on every
+    // capabilities answer, absent = version 0. Fails closed like the rest.
+    void setThreadRead(int version, bool push)
+    {
+        m_threadReadVersion = version > 0 ? version : 0;
+        m_threadReadPush = m_threadReadVersion > 0 && push;
+    }
+    bool supportsThreadReadSync() const { return m_threadReadVersion >= 1; }
+    // The server pushes a change to the other devices (notify_push is installed); without it the
+    // clients only learn of one on their room-list refreshes.
+    bool threadReadPushes() const { return m_threadReadPush; }
 
     bool has(const std::string &feature) const
     {
@@ -198,6 +213,8 @@ public:
 private:
     std::set<std::string> m_features;
     bool m_fetched = false;
+    int m_threadReadVersion = 0;
+    bool m_threadReadPush = false;
 };
 
 // True iff this conversation is a voice room, i.e. one the client should join

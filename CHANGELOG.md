@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.7.9 "Koleda" — BETA (2026-12-18)
+
+### New
+* **Topics you read on one device count as read on your others.** Where the server offers it, TalQ shares how far
+  you have read in each topic between your devices, so a topic read on the phone no longer shows unread on the
+  computer.
+
+### Fixed
+* **Unread counts of a conversation with muted topics add up.** With many unread messages, the older ones in muted
+  topics were counted in the coloured number as well as the grey one (a room showed 44 + 94 for 96 unread, all
+  muted). Every unread message is now sorted, so that room shows only its grey 96.
+
 ## v1.7.8 "Koleda" — BETA (2026-12-18)
 
 ### Fixed

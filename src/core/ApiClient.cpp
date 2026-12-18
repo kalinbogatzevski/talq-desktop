@@ -2199,6 +2199,35 @@ void ApiClient::fetchLatestMessages(const QString &token, int limit, ArrayCallba
     getArray(QStringLiteral("apps/spreed/api/v1/chat/") + token, q, callback);
 }
 
+void ApiClient::fetchMessagesBefore(const QString &token, int beforeId, int limit, ArrayCallback callback)
+{
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("lookIntoFuture"), QStringLiteral("0"));
+    q.addQueryItem(QStringLiteral("lastKnownMessageId"), QString::number(beforeId));
+    q.addQueryItem(QStringLiteral("limit"), QString::number(qBound(1, limit, 200)));
+    q.addQueryItem(QStringLiteral("setReadMarker"), QStringLiteral("0"));
+    q.addQueryItem(QStringLiteral("markNotificationsAsRead"), QStringLiteral("0"));
+    getArray(QStringLiteral("apps/spreed/api/v1/chat/") + token, q, callback);
+}
+
+void ApiClient::fetchTopicSeen(const QString &token, Callback callback)
+{
+    get(QStringLiteral("apps/talq_thread_read/api/v1/seen/") + token, callback);
+}
+
+void ApiClient::fetchAllTopicSeen(Callback callback)
+{
+    get(QStringLiteral("apps/talq_thread_read/api/v1/seen"), callback);
+}
+
+void ApiClient::postTopicSeen(const QString &token, const QJsonObject &seen, Callback callback)
+{
+    QJsonObject body;
+    body[QStringLiteral("seen")] = seen;
+    post(QStringLiteral("apps/talq_thread_read/api/v1/seen/") + token, body,
+         callback ? callback : Callback([](bool, const QJsonObject &, int) {}));
+}
+
 void ApiClient::setArchived(const QString &token, bool archived, Callback callback)
 {
     const QString path = QStringLiteral("apps/spreed/api/v4/room/") + token

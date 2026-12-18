@@ -249,6 +249,7 @@ private:
 #include "models/ConversationListModel.h"
 #include "models/MessageListModel.h"
 #include "models/ThreadListModel.h"
+#include "models/TopicSeenSync.h"
 #include "core/MediaDeviceManager.h"
 #include "core/CallManager.h"
 #include "core/CameraExposurePriority.h"
@@ -1015,6 +1016,19 @@ int main(int argc, char *argv[])
     threads.setCache(&cache);
     threads.setConversations(&conversations);  // pull the room read marker for per-topic unread counts
     messages.setThreadListModel(&threads);     // seen points per topic cap the room's read marker
+    // The topics' seen points shared with the user's other devices, when the server has the app
+    // for it (models/TopicSeenSync.h); switched on from the capabilities below.
+    TopicSeenSync seenSync(&api, &threads, &conversations);
+    QObject::connect(&threads, &ThreadListModel::seenSaved, &seenSync, &TopicSeenSync::onSeenSaved);
+    QObject::connect(&conversations, &ConversationListModel::listRefreshed, &seenSync,
+                     &TopicSeenSync::onListRefreshed);
+    {
+        auto applySeenSync = [&auth, &seenSync]() {
+            seenSync.setEnabled(auth.isLoggedIn() && auth.supportsThreadReadSync());
+        };
+        QObject::connect(&auth, &AuthManager::serverInfoChanged, &seenSync, applySeenSync);
+        QObject::connect(&auth, &AuthManager::loggedInChanged, &seenSync, applySeenSync);
+    }
     NotificationManager notifications;
     PushClient push(&api);
     SignalingClient signaling(&api);
@@ -1689,7 +1703,10 @@ int main(int argc, char *argv[])
     };
 
     // Push events -> refresh
-    QObject::connect(&push, &PushClient::pushReceived, &conversations, [&conversations, &messages, refreshOpenRoomThreads](const QString &type) {
+    QObject::connect(&push, &PushClient::pushReceived, &conversations, [&conversations, &messages, &seenSync, refreshOpenRoomThreads](const QString &type) {
+        // A topic's seen point moved on another device: only that room's seen map is read again.
+        if (seenSync.handlePush(type))
+            return;
         qDebug() << "Push event received:" << type << "-- refreshing conversations + messages";
         conversations.refresh();
         messages.refresh();  // instant read status + new message pickup

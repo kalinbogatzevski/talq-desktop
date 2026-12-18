@@ -6,6 +6,7 @@
 #include <QDateTime>
 #include <QPointer>
 #include <algorithm>
+#include <memory>
 #include <QHash>
 
 namespace {
@@ -338,6 +339,7 @@ void ConversationListModel::refresh()
         reclassifySilenced();
         m_backgroundFailed.clear();
         refreshBackgroundTopicMuted();
+        emit listRefreshed();
     });
 }
 
@@ -869,6 +871,58 @@ void ConversationListModel::noteTopicLevelsChanged(const QString &token)
     refreshBackgroundTopicMuted();
 }
 
+void ConversationListModel::fetchUnreadWindow(const QString &token, int lastRead, int unread,
+                                              ApiClient::ArrayCallback done)
+{
+    static constexpr int kPage = 200;   // Talk's largest page (static: used inside the lambdas)
+    struct Walk {
+        QJsonArray rows;
+        std::function<void(bool, const QJsonArray &, int)> step;
+    };
+    auto walk = std::make_shared<Walk>();
+    QPointer<ConversationListModel> guard(this);
+    // The step holds the walk only weakly; each request's callback holds it strongly, so the walk
+    // lives as long as a request for it is out and goes with the last one.
+    std::weak_ptr<Walk> weak = walk;
+    const int firstLimit = qBound(20, unread * 2 + 10, kPage);
+    auto request = [guard, token](int beforeId, int limit, std::shared_ptr<Walk> w) {
+        auto cb = [w](bool ok, const QJsonArray &page, int status) { w->step(ok, page, status); };
+        if (beforeId <= 0)
+            guard->m_api->fetchLatestMessages(token, limit, cb);
+        else
+            guard->m_api->fetchMessagesBefore(token, beforeId, limit, cb);
+    };
+    walk->step = [guard, weak, lastRead, done, request, firstLimit](bool ok, const QJsonArray &page, int status) {
+        auto w = weak.lock();
+        if (!guard || !w) return;
+        const bool first = w->rows.isEmpty();
+        if (!ok) {
+            // The first page failing is a failure; a later one (304 at the room's start included)
+            // ends the walk with what was read.
+            if (first) done(false, {}, status);
+            else done(true, w->rows, 200);
+            return;
+        }
+        int oldest = 0;
+        for (const QJsonValue &v : page) {
+            w->rows.append(v);
+            const int id = v.toObject().value(QLatin1String("id")).toInt();
+            if (id > 0 && (oldest == 0 || id < oldest))
+                oldest = id;
+        }
+        const int asked = first ? firstLimit : kPage;
+        const bool reachedMarker = lastRead > 0 && oldest > 0 && oldest <= lastRead;
+        const bool roomStart = page.size() < asked || oldest <= 0;
+        const int room = kUnreadWindowCap - int(w->rows.size());
+        if (reachedMarker || roomStart || room <= 0) {
+            done(true, w->rows, 200);
+            return;
+        }
+        request(oldest, qMin(kPage, room), w);
+    };
+    request(0, firstLimit, walk);
+}
+
 // After the list was replaced: for every chat that has a silenced topic and unread messages, make sure
 // the figure of how many of them are in silenced topics is up to date, and ask for it if not. One read
 // of the chat's newest messages (setReadMarker=0: nothing is marked read), only for a chat whose unread
@@ -899,15 +953,17 @@ void ConversationListModel::reclassifySilenced()
             continue;                                   // its answer will say; the next refresh re-checks
         m_silencedInFlight.insert(c.token);
 
-        const int wanted = qMin(c.unreadMessages, 50);   // beyond that the older ones stay counted
-        const int limit = qBound(20, wanted * 2 + 10, 100);
+        // Every unread message is judged, read back to the room's marker (fetchUnreadWindow, at most
+        // kUnreadWindowCap rows). Judging only the newest 50 left a room with 96 unread, all in
+        // Never topics, showing 44 in its coloured number. Past the cap the older ones stay counted.
+        const int wanted = c.unreadMessages;
         QPointer<ConversationListModel> guard(this);
         const QString token = c.token;
         const int unread = c.unreadMessages;
         const int lastRead = c.lastReadMessage;
         const int lastMsg = c.lastMessageId;
         const int gen = m_silencedGen;
-        m_api->fetchLatestMessages(token, limit,
+        fetchUnreadWindow(token, lastRead, unread,
             [guard, token, unread, lastRead, lastMsg, gen, topics, wanted](bool ok, const QJsonArray &page, int) {
                 if (!guard || guard->m_silencedGen != gen) return;   // gone, or another account since
                 if (!ok) { guard->m_silencedInFlight.remove(token); return; }   // retried on the next refresh
@@ -938,7 +994,8 @@ void ConversationListModel::reclassifySilenced()
                                                 {UnreadCountRole, MutedUnreadRole, UnreadMentionRole, UnreadMentionDirectRole});
                     guard->recountUnread();
                 };
-                const int n = talq::toastgate::silencedUnreadCount(page, me, wanted, topics, lastMsg);
+                const int n = talq::toastgate::silencedUnreadCount(page, me, wanted, topics, lastMsg,
+                                                                   nullptr, lastRead);
                 if (n == 0) {
                     guard->m_silencedInFlight.remove(token);
                     if (stillCurrent()) apply(topics, 0, {});
@@ -948,7 +1005,7 @@ void ConversationListModel::reclassifySilenced()
                 // learned when this chat was last open: it may have been changed since, on another
                 // device. Ask the server and use ITS word before hiding anything.
                 guard->m_api->fetchRecentThreads(token, 50,
-                    [guard, token, gen, page, me, wanted, lastMsg, stillCurrent, apply](bool ok2, const QJsonArray &list, int) {
+                    [guard, token, gen, page, me, wanted, lastRead, lastMsg, stillCurrent, apply](bool ok2, const QJsonArray &list, int) {
                         if (!guard || guard->m_silencedGen != gen) return;
                         guard->m_silencedInFlight.remove(token);
                         if (!ok2) return;           // unverified: the full number stays, retried later
@@ -972,7 +1029,7 @@ void ConversationListModel::reclassifySilenced()
                         if (stillCurrent()) {
                             QVector<int> silencedIds;
                             const int n2 = talq::toastgate::silencedUnreadCount(page, me, wanted, confirmed,
-                                                                                lastMsg, &silencedIds);
+                                                                                lastMsg, &silencedIds, lastRead);
                             apply(ids, n2, silencedIds);
                         }
                     });

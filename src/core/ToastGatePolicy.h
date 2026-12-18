@@ -322,8 +322,12 @@ inline int countedUnread(int roomLevel, int unread, bool countMuted, int silence
 // `upTo`: rows with a higher id are newer than the room list the `unread` came from (a message that
 // arrived while the page was being fetched) and are not looked at (0 = no bound), as in catchUpMessages.
 // `ids`, when given, receives the ids of the messages counted as silenced.
+// `afterId`: the room's read marker. Rows at or below it are read and never looked at (0 = no
+// marker known). With it the page may hold more than the unread (several pages fetched back to the
+// marker) and `unread` may be the whole unread count: only what lies after the marker is judged.
 inline int silencedUnreadCount(const QJsonArray &chatMessages, const QString &me, int unread,
-                               const QSet<int> &silencedTopics, int upTo = 0, QVector<int> *ids = nullptr)
+                               const QSet<int> &silencedTopics, int upTo = 0, QVector<int> *ids = nullptr,
+                               int afterId = 0)
 {
     if (unread <= 0 || silencedTopics.isEmpty())
         return 0;
@@ -341,6 +345,8 @@ inline int silencedUnreadCount(const QJsonArray &chatMessages, const QString &me
             continue;
         if (upTo > 0 && id > upTo)
             continue;                        // newer than the list this was asked for
+        if (afterId > 0 && id <= afterId)
+            break;                           // read: rows are newest first, so the rest are too
         const QString type = m.value(QLatin1String("messageType")).toString();
         const bool counts = (type == QLatin1String("comment") || type == QLatin1String("voice-message"))
             && m.value(QLatin1String("systemMessage")).toString().isEmpty();

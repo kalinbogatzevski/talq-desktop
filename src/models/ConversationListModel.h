@@ -264,6 +264,8 @@ signals:
     void newUnreadMessage(const NewUnreadInfo &info);
     // Emitted when someone starts a call in a conversation
     void incomingCallDetected(const QString &conversationName, const QString &token, int callFlag);
+    // The server's room list was read and the model now holds it (every successful refresh).
+    void listRefreshed();
 
 private:
     int indexOfToken(const QString &token) const;
@@ -342,6 +344,13 @@ private:
     // Of those, how many are newer than `afterId` (0 while the figure does not apply).
     int silencedNewerThan(const Conversation &c, int afterId) const;
     void reclassifySilenced();
+    // Every message of room `token` after its read marker `lastRead`, newest pages first, for
+    // reclassifySilenced: one page of the newest, then 200 at a time further back until a page
+    // reaches the marker or the room's start, at most kUnreadWindowCap rows. A later page that
+    // fails ends the walk with what was read (ok): the older unread then stay in the coloured
+    // number. Never marks anything read.
+    static constexpr int kUnreadWindowCap = 1000;
+    void fetchUnreadWindow(const QString &token, int lastRead, int unread, ApiClient::ArrayCallback done);
     // See setLocalUnread.
     struct LocalUnread { int lastRead = 0; int upTo = 0; int serverCounted = 0; int unseen = 0;
                          int muted = 0; bool mentionFree = false; };

@@ -108,6 +108,7 @@ public:
     bool supportsConversationTags() const { return m_capabilities.supportsConversationTags(); }
     bool supportsConversationPresets() const { return m_capabilities.supportsConversationPresets(); }
     bool supportsVoiceRooms() const { return m_capabilities.supportsVoiceRooms(); }
+    bool supportsThreadReadSync() const { return m_capabilities.supportsThreadReadSync(); }
 
     // The ways in to the server (#185): a restore races home against the doors
     // (EntryController::beginStartRace), and a door's 401 never signs out by

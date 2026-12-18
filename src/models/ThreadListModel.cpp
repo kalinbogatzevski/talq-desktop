@@ -2,6 +2,7 @@
 #include "models/ConversationListModel.h"
 #include "core/TopicLevelStore.h"
 #include "core/TopicOpenPolicy.h"
+#include "core/TopicSeenSyncLogic.h"
 #include <QGuiApplication>
 #include <QJsonObject>
 #include <QUrlQuery>
@@ -258,6 +259,7 @@ void ThreadListModel::markTopicRead(int threadId)
 {
     if (threadId <= 0) return;
     m_seenLowered = false;
+    m_unreadCaps.remove(m_token);
     for (int i = 0; i < m_threads.size(); ++i) {
         if (m_threads[i].threadId != threadId) continue;
         // Seen only as far as the room's read marker: what lies below it is read on the server
@@ -300,8 +302,12 @@ void ThreadListModel::markAllSeen(const QString &token, int upTo)
             raised = true;
         }
     }
+    m_unreadCaps.remove(token);
     if (!held) {
-        if (raised) writeTopicSeen(token, seen);
+        if (raised) {
+            writeTopicSeen(token, seen);
+            emit seenSaved(token);
+        }
         return;
     }
     m_seenLowered = false;
@@ -329,6 +335,7 @@ void ThreadListModel::noteSeen(const QString &token, int bucket, int id)
 {
     if (token.isEmpty() || token != m_token || bucket < 0 || id <= 0) return;
     m_seenLowered = false;
+    m_unreadCaps.remove(token);
     if (id > m_topicSeen.value(bucket, 0)) {
         m_topicSeen.insert(bucket, id);
         saveTopicSeen();
@@ -430,10 +437,40 @@ void ThreadListModel::lowerSeen(const QString &token, int boundary)
             lowered = true;
         }
     }
+    // Even when nothing here was above it: a server position must not come back above it either.
+    const int cap = m_unreadCaps.value(token, 0);
+    m_unreadCaps.insert(token, cap > 0 ? qMin(cap, qMax(1, to)) : qMax(1, to));
     if (!lowered) return;
     m_seenLowered = true;
     saveTopicSeen();
     refresh();   // the chips count again from the lowered points
+}
+
+bool ThreadListModel::mergeServerSeen(const QString &token, const talq::SeenFloors &server)
+{
+    if (token.isEmpty() || server.empty()) return false;
+    const bool held = token == m_token;
+    const QHash<int, int> before = held ? m_topicSeen : savedTopicSeen(token);
+    talq::SeenFloors local;
+    for (auto it = before.cbegin(); it != before.cend(); ++it)
+        local[it.key()] = it.value();
+    if (!talq::seensync::mergeMax(local, server, m_unreadCaps.value(token, 0)))
+        return false;
+    QHash<int, int> merged;
+    for (const auto &[bucket, id] : local)
+        merged.insert(bucket, id);
+    if (!held) {
+        writeTopicSeen(token, merged);
+        emit seenSaved(token);
+        return true;
+    }
+    m_topicSeen = merged;
+    saveTopicSeen();
+    // The chips are counted from the seen points: count them again (a scan already out reads the
+    // new points when it lands, and only ever raises them).
+    if (!m_loading)
+        refresh();
+    return true;
 }
 
 int ThreadListModel::notificationLevelForThread(int threadId) const
@@ -636,6 +673,7 @@ void ThreadListModel::saveTopicSeen()
         pairs << QStringLiteral("%1:%2").arg(it.key()).arg(it.value());
     QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
     s.setValue(QStringLiteral("Topics/seen/") + m_token, pairs);
+    emit seenSaved(m_token);
 }
 
 int ThreadListModel::roomReadFloor() const

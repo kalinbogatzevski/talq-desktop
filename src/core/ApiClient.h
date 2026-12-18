@@ -447,6 +447,21 @@ public:
     // marks the room read and clears its notifications, i.e. swallows the very
     // unread state being judged. The page is in no particular order.
     void fetchLatestMessages(const QString &token, int limit, ArrayCallback callback);
+    // The `limit` messages before message `beforeId` (lookIntoFuture=0 with lastKnownMessageId),
+    // newest first, again without touching the read state: the next page back after
+    // fetchLatestMessages, to reach a read marker more than one page away. limit <= 200 (Talk's cap).
+    // At the start of the room the server answers 304 with no body, which reaches the callback as
+    // ok=false.
+    void fetchMessagesBefore(const QString &token, int beforeId, int limit, ArrayCallback callback);
+
+    // Per-topic seen positions kept by the server app `talq_thread_read` (only when the capability
+    // says it is there: ServerCapabilities::supportsThreadReadSync). The answers are the OCS data
+    // as it stands: { token, seen: { "<bucket>": id } } per room, { rooms: { token: {...} } } for all.
+    // postTopicSeen sends `seen` (bucket -> message id); the server keeps the max per bucket and
+    // answers with the merged map.
+    void fetchTopicSeen(const QString &token, Callback callback);
+    void fetchAllTopicSeen(Callback callback);
+    void postTopicSeen(const QString &token, const QJsonObject &seen, Callback callback);
 
     // Archive a conversation out of the default list without leaving it
     // (`archived-conversations-v2`), and mark one important so it still

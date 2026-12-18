@@ -98,6 +98,11 @@ public:
     void ensureTopicListed(const QString &token, int threadId, int messageId, const QString &title);
     // "Mark as unread" from `boundary` on: no seen point of room `token` stays above it.
     void lowerSeen(const QString &token, int boundary);
+    // Seen points of room `token` that another device of the user reached, as the server app keeps
+    // them (core/TopicSeenSyncLogic.h): merged in by max, never lowering one held here, and never
+    // above where "Mark as unread" put the room on this device since. For the room this model
+    // holds the chips are counted again (refresh). True when anything changed.
+    bool mergeServerSeen(const QString &token, const talq::SeenFloors &server);
     Q_INVOKABLE int colorForThread(int threadId) const;
     // Topic title by id; empty for an unknown id.
     Q_INVOKABLE QString titleForThread(int threadId) const;
@@ -164,6 +169,9 @@ signals:
     // Emitted when deleteTopic() finishes: how many of the topic's messages were
     // deleted vs left behind (server permission/time limits).
     void topicDeleteFinished(int threadId, int deleted, int failed);
+    // The seen points of room `token` were written (raised, seeded or lowered). TopicSeenSync sends
+    // what rose to the server app; it works out itself whether anything did.
+    void seenSaved(const QString &token);
 
 private:
     void publishMutedUnread();
@@ -229,6 +237,10 @@ private:
     // point back on its own. Cleared when the user reads again (noteSeen, markTopicRead)
     // and on a room switch.
     bool m_seenLowered = false;
+    // Per room, where "Mark as unread" put its seen points on this device (lowerSeen): a position
+    // from the server may not raise them past it, since the server keeps the max and would undo it.
+    // Dropped when the user reads in that room again. In memory only.
+    QHash<QString, int> m_unreadCaps;
     // Topics of this room that hold its read marker but that neither the server's list nor the
     // scan shows (ensureTopicListed). The scan adds them to the bar. Cleared on a room switch.
     QHash<int, ThreadInfo> m_extraTopics;
