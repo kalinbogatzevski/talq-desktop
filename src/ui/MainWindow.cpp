@@ -36,6 +36,7 @@
 #include "ConversationInfoDialog.h"
 #include "NewChatDialog.h"
 #include "PollDialog.h"
+#include "ReportDialog.h"
 #include "SubscribedTopicsDialog.h"
 #include "ChatSummaryDialog.h"
 #include "BreakoutRoomsDialog.h"
@@ -1361,7 +1362,7 @@ void MainWindow::buildChatPage()
                 connect(sum, &QAction::triggered, this, [this, ctxToken, modelIndex]() {
                     const int lastRead = m_conversations->lastReadMessageForToken(ctxToken);
                     auto *dlg = new ChatSummaryDialog(m_api, ctxToken,
-                                                      qMax(1, lastRead), this);
+                                                      qMax(1, lastRead), PainterTheme(m_themeId, m_fontScale), this);
                     dlg->setAttribute(Qt::WA_DeleteOnClose);
                     dlg->show();
                 });
@@ -2701,6 +2702,21 @@ void MainWindow::buildChatPage()
         menu->addAction(tr("\u2610  Select"), this, [this, msgId]() {
             m_chatPainter->enterSelectionMode(msgId);
         });
+        if (!isOwn) {
+            menu->addAction(QStringLiteral("\U0001F6A9  ") + tr("Report\u2026"), this,
+                            [this, msgId, author, text, fileName, msg]() {
+                talq::ReportedMessage r;
+                r.author = author;
+                r.text = talq::plainTextFromBodyHtml(talq::geoLinkAsAddress(text)).trimmed();
+                r.fileName = fileName;
+                r.link = m_messages->messageLink(msgId);
+                if (const qint64 secs = msg.value(QStringLiteral("timestamp")).toLongLong(); secs > 0)
+                    r.when = QDateTime::fromSecsSinceEpoch(secs);
+                auto *dlg = new ReportDialog(r, PainterTheme(m_themeId, m_fontScale), this);
+                dlg->setAttribute(Qt::WA_DeleteOnClose);
+                dlg->open();
+            });
+        }
 
         menu->popup(globalPos);
     });

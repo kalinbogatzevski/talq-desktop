@@ -6,6 +6,8 @@ class ApiClient;
 class QLabel;
 class QTextBrowser;
 class QTimer;
+class PainterTheme;
+class QPushButton;
 
 /**
  * "Summarise what I missed" — an AI summary of the unread messages in one
@@ -31,7 +33,7 @@ class ChatSummaryDialog : public QDialog
 
 public:
     ChatSummaryDialog(ApiClient *api, const QString &token, int fromMessageId,
-                      QWidget *parent = nullptr);
+                      const PainterTheme &theme, QWidget *parent = nullptr);
 
 private:
     void requestSummary();
@@ -46,4 +48,5 @@ private:
     QTimer       *m_poll    = nullptr;
     QTextBrowser *m_text    = nullptr;
     QLabel       *m_status  = nullptr;
+    QPushButton  *m_report  = nullptr;   // shown once there is a summary to report
 };

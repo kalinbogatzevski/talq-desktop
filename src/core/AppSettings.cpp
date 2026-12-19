@@ -30,3 +30,15 @@ void AppSettings::setAutoStart(bool enabled)
         qDebug() << "AppSettings: auto-start disabled";
     }
 }
+
+void AppSettings::restoreAutoStartChoiceOnce()
+{
+    QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
+    if (s.value(QStringLiteral("General/autoStartChoiceRestored")).toBool())
+        return;
+    s.setValue(QStringLiteral("General/autoStartChoiceRestored"), true);
+    // The setting exists only after somebody used the switch.
+    const QVariant chosen = s.value(QStringLiteral("General/autoStart"));
+    if (chosen.isValid() && !chosen.toBool() && isAutoStart())
+        setAutoStart(false);
+}

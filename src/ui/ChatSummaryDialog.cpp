@@ -1,10 +1,13 @@
 #include "ChatSummaryDialog.h"
 
+#include "ReportDialog.h"
 #include "core/ApiClient.h"
+#include "painter/PainterTheme.h"
 
 #include <QDialogButtonBox>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPushButton>
 #include <QTextBrowser>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -18,7 +21,8 @@ constexpr int kMaxPolls       = 60;
 }
 
 ChatSummaryDialog::ChatSummaryDialog(ApiClient *api, const QString &token,
-                                     int fromMessageId, QWidget *parent)
+                                     int fromMessageId, const PainterTheme &theme,
+                                     QWidget *parent)
     : QDialog(parent)
     , m_api(api)
     , m_token(token)
@@ -42,6 +46,17 @@ ChatSummaryDialog::ChatSummaryDialog(ApiClient *api, const QString &token,
     root->addWidget(m_status);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    m_report = buttons->addButton(tr("Report…"), QDialogButtonBox::ActionRole);
+    m_report->hide();
+    connect(m_report, &QPushButton::clicked, this, [this, theme]() {
+        talq::ReportedMessage r;
+        r.aiSummary = true;
+        r.text = m_text->toPlainText();
+        r.when = QDateTime::currentDateTime();
+        auto *dlg = new ReportDialog(r, theme, this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->open();
+    });
     root->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
@@ -110,6 +125,7 @@ void ChatSummaryDialog::pollTask()
                 return;
             }
             m_text->setPlainText(summary);
+            m_report->show();
             m_status->setText(tr("Written by the server's AI — check anything important."));
             return;
         }

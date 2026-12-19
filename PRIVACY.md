@@ -83,6 +83,14 @@ your messages, calls, contacts, account details, or usage statistics.
   [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement),
   and the TalQ developers receive none of it.
 
+- **Reporting a message.** "Report" in a message's menu writes an e-mail to the
+  developer of TalQ in **your own mail program**: the reason you picked, who
+  wrote the message and when, its link, and, unless you leave them out, its text
+  and the name of a file shared with it.
+  TalQ sends nothing itself; nothing leaves your computer until you send that
+  e-mail, and you can change it first. The developer then has what you sent, and
+  your e-mail address, and uses them only to deal with the report.
+
 - **On-device only.** Your login credentials / session token, your settings, any
   cached chat history and avatars, and the local debug log (`talq_debug.log`)
   are stored **on your computer**. They are never uploaded by TalQ (the

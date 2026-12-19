@@ -2562,7 +2562,8 @@ void SettingsDialog::loadNotificationSettings()
 void SettingsDialog::loadGeneralSettings()
 {
     m_settings.beginGroup("General");
-    bool autoStart = m_settings.value("autoStart", false).toBool();
+    // What Windows will do, not what was chosen here last: the installer can set it too.
+    bool autoStart = m_appSettings->isAutoStart();
     bool startMin = m_settings.value("startMinimized", false).toBool();
     const CloseBehavior::Mode closeMode =
         CloseBehavior::fromStored(m_settings.value(CloseBehavior::settingsKey()));

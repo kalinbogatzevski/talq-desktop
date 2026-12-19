@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.9.4 "Koleda" — BETA (2026-12-19)
+
+### Added
+* **Report a message.** Right-click somebody's message and choose "Report…". Pick a reason, and TalQ writes an e-mail to
+  its developer in your own mail program. You see it first, and nothing is sent until you send it. A summary written by
+  your server's AI has the same button.
+* **Content rules**, inside the app: in the Report window and in About (click the codename on the home screen). About
+  now links to the privacy policy too.
+
+### Fixed
+* **"Start with Windows" stays the way you set it.** An automatic update could switch it back on after you had turned it
+  off in Settings; if that happened to you, this version switches it off again. A silent install no longer switches it on
+  by itself, and the switch in Settings shows what Windows really does.
+
 ## v1.9.3 "Koleda" — BETA (2026-12-19)
 
 ### Fixed

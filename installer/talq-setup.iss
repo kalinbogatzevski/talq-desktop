@@ -5,14 +5,14 @@
 ; replaces the old separate "Update" installer — one .exe, both modes.
 AppId={{B7E2A6F4-3D14-4F2A-9B5E-0A1C8F4E2D31}}
 AppName=TalQ
-AppVersion=1.9.3
+AppVersion=1.9.4
 AppPublisher=TalQ
 AppPublisherURL=https://github.com/kalinbogatzevski/talq-desktop
 DefaultDirName={localappdata}\Programs\TalQ
 PrivilegesRequired=lowest
 DefaultGroupName=TalQ
 OutputDir=..\dist
-OutputBaseFilename=TalQ-v1.9.3-Setup
+OutputBaseFilename=TalQ-v1.9.4-Setup
 SetupIconFile=..\resources\talq.ico
 UninstallDisplayIcon={app}\talq.exe
 WizardImageFile=..\resources\talq-wizard.bmp
@@ -86,7 +86,7 @@ Name: "autostart"; Description: "Start TalQ when Windows starts"; GroupDescripti
 ; the silent update abort ("marked read-only"); nothing of ours should be read-only.
 
 [Files]
-Source: "..\dist\TalQ-v1.9.3-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
+Source: "..\dist\TalQ-v1.9.4-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
 
 [Icons]
 Name: "{group}\TalQ"; Filename: "{app}\talq.exe"; Tasks: startmenuicon
@@ -94,7 +94,10 @@ Name: "{group}\Uninstall TalQ"; Filename: "{uninstallexe}"; Tasks: startmenuicon
 Name: "{autodesktop}\TalQ"; Filename: "{app}\talq.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TalQ"; ValueType: string; ValueData: """{app}\talq.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+; Starting with Windows is the person's choice: see AutostartWanted.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TalQ"; ValueType: string; ValueData: """{app}\talq.exe"""; Flags: uninsdeletevalue; Tasks: autostart; Check: AutostartWanted
+; Writes nothing. Removes the value at uninstall also when it was switched on in TalQ's Settings.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TalQ"; ValueType: none; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
 Filename: "{app}\talq.exe"; Description: "Launch TalQ"; Flags: nowait postinstall
@@ -251,6 +254,20 @@ begin
   end;
 end;
 
+// "Start TalQ when Windows starts" is ticked in the wizard, where people see it. A silent run shows
+// no wizard, so it must not switch it on by itself: it only keeps a value that is already there.
+// (It used to write it on every silent update, also after it was switched off in Settings.)
+// An administrator can still ask for it with /TASKS or /MERGETASKS.
+function AutostartWanted: Boolean;
+var
+  Asked: String;
+begin
+  Asked := Lowercase(ExpandConstant('{param:TASKS}') + ',' + ExpandConstant('{param:MERGETASKS}'));
+  Result := not WizardSilent or
+            RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TalQ') or
+            (Pos('autostart', Asked) > 0);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode, Waited: Integer;
@@ -321,8 +338,30 @@ begin
   end;
 end;
 
+// On an update the wizard's tick shows how autostart is now, not how the last run of the wizard left
+// it: it can be switched in TalQ's Settings in between.
+var
+  AutostartShown: Boolean;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or AutostartShown then
+    Exit;
+  AutostartShown := True;
+  if WizardSilent or not FileExists(ExpandConstant('{app}\talq.exe')) then
+    Exit;
+  if RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TalQ') then
+    WizardSelectTasks('autostart')
+  else
+    WizardSelectTasks('!autostart');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
-    RemoveStaleDlls;
+  if CurStep <> ssPostInstall then
+    Exit;
+  RemoveStaleDlls;
+  // Unticked where people see the tick: switched off.
+  if not WizardSilent and not WizardIsTaskSelected('autostart') then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TalQ');
 end;

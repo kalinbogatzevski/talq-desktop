@@ -4,12 +4,14 @@
 #include "core/Version.h"
 #include "painter/PainterTheme.h"
 #include "ui/CodenameBlurb.h"
+#include "ui/ContentRules.h"
 #include "ui/SplashArt.h"
 
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QPainter>
 #include <QTimer>
+#include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QFrame>
 #include <QLabel>
@@ -20,6 +22,7 @@
 #include <QScrollBar>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <cmath>
@@ -34,6 +37,9 @@ namespace {
 constexpr const char *kSourceUrl  = "https://github.com/kalinbogatzevski/talq-desktop";
 constexpr const char *kCreditsUrl = "https://github.com/kalinbogatzevski/talq-desktop/blob/main/THIRD-PARTY-NOTICES.md";
 constexpr const char *kLicenceUrl = "https://github.com/kalinbogatzevski/talq-desktop/blob/main/LICENSE";
+constexpr const char *kPrivacyUrl = "https://github.com/kalinbogatzevski/talq-desktop/blob/main/PRIVACY.md";
+// Not a page: opens the rules inside the app.
+constexpr const char *kRulesLink  = "talq:content-rules";
 constexpr const char *kChangesUrl = "https://github.com/kalinbogatzevski/talq-desktop/releases";
 constexpr const char *kIspcqUrl   = "https://ispcq.com";
 constexpr const char *kUniverseUrl = "https://universe.ispcq.com";
@@ -210,14 +216,21 @@ CodenameAboutDialog::CodenameAboutDialog(const PainterTheme &theme, QWidget *par
     auto addRow = [&](const QStringList &items) {
         auto *row = new QLabel(items.join(dot), this);
         row->setTextFormat(Qt::RichText);
-        row->setOpenExternalLinks(true);
         row->setTextInteractionFlags(Qt::TextBrowserInteraction);
         row->setAlignment(Qt::AlignHCenter);
+        connect(row, &QLabel::linkActivated, this, [this](const QString &url) {
+            if (url == QLatin1String(kRulesLink))
+                talq::showContentRules(this);
+            else
+                QDesktopServices::openUrl(QUrl(url));
+        });
         row->setStyleSheet(QStringLiteral("color:%1;font-size:13px;").arg(css(theme.textMuted)));
         root->addWidget(row);
     };
     addRow({link(kSourceUrl, tr("Open source on GitHub")), link(kChangesUrl, tr("What's new")),
             link(kCreditsUrl, tr("Credits")), link(kLicenceUrl, tr("Licence"))});
+    root->addSpacing(6);
+    addRow({link(kPrivacyUrl, tr("Privacy")), link(kRulesLink, tr("Content rules"))});
     root->addSpacing(14);
     // The family this app belongs to. The ISPCQ Universe shows each product as a world of its
     // own, so this one says which world the reader is standing on.

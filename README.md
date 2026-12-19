@@ -129,17 +129,14 @@ upgrades (it reuses your existing install location and shortcuts).
 
 ### Code signing
 
-The Windows builds (`TalQ-…-Setup.exe` and the `talq.exe` inside) are
-Authenticode-signed with a self-signed certificate.
-Windows does not trust that certificate by itself, so it treats the publisher
-as unverified: SmartScreen will usually show "Windows protected your PC" for a new
-release (More info → Run anyway), and Microsoft Defender may flag it too.
+The Windows builds are Authenticode-signed: the installer and every program file inside it. Since 1.6.0 the
+certificate comes from a public certificate authority (Certum), so Windows shows the publisher as
+**Open Source Developer Kalin Bogatzevski**. SmartScreen may still ask about a release that few people have
+downloaded yet (More info → Run anyway).
 
 To check a download, run `Get-FileHash .\TalQ-v<version>-Setup.exe -Algorithm SHA256`
 in PowerShell and compare the result with the `.sha256` file published next to
-the installer on the release page. If they match and Defender still flags it,
-restore it from quarantine once, or add a per-machine Defender exclusion for the
-install folder.
+the installer on the release page.
 
 ## Requirements
 

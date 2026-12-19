@@ -1049,6 +1049,7 @@ int main(int argc, char *argv[])
     UserStatusManager userStatus(&api, &auth);
     DebugMonitor debug;
     AppSettings appSettings;
+    appSettings.restoreAutoStartChoiceOnce();
 
     // ── Warm-up phase (behind the splash) ──────────────────────────────────
     // Kalin's request: pay the cold, one-time device cost HERE, with the splash

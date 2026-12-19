@@ -63,4 +63,7 @@ public:
 
     Q_INVOKABLE bool isAutoStart() const;
     Q_INVOKABLE void setAutoStart(bool enabled);
+    // Silent updates before 1.9.4 switched autostart back on after it had been switched off in
+    // Settings. Puts that choice back, once; later the installer keeps it by itself.
+    void restoreAutoStartChoiceOnce();
 };
