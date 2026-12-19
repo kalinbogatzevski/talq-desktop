@@ -314,10 +314,10 @@ void PollDialog::applyPoll(const QJsonObject &poll)
     m_meta->setText(meta.join(QStringLiteral(" · ")));
 
     QStringList notes;
+    // Of an open poll the server says 0 also when it only keeps the number to itself (until this
+    // user has voted), so "no votes yet" is never known.
     if (numVoters == 0 && m_pollStatus == 1)
         notes << tr("Nobody voted");
-    else if (numVoters == 0)
-        notes << tr("No votes yet");
     if (numVoters > 0)
         notes << (numVoters == 1 ? tr("1 person voted") : tr("%1 people voted").arg(numVoters));
     if (m_pollStatus == 0 && hidden)

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.9.3 "Koleda" — BETA (2026-12-19)
+
+### Fixed
+* **A poll no longer says "No votes yet" when there are votes.** The server keeps the number to itself until you have
+  voted, so the poll window now leaves it out until then.
+
 ## v1.9.2 "Koleda" — BETA (2026-12-19)
 
 ### Changed
