@@ -412,15 +412,17 @@ MessageLayout LayoutEngine::computeLayout(
     // changes when someone votes would reflow history under the reader) and
     // keeps voting off the paint path entirely.
     if (ml.pollId > 0) {
-        // Two lines of question at most, plus the action row.
+        // The icon with two lines of question at most, one row (Vote, or the answer that
+        // leads) and the line under it. What the row says never changes the height.
         QFont qf = theme.bodyFont();
         qf.setBold(true);
         const QFontMetrics qfm(qf);
-        const qreal innerW = contentW - 2 * 12.0;
+        const qreal innerW = contentW - 2 * kPollCardPad - kPollIconSize - kPollCardGap;
         QRect need = qfm.boundingRect(QRect(0, 0, int(innerW), 0),
                                       Qt::TextWordWrap, ml.pollQuestion);
         const qreal qh = qMin(qreal(need.height()), qreal(qfm.lineSpacing() * 2));
-        const qreal cardH = 12.0 + qh + 8.0 + 18.0 + 12.0;   // pad + q + gap + action + pad
+        const qreal cardH = kPollCardPad + qMax(qh, kPollIconSize) + kPollCardGap + kPollRowHeight
+            + 6.0 + QFontMetrics(theme.timeFont()).height() + kPollCardPad;
         ml.pollRect = QRectF(contentX, y, contentW, cardH);
         y += cardH + 4;
     }

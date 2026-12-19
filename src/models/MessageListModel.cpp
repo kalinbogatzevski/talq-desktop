@@ -1487,6 +1487,7 @@ void MessageListModel::onMessagesReceived(const QJsonArray &messages)
             if (made != madeTopics.cend())
                 fileAsTopicRoot(m, made.value());   // (a copy read too early; its cached JSON goes in with the batch)
         }
+        if (m.isSystem && m.pollId > 0) emit pollTouched(m_token, m.pollId);
         if (m.systemMessage == QLatin1String("history_cleared")) {
             // Whole-conversation clear (DELETE /chat/{token}) — purge locally on
             // every device that receives the event (actor + peer). Upstream says

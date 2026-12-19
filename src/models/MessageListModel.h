@@ -377,6 +377,8 @@ signals:
     void historyUntilSettled(int messageId, bool found);
     void loadingChanged();
     void conversationTokenChanged();
+    // Somebody voted in a poll of this room, or it ended (the room's own notice says so).
+    void pollTouched(const QString &token, int pollId);
     void messageSent();
     void errorOccurred(const QString &error);
     // An editMessage() call has ended, either way (after the row was updated on

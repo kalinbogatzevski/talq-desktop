@@ -1,6 +1,8 @@
 #include "ChatPainter.h"
 #include "core/AudioPlayer.h"
+#include "core/PollCardService.h"
 #include "painter/ChatClock.h"
+#include "painter/VectorIcons.h"
 #include "core/MarkdownHtml.h"
 #include "core/OwnMessage.h"
 #include "LayoutEngine.h"
@@ -130,6 +132,8 @@ ChatPainter::ChatPainter(QWidget *parent)
     // full of links answers in a burst, so the re-layout is coalesced rather than
     // run once per answer. A picture arriving changes nothing but pixels.
     m_linkPreviews = new LinkPreviewService(this);
+    m_polls = new PollCardService(this);
+    connect(m_polls, &PollCardService::changed, this, qOverload<>(&QWidget::update));
     m_transcripts = new VoiceTranscriptService(this);
     // A voice card's bars arriving change no height: a repaint shows them.
     m_waveforms = new VoiceWaveform(this);
@@ -253,6 +257,7 @@ void ChatPainter::setModel(MessageListModel *mdl)
     m_model = mdl;
     m_linkPreviews->setApi(m_model ? m_model->api() : nullptr);
     m_transcripts->setApi(m_model ? m_model->api() : nullptr);
+    m_polls->setApi(m_model ? m_model->api() : nullptr);
     m_reactionWho->setApi(m_model ? m_model->api() : nullptr);
 
     // Clear file preview caches on model switch (avatars persist across conversations)
@@ -275,6 +280,7 @@ void ChatPainter::setModel(MessageListModel *mdl)
         connect(m_model, &QAbstractItemModel::rowsRemoved, this, &ChatPainter::onRowsRemoved);
         connect(m_model, &QAbstractItemModel::dataChanged, this, &ChatPainter::onDataChanged);
         connect(m_model, &QAbstractItemModel::modelReset, this, &ChatPainter::onModelReset);
+        connect(m_model, &MessageListModel::pollTouched, m_polls, &PollCardService::touch);
         connect(m_model, &MessageListModel::unreadBoundaryChanged, this, [this]() {
             setUnreadBoundary(m_model->unreadBoundary());
         });
@@ -312,6 +318,7 @@ void ChatPainter::setMyUserId(const QString &id)
     // is not shown to this one.
     m_linkPreviews->clear();
     m_transcripts->setAccount(id);
+    m_polls->clear();               // the user's own votes are in them
     m_reactionWho->clear();         // names fetched as the previous user are not for this one
     m_reactionTip = {};
     clearLayoutCaches();          // isOwn flips → all rows invalid
@@ -4046,46 +4053,141 @@ void ChatPainter::paintReplyQuote(QPainter *p, const MessageLayout &ml, qreal of
 // ─── File attachment ────────────────────────────────
 
 
-// Poll card — a bordered panel carrying the question and a Vote affordance.
+// Poll card — the question, then one row: "Vote" until the user has voted, after that the
+// answer that leads (or won) with its share filling the row, as in the poll window.
 //
 // Deliberately NOT an interactive in-bubble surface. The chat is laid out once
 // and scrolled, so a row whose height changed when someone voted would reflow
 // history under the reader; and painting option rows, hover states and
 // hit-testing into the bubble is exactly the shape that produced the
 // reaction-pill hit-test drift this codebase already had to fix once. The
-// options, counts and voting live in a dialog that this card opens, which
-// keeps the row a predictable height and keeps voting off the paint path.
-//
-// Colours reuse the accent-tint pair, which theme-conformance-test already
-// scores against itself, so no new ink/fill pair is introduced here.
+// options, counts and voting live in a dialog that a click anywhere on the card
+// opens, which keeps the row a predictable height and keeps voting off the paint path.
 void ChatPainter::paintPollCard(QPainter *p, const MessageLayout &ml, qreal offsetY)
 {
     if (ml.pollId <= 0 || ml.pollRect.isNull()) return;
+    const QString token = m_model ? m_model->conversationToken() : QString();
+    m_polls->observe(token, ml.pollId);      // only queues
+    const talq::PollCard card = m_polls->lookup(token, ml.pollId);
+
     const QRectF pr = ml.pollRect.translated(0, offsetY);
     p->save();
     p->setRenderHint(QPainter::Antialiasing, true);
-    p->setBrush(m_theme.accentSoft);
-    p->setPen(QPen(m_theme.accent, 1.0));
+    // The same quiet well as a transcript's, so it sits in either bubble.
+    QColor well = m_theme.isLight ? m_theme.textPrimary : m_theme.bgPrimary;
+    well.setAlphaF(m_theme.isLight ? 0.05f : 0.5f);
+    QColor edge = m_theme.textMuted;
+    edge.setAlphaF(0.45f);
+    p->setBrush(well);
+    p->setPen(QPen(edge, 1.0));
     p->drawRoundedRect(pr.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
 
+    // The icon.
+    const QRectF tile(pr.left() + kPollCardPad, pr.top() + kPollCardPad, kPollIconSize, kPollIconSize);
+    p->setPen(Qt::NoPen);
+    p->setBrush(m_theme.accentSoft);
+    p->drawRoundedRect(tile, 9, 9);
+    VectorIcons::draw(*p, QStringLiteral("poll"), tile.adjusted(7, 7, -7, -7), m_theme.accentSoftInk);
+
+    // The question, beside it.
     QFont qf = m_theme.bodyFont();
     qf.setBold(true);
-    p->setFont(qf);
-    p->setPen(m_theme.accentSoftInk);
-    const QFontMetrics qfm(qf);
-    const QRectF qr(pr.left() + 12, pr.top() + 12,
-                    pr.width() - 24,
-                    qMax(qreal(0), qMin(qreal(qfm.lineSpacing() * 2),
-                                        pr.height() - 12 - 18 - 12)));
-    p->drawText(qr, Qt::TextWordWrap | Qt::AlignTop | Qt::AlignLeft, ml.pollQuestion);
+    const QFontMetricsF qfm(qf);
+    const qreal qLeft = tile.right() + kPollCardGap;
+    const qreal rowTop = pr.bottom() - kPollCardPad - QFontMetrics(m_theme.timeFont()).height() - 6.0 - kPollRowHeight;
+    const QRectF qr(qLeft, tile.top(), pr.right() - kPollCardPad - qLeft, rowTop - kPollCardGap - tile.top());
+    p->setPen(m_theme.textPrimary);
+    drawTwoLines(p, qf, ml.pollQuestion, qr);
 
-    QFont af = m_theme.timeFont();
-    af.setBold(true);
-    p->setFont(af);
-    p->drawText(QRectF(pr.left() + 12, pr.bottom() - 12 - 18, pr.width() - 24, 18),
-                Qt::AlignVCenter | Qt::AlignLeft,
-                QStringLiteral("\U0001F4CA  ") + tr("Poll — click to vote or see results"));
+    // The row.
+    const QRectF row(pr.left() + kPollCardPad, rowTop, pr.width() - 2 * kPollCardPad, kPollRowHeight);
+    const bool open = card.kind == talq::PollCard::Kind::Vote || card.kind == talq::PollCard::Kind::Unknown;
+    QFont rf = m_theme.bodyFont();
+    if (open) {
+        p->setPen(Qt::NoPen);
+        p->setBrush(m_theme.accentSoft);
+        p->drawRoundedRect(row, 8, 8);
+        rf.setBold(true);
+        p->setFont(rf);
+        p->setPen(m_theme.accentSoftInk);
+        p->drawText(row, Qt::AlignCenter, card.kind == talq::PollCard::Kind::Vote ? tr("Vote") : tr("Open the poll"));
+    } else {
+        QPainterPath shape;
+        shape.addRoundedRect(row.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
+        QColor ground = m_theme.textPrimary;
+        ground.setAlphaF(0.05f);
+        p->fillPath(shape, ground);
+        if (card.share > 0.0) {
+            p->save();
+            p->setClipPath(shape, Qt::IntersectClip);
+            QColor fill = card.mine ? m_theme.accent : m_theme.textPrimary;
+            fill.setAlphaF(card.mine ? 0.24f : 0.10f);
+            p->fillRect(QRectF(row.left(), row.top(), row.width() * card.share, row.height()), fill);
+            p->restore();
+        }
+        qreal left = row.left() + 12, right = row.right() - 12;
+        if (card.mine) {
+            const QRectF disc(left, row.center().y() - 8, 16, 16);
+            p->setPen(Qt::NoPen);
+            p->setBrush(m_theme.accent);
+            p->drawEllipse(disc);
+            p->setPen(QPen(m_theme.controlInk, 1.9, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p->setBrush(Qt::NoBrush);
+            p->drawPolyline(QPolygonF({disc.topLeft() + QPointF(4.4, 8.3), disc.topLeft() + QPointF(7.0, 11.0),
+                                       disc.topLeft() + QPointF(11.8, 5.4)}));
+            left = disc.right() + 8;
+        }
+        rf.setWeight(card.ended ? QFont::DemiBold : QFont::Normal);
+        p->setPen(m_theme.textPrimary);
+        if (card.kind == talq::PollCard::Kind::Answer) {
+            QFont nf = m_theme.bodyFont();
+            nf.setBold(true);
+            const QString percent = QStringLiteral("%1%").arg(qRound(card.share * 100));
+            const qreal w = QFontMetricsF(nf).horizontalAdvance(percent) + 2;
+            p->setFont(nf);
+            p->drawText(QRectF(right - w, row.top(), w, row.height()), Qt::AlignRight | Qt::AlignVCenter, percent);
+            right -= w + 10;
+        }
+        p->setFont(rf);
+        const QString says = card.kind == talq::PollCard::Kind::Nobody ? tr("No votes") : card.answer;
+        p->drawText(QRectF(left, row.top(), right - left, row.height()), Qt::AlignLeft | Qt::AlignVCenter,
+                    QFontMetricsF(rf).elidedText(says, Qt::ElideRight, right - left));
+    }
+
+    // The line under it.
+    QColor quiet = m_theme.textPrimary;
+    quiet.setAlphaF(0.72f);
+    p->setPen(quiet);
+    p->setFont(m_theme.timeFont());
+    const QRectF foot(row.left() + 1, row.bottom() + 6.0, row.width() - 2, pr.bottom() - kPollCardPad - row.bottom() - 6.0);
+    p->drawText(foot, Qt::AlignLeft | Qt::AlignVCenter,
+                QFontMetricsF(m_theme.timeFont()).elidedText(card.foot.isEmpty() ? tr("Poll") : card.foot,
+                                                             Qt::ElideRight, foot.width()));
     p->restore();
+}
+
+// At most two lines, the second cut with an ellipsis; centred in `r` when there is but one.
+void ChatPainter::drawTwoLines(QPainter *p, const QFont &font, const QString &text, const QRectF &r)
+{
+    const QFontMetricsF fm(font);
+    QTextLayout layout(text.simplified(), font);
+    QStringList lines;
+    layout.beginLayout();
+    while (lines.size() < 2) {
+        QTextLine line = layout.createLine();
+        if (!line.isValid()) break;
+        line.setLineWidth(r.width());
+        lines << (lines.size() == 1 ? fm.elidedText(layout.text().mid(line.textStart()), Qt::ElideRight, r.width())
+                                    : layout.text().mid(line.textStart(), line.textLength()));
+    }
+    layout.endLayout();
+    p->setFont(font);
+    const qreal lineH = fm.lineSpacing();
+    qreal y = r.top() + qMax<qreal>(0, (r.height() - lineH * lines.size()) / 2.0);
+    for (const QString &line : std::as_const(lines)) {
+        p->drawText(QRectF(r.left(), y, r.width(), lineH), Qt::AlignLeft | Qt::AlignVCenter, line);
+        y += lineH;
+    }
 }
 
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.9.1 LANGUAGES CXX)
+project(talq VERSION 1.9.2 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -154,6 +154,8 @@ qt_add_executable(talq
     src/core/MediaStreamSource.cpp
     src/core/VideoPlayer.h
     src/core/VideoPlayer.cpp
+    src/core/PollCardService.h
+    src/core/PollCardService.cpp
     src/core/VoiceWaveform.h
     src/core/VoiceWaveform.cpp
     src/core/PlayedVoiceStore.h

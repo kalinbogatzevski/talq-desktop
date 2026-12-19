@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.9.2 "Koleda" — BETA (2026-12-19)
+
+### Changed
+* **A poll shows how it stands right in the chat.** Until you vote, its card has a Vote button and says how many have
+  voted; after that it shows the answer that leads with its share, and at the end the one that won. Your own choice is
+  ticked. The card follows by itself when somebody votes or the poll ends.
+
 ## v1.9.1 "Koleda" — BETA (2026-12-19)
 
 ### Changed

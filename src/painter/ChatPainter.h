@@ -22,6 +22,7 @@
 #include "core/PlayedVoiceStore.h"
 
 class AudioPlayer;
+class PollCardService;
 
 /**
  * Character-level text selection state, spanning one or more messages.
@@ -155,6 +156,7 @@ public:
     QRectF jumpButtonRect() const;
     // Say (trackedCardMoved) whenever that card moves. 0 = no more.
     void trackCard(int messageId, int fileId);
+    PollCardService *polls() const { return m_polls; }
     // The pictures of the album (core/AlbumLogic.h) the message `messageId` is in,
     // in order, for the viewer to step through; empty when it is not in one.
     // `position` gets where that message's picture is in the list (-1 when it is
@@ -413,6 +415,8 @@ private:
     void paintReplyQuote(QPainter *p, const MessageLayout &ml, qreal offsetY);
     // Poll card. Non-interactive by design - the dialog does the voting.
     void paintPollCard(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    static void drawTwoLines(QPainter *p, const QFont &font, const QString &text, const QRectF &r);
+    PollCardService *m_polls = nullptr;
     void paintFileAttachment(QPainter *p, const MessageLayout &ml, qreal offsetY);
     // Albums (core/AlbumLogic.h): the bubble behind a block that has a caption or
     // pills, one photo's tile, and the marks of one photo (jump highlight, selection).

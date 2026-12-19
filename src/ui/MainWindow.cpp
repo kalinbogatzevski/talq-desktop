@@ -15,6 +15,7 @@
 #include "ImageClipboard.h"
 #include "ImageViewerDialog.h"
 #include "core/AudioPlayer.h"
+#include "core/PollCardService.h"
 #include "core/VideoPlayer.h"
 #include "ui/VideoSurface.h"
 #include "core/GeoLocation.h"
@@ -2785,6 +2786,9 @@ void MainWindow::buildChatPage()
                                        || myType == RoomParticipant::GuestModerator,
                                    this);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dlg, &QDialog::finished, m_chatPainter, [this, token, pollId]() {
+            m_chatPainter->polls()->touch(token, pollId);
+        });
         dlg->show();
     });
 
