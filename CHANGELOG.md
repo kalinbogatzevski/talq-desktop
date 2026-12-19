@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.9.5 "Koleda" — BETA (2026-12-19)
+
+### Improved
+* **TalQ starts much faster.** It remembered what it knows about its sound and video parts in a place Windows may clean
+  and other programs may overwrite, and then checked every part again, often 10 seconds and more. It now keeps that in
+  a folder of its own, so only the first start and the first one after an update take longer.
+* **The welcome picture comes first**, so a longer start no longer looks as if nothing happens.
+* **"TalQ for your phone" opens Google Play.** The QR code in Settings used to lead to the download page on GitHub.
+
+### Fixed
+* **Uninstalling closes TalQ first.** It used to stay in the tray, with most of its files left on the disk.
+
 ## v1.9.4 "Koleda" — BETA (2026-12-19)
 
 ### Added

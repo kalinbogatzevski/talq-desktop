@@ -5,14 +5,14 @@
 ; replaces the old separate "Update" installer — one .exe, both modes.
 AppId={{B7E2A6F4-3D14-4F2A-9B5E-0A1C8F4E2D31}}
 AppName=TalQ
-AppVersion=1.9.4
+AppVersion=1.9.5
 AppPublisher=TalQ
 AppPublisherURL=https://github.com/kalinbogatzevski/talq-desktop
 DefaultDirName={localappdata}\Programs\TalQ
 PrivilegesRequired=lowest
 DefaultGroupName=TalQ
 OutputDir=..\dist
-OutputBaseFilename=TalQ-v1.9.4-Setup
+OutputBaseFilename=TalQ-v1.9.5-Setup
 SetupIconFile=..\resources\talq.ico
 UninstallDisplayIcon={app}\talq.exe
 WizardImageFile=..\resources\talq-wizard.bmp
@@ -86,7 +86,7 @@ Name: "autostart"; Description: "Start TalQ when Windows starts"; GroupDescripti
 ; the silent update abort ("marked read-only"); nothing of ours should be read-only.
 
 [Files]
-Source: "..\dist\TalQ-v1.9.4-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
+Source: "..\dist\TalQ-v1.9.5-win64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
 
 [Icons]
 Name: "{group}\TalQ"; Filename: "{app}\talq.exe"; Tasks: startmenuicon
@@ -98,6 +98,11 @@ Name: "{autodesktop}\TalQ"; Filename: "{app}\talq.exe"; Tasks: desktopicon
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TalQ"; ValueType: string; ValueData: """{app}\talq.exe"""; Flags: uninsdeletevalue; Tasks: autostart; Check: AutostartWanted
 ; Writes nothing. Removes the value at uninstall also when it was switched on in TalQ's Settings.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TalQ"; ValueType: none; Flags: uninsdeletevalue dontcreatekey
+
+[UninstallDelete]
+; What GStreamer remembered about the plugins (core/MediaRegistry.h); the person's own data stays.
+Type: files; Name: "{localappdata}\TalQ\media-registry-*.bin"
+Type: dirifempty; Name: "{localappdata}\TalQ"
 
 [Run]
 Filename: "{app}\talq.exe"; Description: "Launch TalQ"; Flags: nowait postinstall
@@ -268,12 +273,12 @@ begin
             (Pos('autostart', Asked) > 0);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// Ends the TalQ (and its plugin scanner) that runs from this install folder, no other copy.
+procedure CloseRunningTalq;
 var
-  ResultCode, Waited: Integer;
-  Dir, Script, Busy: String;
+  ResultCode: Integer;
+  Dir, Script: String;
 begin
-  Result := '';  // empty string = proceed with the install
   Dir := ExpandConstant('{app}');
   StringChangeEx(Dir, #39, #39 + #39, True);
   Script := '$dir = ' + #39 + Dir + #39 +
@@ -285,6 +290,32 @@ begin
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
        '-NoProfile -NonInteractive -Command ' + AddQuotes(Script),
        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+// Uninstalling does not close a running program by itself: TalQ stayed in the tray and its DLLs on
+// the disk. This step comes after the person has confirmed.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Waited: Integer;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  CloseRunningTalq;
+  Waited := 0;
+  while not FileIsFree(ExpandConstant('{app}\talq.exe'), 0) and (Waited < 10000) do begin
+    Sleep(250);
+    Waited := Waited + 250;
+  end;
+  Sleep(1000);  // the DLLs follow the program a moment later
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode, Waited: Integer;
+  Busy: String;
+begin
+  Result := '';  // empty string = proceed with the install
+  CloseRunningTalq;
   // A killed process lets go of its files a moment later, longer on a slow PC.
   LoadShippedDlls;
   Log('Checking that no DLL or EXE of the install is in use.');

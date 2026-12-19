@@ -14,11 +14,11 @@ namespace TalQUpdates {
     constexpr auto kGithubApi     =
         "https://api.github.com/repos/kalinbogatzevski/talq-desktop/releases/latest";
     // "TalQ for your phone" (Settings > Account): the QR code's one link, the
-    // Android app's public releases. Empty hides the entry.
+    // Android app on Google Play. Empty hides the entry.
     constexpr auto kPhoneAppUrl   =
-        "https://github.com/kalinbogatzevski/talq-android/releases";   // newest first, pre-releases too
+        "https://play.google.com/store/apps/details?id=io.github.kalinbogatzevski.talq";
     constexpr auto kPhoneAppHint  = QT_TRANSLATE_NOOP("PhoneAppDialog",
-        "Scan with your phone's camera and download the newest APK.");
+        "Scan with your phone's camera to get TalQ from Google Play.");
 }
 
 #include <functional>

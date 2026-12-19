@@ -204,6 +204,9 @@ protected:
         QSplashScreen::hideEvent(e);
     }
 
+    // Qt hides a splash that is clicked; during a long first start that looks like a dead program.
+    void mousePressEvent(QMouseEvent *) override {}
+
     void drawContents(QPainter *p) override
     {
         p->save();
@@ -258,6 +261,7 @@ private:
 #include "core/DebugMonitor.h"
 #include "core/HangWatch.h"
 #include "core/AppSettings.h"
+#include "core/MediaRegistry.h"
 #include "core/EmojiData.h"
 #include "core/TalqLog.h"
 #include "core/ShutdownWatchdog.h"
@@ -403,6 +407,7 @@ int main(int argc, char *argv[])
         // scripts.
         std::string scanner = appDir + "/gst-plugin-scanner.exe";
         qputenv("GST_PLUGIN_SCANNER", QByteArray::fromStdString(scanner));
+        talq::useOwnMediaRegistry();
     }
 
     // Hidden headless CallManager self-test (core/CallSelfTest.h). Like the probe
@@ -619,8 +624,6 @@ int main(int argc, char *argv[])
     // adding the default). Same line layout; GST_DEBUG above still sets levels.
     TalqGstLog::install();
 
-    gst_init(&argc, &argv);
-
     // 0.62.3 — ONE-TIME video quality-defaults migration.
     //
     // 0.62.2 lowered the screen-share default to 1080p and confirmed the camera
@@ -653,109 +656,11 @@ int main(int argc, char *argv[])
         s.endGroup();
     }
 
-    // B1/B4 (0.53.x robustness) — software-DECODE fallback.
-    // (a) Restore a persisted "this box's HW decoder is broken" latch and demote
-    //     the HW decoder ranks BEFORE any pipeline so decodebin re-plugs software
-    //     from the very first subscriber.
-    {
-        QSettings s("TalQ", "TalQ");
-        if (s.value("Video/forceSoftwareDecode", false).toBool()) {
-            talqForceSoftwareDecode().store(true);
-            talqDemoteHwVideoDecoders();
-            qWarning() << "main: restored Video/forceSoftwareDecode latch -> software video decode";
-        }
-    }
-    // (b) 0.60.2 — the live "d3d11 fault" auto-detect is GONE. It hooked the GStreamer
-    //     log stream and treated a WARNING from gst_d3d11_device_get_video_device_handle
-    //     (E_NOINTERFACE) as proof that hardware decode was broken. That warning is a
-    //     NORMAL adapter-probe result — GStreamer registers a decoder per adapter and
-    //     gates each on that QueryInterface, so a WARP / Basic-Display / virtual adapter
-    //     warns once and is skipped while a real GPU decoder binds and works. Measured
-    //     on the field hardware: the warning fires AND d3d11h264dec decodes 120/120 on
-    //     the RTX 3070. Latching a permanent fault off it forced SOFTWARE decode, which
-    //     burned CPU and made the receive-load governor collapse call quality — the app
-    //     was crippling itself. See the long note above talqGstDecodeFaultProbe's old
-    //     home for the full experiment. A REAL decoder failure still arrives as a hard
-    //     bus ERROR and is handled on the pipeline error path.
-
     QApplication app(argc, argv);
     // Interface zoom (Ctrl+= / Ctrl+-, Settings > Appearance), before any window.
     if (const double z = talq::zoom::stored(); std::fabs(z - 1.0) > 0.01)
         talq::zoom::apply(z);
 
-    // ── Hard dependency gate ────────────────────────────────────────────
-    // TalQ links GStreamer directly and webrtcsrc (Rust) will __fastfail-
-    // abort the ENTIRE process — uncatchable by SEH/SIGABRT/std::terminate
-    // — the instant it cannot find an element it needs (this is exactly
-    // how 0.29.5 killed the called party: `decodebin3` was not deployed).
-    // So a missing media plugin must be caught HERE, before any call is
-    // possible, and TalQ must refuse to run with a clear message rather
-    // than appear to work and then vanish mid-call.
-    {
-        auto have = [](const char *f) {
-            GstElementFactory *e = gst_element_factory_find(f);
-            if (e) { gst_object_unref(e); return true; }
-            return false;
-        };
-        // Every one of these must exist (one representative element per
-        // plugin TalQ's publish/subscribe/audio pipelines depend on).
-        const char *required[] = {
-            "tee","queue","capsfilter","valve","fakesink","funnel",   // coreelements
-            "appsrc","appsink",                                       // app
-            "decodebin3","uridecodebin3",                             // playback (THE 0.29.5 killer)
-            "webrtcbin",                                              // webrtc (publish)
-            "webrtcsrc",                                              // rswebrtc (subscribe)
-            "rtpbin","rtpjitterbuffer",                               // rtpmanager
-            "rtph264pay","rtph264depay","rtpopuspay","rtpopusdepay",  // rtp
-            "dtlssrtpenc","dtlssrtpdec",                              // dtls
-            "nicesrc","nicesink",                                     // nice
-            "srtpenc","srtpdec",                                      // srtp
-            "opusenc","opusdec","opusparse",                          // opus + audioparsers
-            "audioconvert","audioresample","videoconvert","videorate", // conv/resample/CFR
-            "h264parse","jpegdec","level","webrtcdsp",                // parsers/jpeg/meter/aec
-        };
-        // Hardware-optional capabilities: at least one provider must exist.
-        struct Group { const char *label; QStringList alts; };
-        const Group groups[] = {
-            { "camera capture",       {"mfvideosrc","ksvideosrc"} },
-            { "microphone capture",   {"wasapi2src","wasapisrc"} },
-            { "speaker output",       {"wasapi2sink","wasapisink","autoaudiosink"} },
-            { "H.264 encoder",        {"nvh264enc","qsvh264enc","mfh264enc","x264enc","openh264enc"} },
-            { "H.264 decoder",        {"avdec_h264","nvh264dec","qsvh264dec","d3d11h264dec","openh264dec"} },
-            { "VP8/VP9 decoder",      {"vp8dec","vp9dec"} },
-        };
-        QStringList missing;
-        for (const char *f : required)
-            if (!have(f)) missing << QString::fromLatin1(f);
-        for (const Group &g : groups) {
-            bool any = false;
-            for (const QString &a : g.alts) if (have(a.toLatin1().constData())) { any = true; break; }
-            if (!any) missing << (QString::fromLatin1(g.label) + " (need one of: " + g.alts.join(", ") + ")");
-        }
-        if (!missing.isEmpty()) {
-            const QString body = QStringLiteral(
-                "TalQ cannot start: required media components are missing "
-                "from this installation.\n\nMissing:\n  • %1\n\n"
-                "This means the installer or update did not deliver the "
-                "complete GStreamer plugin set. Reinstall TalQ using the "
-                "full installer. (Calls would otherwise crash the app and "
-                "the person you are calling.)")
-                .arg(missing.join("\n  • "));
-            qCritical().noquote() << "[TalQ] DEPENDENCY GATE FAILED — missing:" << missing.join(", ");
-#ifdef Q_OS_WIN
-            MessageBoxW(nullptr,
-                reinterpret_cast<const wchar_t*>(body.utf16()),
-                L"TalQ — missing media components",
-                MB_OK | MB_ICONERROR);
-#else
-            QMessageBox::critical(nullptr, "TalQ — missing media components", body);
-#endif
-            return 2;
-        }
-        qInfo() << "[TalQ] dependency gate passed —"
-                << (int(sizeof(required)/sizeof(required[0])) + int(sizeof(groups)/sizeof(groups[0])))
-                << "media checks OK";
-    }
 
 
     // Single-instance guard (detection ran earlier, before any log setup, so a
@@ -851,15 +756,6 @@ int main(int argc, char *argv[])
             probe.remove();
         }
     }
-
-    // #74 — kick off the background hardware-encoder probe (async, detached).
-    // It narrows the live encoder ladder to what actually works on this GPU so the
-    // hot path never eats a hardware encoder's 30-60s init hang / rapid-reshare
-    // collision. Fail-open: until it completes (or if it never does) encoder
-    // selection uses the full nv → qsv → mf → x264 ladder exactly as before, and
-    // it is a no-op when a fresh cache already exists for this GPU. Primary
-    // instance only (a secondary already returned above).
-    talqMaybeLaunchHwEncoderProbe();
 
     // Bundled body font — Inter (SIL OFL). Registered once for the whole
     // app so every widget inherits a consistent, screen-optimised type.
@@ -961,6 +857,142 @@ int main(int argc, char *argv[])
         // the main window are ready (see below), so the user never reaches an
         // interactive UI that then freezes on a cold device/DLL open.
     }
+
+    // ── GStreamer, behind the splash ────────────────────────────────────
+    // The first start after an install or an update scans every plugin: about 10 s, 40 s on a
+    // slow PC. It runs on a worker while this thread keeps the splash alive; before 1.9.5 it ran
+    // ahead of the splash, and a start looked as if nothing happened.
+    {
+        QElapsedTimer took; took.start();
+        std::atomic<bool> ready{false};
+        QThread *scan = QThread::create([&argc, &argv, &ready]() {
+            gst_init(&argc, &argv);
+            ready.store(true, std::memory_order_release);
+        });
+        scan->start();
+        bool said = false;
+        while (!ready.load(std::memory_order_acquire)) {
+            if (!said && splashKeep && took.elapsed() > 1500) {
+                said = true;
+                splashKeep->showMessage(QStringLiteral("Getting sound and video ready…"),
+                                        Qt::AlignBottom | Qt::AlignHCenter, QColor("#8a8680"));
+            }
+            app.processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+        scan->wait();
+        delete scan;
+        qInfo() << "[TalQ] media plugins ready in" << took.elapsed() << "ms";
+    }
+
+    // B1/B4 (0.53.x robustness) — software-DECODE fallback.
+    // (a) Restore a persisted "this box's HW decoder is broken" latch and demote
+    //     the HW decoder ranks BEFORE any pipeline so decodebin re-plugs software
+    //     from the very first subscriber.
+    {
+        QSettings s("TalQ", "TalQ");
+        if (s.value("Video/forceSoftwareDecode", false).toBool()) {
+            talqForceSoftwareDecode().store(true);
+            talqDemoteHwVideoDecoders();
+            qWarning() << "main: restored Video/forceSoftwareDecode latch -> software video decode";
+        }
+    }
+    // (b) 0.60.2 — the live "d3d11 fault" auto-detect is GONE. It hooked the GStreamer
+    //     log stream and treated a WARNING from gst_d3d11_device_get_video_device_handle
+    //     (E_NOINTERFACE) as proof that hardware decode was broken. That warning is a
+    //     NORMAL adapter-probe result — GStreamer registers a decoder per adapter and
+    //     gates each on that QueryInterface, so a WARP / Basic-Display / virtual adapter
+    //     warns once and is skipped while a real GPU decoder binds and works. Measured
+    //     on the field hardware: the warning fires AND d3d11h264dec decodes 120/120 on
+    //     the RTX 3070. Latching a permanent fault off it forced SOFTWARE decode, which
+    //     burned CPU and made the receive-load governor collapse call quality — the app
+    //     was crippling itself. See the long note above talqGstDecodeFaultProbe's old
+    //     home for the full experiment. A REAL decoder failure still arrives as a hard
+    //     bus ERROR and is handled on the pipeline error path.
+
+    // ── Hard dependency gate ────────────────────────────────────────────
+    // TalQ links GStreamer directly and webrtcsrc (Rust) will __fastfail-
+    // abort the ENTIRE process — uncatchable by SEH/SIGABRT/std::terminate
+    // — the instant it cannot find an element it needs (this is exactly
+    // how 0.29.5 killed the called party: `decodebin3` was not deployed).
+    // So a missing media plugin must be caught HERE, before any call is
+    // possible, and TalQ must refuse to run with a clear message rather
+    // than appear to work and then vanish mid-call.
+    {
+        auto have = [](const char *f) {
+            GstElementFactory *e = gst_element_factory_find(f);
+            if (e) { gst_object_unref(e); return true; }
+            return false;
+        };
+        // Every one of these must exist (one representative element per
+        // plugin TalQ's publish/subscribe/audio pipelines depend on).
+        const char *required[] = {
+            "tee","queue","capsfilter","valve","fakesink","funnel",   // coreelements
+            "appsrc","appsink",                                       // app
+            "decodebin3","uridecodebin3",                             // playback (THE 0.29.5 killer)
+            "webrtcbin",                                              // webrtc (publish)
+            "webrtcsrc",                                              // rswebrtc (subscribe)
+            "rtpbin","rtpjitterbuffer",                               // rtpmanager
+            "rtph264pay","rtph264depay","rtpopuspay","rtpopusdepay",  // rtp
+            "dtlssrtpenc","dtlssrtpdec",                              // dtls
+            "nicesrc","nicesink",                                     // nice
+            "srtpenc","srtpdec",                                      // srtp
+            "opusenc","opusdec","opusparse",                          // opus + audioparsers
+            "audioconvert","audioresample","videoconvert","videorate", // conv/resample/CFR
+            "h264parse","jpegdec","level","webrtcdsp",                // parsers/jpeg/meter/aec
+        };
+        // Hardware-optional capabilities: at least one provider must exist.
+        struct Group { const char *label; QStringList alts; };
+        const Group groups[] = {
+            { "camera capture",       {"mfvideosrc","ksvideosrc"} },
+            { "microphone capture",   {"wasapi2src","wasapisrc"} },
+            { "speaker output",       {"wasapi2sink","wasapisink","autoaudiosink"} },
+            { "H.264 encoder",        {"nvh264enc","qsvh264enc","mfh264enc","x264enc","openh264enc"} },
+            { "H.264 decoder",        {"avdec_h264","nvh264dec","qsvh264dec","d3d11h264dec","openh264dec"} },
+            { "VP8/VP9 decoder",      {"vp8dec","vp9dec"} },
+        };
+        QStringList missing;
+        for (const char *f : required)
+            if (!have(f)) missing << QString::fromLatin1(f);
+        for (const Group &g : groups) {
+            bool any = false;
+            for (const QString &a : g.alts) if (have(a.toLatin1().constData())) { any = true; break; }
+            if (!any) missing << (QString::fromLatin1(g.label) + " (need one of: " + g.alts.join(", ") + ")");
+        }
+        if (!missing.isEmpty()) {
+            if (splashKeep) splashKeep->hide();
+            const QString body = QStringLiteral(
+                "TalQ cannot start: required media components are missing "
+                "from this installation.\n\nMissing:\n  • %1\n\n"
+                "This means the installer or update did not deliver the "
+                "complete GStreamer plugin set. Reinstall TalQ using the "
+                "full installer. (Calls would otherwise crash the app and "
+                "the person you are calling.)")
+                .arg(missing.join("\n  • "));
+            qCritical().noquote() << "[TalQ] DEPENDENCY GATE FAILED — missing:" << missing.join(", ");
+#ifdef Q_OS_WIN
+            MessageBoxW(nullptr,
+                reinterpret_cast<const wchar_t*>(body.utf16()),
+                L"TalQ — missing media components",
+                MB_OK | MB_ICONERROR);
+#else
+            QMessageBox::critical(nullptr, "TalQ — missing media components", body);
+#endif
+            return 2;
+        }
+        qInfo() << "[TalQ] dependency gate passed —"
+                << (int(sizeof(required)/sizeof(required[0])) + int(sizeof(groups)/sizeof(groups[0])))
+                << "media checks OK";
+    }
+
+    // #74 — kick off the background hardware-encoder probe (async, detached).
+    // It narrows the live encoder ladder to what actually works on this GPU so the
+    // hot path never eats a hardware encoder's 30-60s init hang / rapid-reshare
+    // collision. Fail-open: until it completes (or if it never does) encoder
+    // selection uses the full nv → qsv → mf → x264 ladder exactly as before, and
+    // it is a no-op when a fresh cache already exists for this GPU. Primary
+    // instance only (a secondary already returned above).
+    talqMaybeLaunchHwEncoderProbe();
 
     // Core services
     ApiClient api;
