@@ -1,5 +1,6 @@
 #include "ChatPainter.h"
 #include "core/AudioPlayer.h"
+#include "painter/ChatClock.h"
 #include "core/MarkdownHtml.h"
 #include "core/OwnMessage.h"
 #include "LayoutEngine.h"
@@ -611,6 +612,7 @@ void ChatPainter::setScrollY(qreal y)
     if (wasAtBottom != atBottom())
         emit atBottomChanged();
     emit scrollYChanged();
+    reportTrackedCard();
     // Hover and the cursor follow the CONTENT, not just the mouse: a scrollbar
     // drag, a jump to a quoted message and a scrollToBottom all move the rows
     // under a stationary pointer, and the hover bar and code chips stayed on
@@ -3538,6 +3540,9 @@ void ChatPainter::paintEvent(QPaintEvent *)
     // Floats above everything, including the scrollbar's column (it is inset to
     // stay clear of it).
     paintJumpToBottom(&p);
+
+    if (m_trackedMessage != 0)
+        QMetaObject::invokeMethod(this, &ChatPainter::reportTrackedCard, Qt::QueuedConnection);
 }
 
 // ─── Date separator ─────────────────────────────────
@@ -4564,15 +4569,51 @@ void ChatPainter::paintPlayMark(QPainter *p, const QRectF &over)
     p->restore();
 }
 
-// mm:ss, and h:mm:ss only once there is an hour to show.
-QString ChatPainter::formatClock(qint64 ms)
+QString ChatPainter::formatClock(qint64 ms) { return talq::formatClock(ms); }
+
+// ─── A card something is laid over (a playing video) ─
+
+QRectF ChatPainter::videoCardRect(int messageId, int fileId, qreal *radius) const
 {
-    const qint64 total = ms / 1000;
-    const qint64 h = total / 3600, m = (total % 3600) / 60, s = total % 60;
-    if (h > 0)
-        return QStringLiteral("%1:%2:%3").arg(h)
-            .arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
-    return QStringLiteral("%1:%2").arg(m).arg(s, 2, 10, QLatin1Char('0'));
+    for (const MessageLayout &ml : m_layouts) {
+        if (ml.messageId != messageId || ml.fileId != fileId)
+            continue;
+        // Only the picture card: an album's tile is too small to watch, a pill no picture.
+        if (ml.albumIndex >= 0 || !ml.fileHasPreview || ml.fileRect.isEmpty())
+            return {};
+        if (radius)
+            *radius = ml.imageBubble ? PainterTheme::radiusNormal : PainterTheme::radiusSmall;
+        return ml.fileRect.translated(0, -m_scrollY);
+    }
+    return {};
+}
+
+QRectF ChatPainter::jumpButtonRect() const
+{
+    const talq::JumpToBottomLayout jl = jumpToBottomLayout();
+    if (!jl.visible) return {};
+    return QRectF(jl.button.x, jl.button.y, jl.button.w, jl.button.h).adjusted(-4, -4, 4, 4);
+}
+
+void ChatPainter::trackCard(int messageId, int fileId)
+{
+    m_trackedMessage = messageId;
+    m_trackedFile = fileId;
+    m_trackedRect = messageId ? videoCardRect(messageId, fileId) : QRectF();
+}
+
+// The rows move by scrolling and by every re-layout. Scrolling says so at once, so what lies
+// over the card moves with it; a re-layout ends in a paint, which says it after the paint (a
+// widget must not be moved from inside one).
+void ChatPainter::reportTrackedCard()
+{
+    if (m_trackedMessage == 0)
+        return;
+    const QRectF rect = videoCardRect(m_trackedMessage, m_trackedFile);
+    if (rect == m_trackedRect)
+        return;
+    m_trackedRect = rect;
+    emit trackedCardMoved();
 }
 
 void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qreal offsetY)
@@ -4581,7 +4622,7 @@ void ChatPainter::paintFileAttachment(QPainter *p, const MessageLayout &ml, qrea
     bool isImage = ml.fileMime.startsWith(QLatin1String("image/"));
     // A lone video the server makes a preview of: drawn as that picture with
     // the album tile's play mark (LayoutEngine sized it like a picture). A
-    // click still downloads it, as before. Without a preview: the file pill.
+    // click plays it there (MainWindow::playVideo). Without a preview: the file pill.
     const bool videoPoster = ml.fileHasPreview && ml.fileMime.startsWith(QLatin1String("video/"));
 
     if (ml.albumIndex >= 0) {
@@ -4733,7 +4774,7 @@ void ChatPainter::paintAlbumFrame(QPainter *p, const MessageLayout &ml, qreal of
 
 // One photo of an album, cropped to fill its tile (never stretched). A video shows
 // the server's preview when the server makes one, else a plain tile, with a play
-// mark either way; a click on it downloads it, as a video always did.
+// mark either way; a click on it plays it in a window of its own.
 void ChatPainter::paintAlbumTile(QPainter *p, const MessageLayout &ml, const QRectF &fr)
 {
     const bool isVideo = ml.fileMime.startsWith(QLatin1String("video/"));

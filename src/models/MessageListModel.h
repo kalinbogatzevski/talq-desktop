@@ -295,6 +295,12 @@ public:
     void fetchFileBytes(int fileId, qint64 maxBytes, QObject *context,
                         std::function<void(const QByteArray &bytes, const QString &error)> done);
 
+    // Where an attachment's bytes are on the server (a path for ApiClient::getFilePart), empty
+    // when it is not found there. Same lookup as downloadFile; `done` may be called at once.
+    void findFile(int fileId, QObject *context, std::function<void(const QString &urlPath)> done);
+    // An attachment's size as its message says it, 0 when not known.
+    qint64 fileSizeOf(int fileId) const;
+
     // Upload progress (0.0 to 1.0, -1 = no upload)
     Q_PROPERTY(double uploadProgress READ uploadProgress NOTIFY uploadProgressChanged)
     Q_PROPERTY(QString uploadFileName READ uploadFileName NOTIFY uploadProgressChanged)

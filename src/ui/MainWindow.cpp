@@ -15,6 +15,8 @@
 #include "ImageClipboard.h"
 #include "ImageViewerDialog.h"
 #include "core/AudioPlayer.h"
+#include "core/VideoPlayer.h"
+#include "ui/VideoSurface.h"
 #include "core/GeoLocation.h"
 #include "core/ImageCopyLogic.h"
 #include "core/LocalFileName.h"
@@ -407,6 +409,7 @@ MainWindow::~MainWindow()
     // m_imageViewer is likewise constructed with a null parent (own top-level
     // window) — same reasoning, same fix.
     delete m_imageViewer;
+    delete m_videoWindow;        // shows m_video, which goes with the rest
     m_imageViewer = nullptr;
 }
 
@@ -1694,6 +1697,7 @@ void MainWindow::buildChatPage()
         // this feature removes. If it cannot play, say why.
         QMessageBox::warning(this, tr("Cannot play audio"), reason);
     });
+    setupVideo();
     // A voice card's bars come from the clip itself, fetched into the same
     // cache the player plays from, so playing it afterwards downloads nothing.
     m_chatPainter->waveforms()->setFetcher(
@@ -2050,6 +2054,7 @@ void MainWindow::buildChatPage()
             + QStringLiteral("/voice-message-")
             + QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss"))
             + QStringLiteral(".mp3");
+        m_video->pause();       // it would be in the message
         m_recorder->start(path);
     });
     connect(m_composer, &ComposerWidget::voiceRecordCancelled, this, [this]() {
@@ -2789,6 +2794,7 @@ void MainWindow::buildChatPage()
     // thing that knows which part of the row was pressed.
     connect(m_chatPainter, &ChatPainter::audioClicked, this,
             [this](int fileId, const QString &fileName, double frac, bool onTrack) {
+        m_video->pause();
         playAudioAttachment(fileId, fileName, frac, onTrack);
     });
     // The speed chip: one speed for every clip, kept by the player.
@@ -2820,6 +2826,8 @@ void MainWindow::buildChatPage()
             viewer->show();
             viewer->raise();
             viewer->activateWindow();
+        } else if (mime.startsWith(QLatin1String("video/"))) {
+            playVideo(fileId, fileName, messageId);
         } else {
             m_messages->downloadFile(fileId, fileName);
         }
@@ -2964,6 +2972,9 @@ void MainWindow::buildChatPage()
     connect(m_callManager, &CallManager::stateChanged, this, [this]() {
         const CallManager::CallState st = m_callManager->state();
         m_userStatus->setCallActive(st != CallManager::Idle);
+        // A call that rings or starts quiets the video; one started during a call plays on.
+        if (st != CallManager::Idle && !m_callWasActive) m_video->pause();
+        m_callWasActive = st != CallManager::Idle;
         // Our call's room, kept while the call runs (teardown clears the token
         // before it goes Idle). When a call we joined ends, the room list still
         // says "call in progress" there from while we were in it, so the header
@@ -3119,6 +3130,7 @@ void MainWindow::buildChatPage()
     // as AuthManager dropping the capability set and server config on logout.
     connect(m_auth, &AuthManager::loggedInChanged, this, [this]() {
         if (m_auth && !m_auth->isLoggedIn()) {
+            endVideo();      // streamed as this account
             // Transcripts were fetched as this account: every flow and the cache go.
             if (m_chatPainter) {
                 m_chatPainter->transcripts()->clear();
@@ -6644,7 +6656,9 @@ talq::InstallGateInputs MainWindow::installGateInputs()
     // let an install start under a finger resting on a scrollbar. Touch and pen events keep their implicit
     // grab, so their release comes back to TalQ and does not leave Qt's view stuck.
     in.mouseButtonHeld = talq::mouseButtonHeldNow(QApplication::mouseButtons() != Qt::NoButton,
-                                                  m_buttonHeldBySynthesizedPress ? -1 : osMouseButtonsDown());
+                                                  m_buttonHeldBySynthesizedPress ? -1 : osMouseButtonsDown())
+        // Watching a video is using TalQ with the hands off the mouse: no restart in the middle.
+        || (m_video && m_video->wantsToPlay());
     return in;
 }
 
@@ -6983,6 +6997,143 @@ void MainWindow::playAudioAttachment(int fileId, const QString &fileName,
     });
 
     m_messages->saveFileAs(fileId, fileName, dest);
+}
+
+// ─── Videos ─────────────────────────────────────────
+//
+// Streamed while it plays (VideoPlayer), in the message itself. The view is a child of the chat
+// laid over the video's card: ChatPainter says where the card is and when it moves.
+
+void MainWindow::setupVideo()
+{
+    m_video = new VideoPlayer(this);
+    m_videoCard = new VideoSurface(m_video, VideoSurface::Place::Message, m_chatPainter);
+    m_videoCard->hide();
+    m_videoCard->setPassClicks([this](const QMouseEvent *e) {
+        return m_chatPainter->selectionMode() || (e->modifiers() & Qt::ControlModifier);
+    });
+    connect(m_videoCard, &VideoSurface::expandRequested, this, [this]() { showVideoWindow(true); });
+    connect(m_chatPainter, &ChatPainter::trackedCardMoved, this, &MainWindow::placeVideo);
+    connect(m_video, &VideoPlayer::failed, this,
+            [this](int fileId, const QString &fileName, bool network) {
+        if (m_videoWindow) m_videoWindow->hide();
+        placeVideo();
+        if (network) {
+            showToast(tr("The connection was lost. Click the video to try again."));
+            return;
+        }
+        // A kind of video this computer cannot play here: as before, another app's turn.
+        showToast(tr("This video can't be played here. Downloading it to open in another app."));
+        m_messages->downloadFile(fileId, fileName);
+    });
+    m_video->setMayPlay([this]() { return !m_recorder || !m_recorder->isRecording(); });
+    // One sound at a time, whichever way a voice message came to play (it may have been on its way).
+    connect(m_audio, &AudioPlayer::changed, this, [this]() {
+        if (m_audio->isPlaying() && m_video->wantsToPlay()) m_video->pause();
+    });
+    // Another conversation: the card is gone. A video in its own window plays on.
+    connect(m_messages, &MessageListModel::conversationTokenChanged, this, [this]() {
+        m_videoPending = 0;
+        if (m_videoWindow && m_videoWindow->isVisible()) {
+            m_videoMessage = 0;
+            m_chatPainter->trackCard(0, 0);
+        } else {
+            m_video->stop();
+            placeVideo();
+        }
+    });
+}
+
+// Signed out.
+void MainWindow::endVideo()
+{
+    m_videoPending = 0;
+    m_video->stop();
+    if (m_videoWindow) m_videoWindow->hide();
+    placeVideo();
+}
+
+void MainWindow::playVideo(int fileId, const QString &fileName, int messageId)
+{
+    if (fileId <= 0 || (m_videoPending != 0 && m_videoPending == messageId)) return;
+    if (m_audio && m_audio->isPlaying()) m_audio->togglePause();
+    if (m_videoWindow && m_videoWindow->isVisible()) m_videoWindow->hide();
+    const bool same = m_video->isActive() && m_video->fileId() == fileId;
+    m_videoMessage = messageId;
+    m_chatPainter->trackCard(messageId, fileId);
+    m_videoCard->setPoster(m_chatPainter->cachedPreview(fileId));
+    const auto show = [this, fileId, messageId]() {
+        if (m_chatPainter->videoCardRect(messageId, fileId).isEmpty()) showVideoWindow(false);
+        else placeVideo();
+    };
+    if (same) {
+        m_video->play();
+        show();
+    } else {
+        m_video->stop();
+        m_videoCard->hide();
+        m_videoPending = messageId;
+        const qint64 size = m_messages->fileSizeOf(fileId);
+        m_messages->findFile(fileId, this, [this, fileId, fileName, messageId, size, show](const QString &path) {
+            if (messageId != m_videoPending) return;     // another was clicked, or the room left
+            m_videoPending = 0;
+            if (path.isEmpty()) {
+                m_messages->downloadFile(fileId, fileName);   // says why
+                return;
+            }
+            const QPointer<ApiClient> api(m_api);
+            m_video->open(fileId, fileName, size, [api, path](qint64 first, qint64 last) -> QNetworkReply * {
+                return api ? api->getFilePart(path, first, last) : nullptr;
+            });
+            show();
+        });
+    }
+}
+
+// The view over the card: shown, moved and hidden with it.
+void MainWindow::placeVideo()
+{
+    const bool inWindow = m_videoWindow && m_videoWindow->isVisible();
+    qreal radius = 0;
+    const QRectF card = m_videoMessage && m_video->isActive() && !inWindow
+        ? m_chatPainter->videoCardRect(m_videoMessage, m_video->fileId(), &radius) : QRectF();
+    const bool seen = card.intersects(QRectF(m_chatPainter->rect()));
+    if (!seen) {
+        // Scrolled away: it waits where it is.
+        if (m_videoCard->isVisible() && m_video->isActive() && !inWindow) m_video->pause();
+        m_videoCard->hide();
+        if (!m_video->isActive() && m_videoPending == 0) {
+            m_videoMessage = 0;
+            m_chatPainter->trackCard(0, 0);
+        }
+        return;
+    }
+    m_videoCard->setGeometry(card.toRect());
+    m_videoCard->setCornerRadius(radius);
+    const QRectF jump = m_chatPainter->jumpButtonRect();
+    m_videoCard->setHole(jump.intersects(card) ? jump.toAlignedRect().translated(-card.toRect().topLeft()) : QRect());
+    m_videoCard->show();
+}
+
+void MainWindow::showVideoWindow(bool fullScreen)
+{
+    if (!m_videoWindow) {
+        m_videoWindow = new VideoWindow(m_video);
+        connect(m_videoWindow, &VideoWindow::closed, this, [this]() {
+            // Back into its message, if that is still on screen; else it is over.
+            if (m_videoMessage
+                && m_chatPainter->videoCardRect(m_videoMessage, m_video->fileId())
+                       .intersects(QRectF(m_chatPainter->rect()))) {
+                placeVideo();
+            } else {
+                m_video->stop();
+                placeVideo();
+            }
+        });
+    }
+    m_videoWindow->open(m_video->fileName(), m_chatPainter->cachedPreview(m_video->fileId()),
+                        fullScreen, this);
+    placeVideo();
 }
 
 QString MainWindow::audioCachePath(int fileId, const QString &fileName)

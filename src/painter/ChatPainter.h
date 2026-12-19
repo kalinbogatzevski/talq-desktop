@@ -147,6 +147,14 @@ public:
     QVariantMap messageAt(qreal x, qreal y);
     void setHoveredPos(qreal x, qreal y);
     QImage cachedPreview(int fileId) const { return m_previewCache.value(fileId); }
+    // Where a video's picture card is, in this widget's coordinates (it may be scrolled out
+    // of view), with the radius of its corners. Empty when the message is not laid out, or
+    // shows the video as a pill or an album's tile.
+    QRectF videoCardRect(int messageId, int fileId, qreal *radius = nullptr) const;
+    // The jump-to-bottom button, which floats over the cards; empty when it is not shown.
+    QRectF jumpButtonRect() const;
+    // Say (trackedCardMoved) whenever that card moves. 0 = no more.
+    void trackCard(int messageId, int fileId);
     // The pictures of the album (core/AlbumLogic.h) the message `messageId` is in,
     // in order, for the viewer to step through; empty when it is not in one.
     // `position` gets where that message's picture is in the list (-1 when it is
@@ -191,6 +199,7 @@ signals:
     // `messageId` is the message the click was on: an album photo opens THAT
     // message's album (albumPicturesFor), whatever else shares the file.
     void fileClicked(int fileId, const QString &mime, const QString &fileName, int messageId);
+    void trackedCardMoved();
     // An audio attachment was clicked. Separate from fileClicked because it is
     // a TRANSPORT gesture, not an open: it carries where along the track the
     // click landed, so the same signal serves play/pause (a hit on the button)
@@ -504,6 +513,10 @@ private:
     // ── State ──
     MessageListModel *m_model = nullptr;
     AudioPlayer *m_audio = nullptr;
+    void reportTrackedCard();
+    int m_trackedMessage = 0;
+    int m_trackedFile = 0;
+    QRectF m_trackedRect;
     VoiceWaveform *m_waveforms = nullptr;
     PlayedVoiceStore m_played;
     // The message whose card asked to play `fileId`: marked heard when the

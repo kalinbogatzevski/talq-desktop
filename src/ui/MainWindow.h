@@ -58,6 +58,9 @@ class StatusPopover;
 class StatusDot;
 class SelectionBarWidget;
 class ImageViewerDialog;
+class VideoPlayer;
+class VideoSurface;
+class VideoWindow;
 class ImageClipboard;
 class AudioPlayer;
 class VoiceRecorder;
@@ -842,6 +845,19 @@ private:
     // AudioPlayer.h); m_audioCache maps a fileId to the copy already fetched
     // into the cache dir, so replaying a voice message costs no network.
     AudioPlayer *m_audio = nullptr;
+    // A video plays in its own message (m_videoCard, a view laid over the card) or, from its
+    // corner button and for a video without a card, in m_videoWindow. One player for both.
+    VideoPlayer *m_video = nullptr;
+    VideoSurface *m_videoCard = nullptr;
+    QPointer<VideoWindow> m_videoWindow;
+    int m_videoMessage = 0;
+    int m_videoPending = 0;      // its message while its place on the server is looked up
+    void endVideo();
+    bool m_callWasActive = false;
+    void setupVideo();
+    void playVideo(int fileId, const QString &fileName, int messageId);
+    void placeVideo();
+    void showVideoWindow(bool fullScreen);
     VoiceRecorder *m_recorder = nullptr;
     // Where the recording in progress goes: the room and topic open when it was STARTED
     // (VoiceRoomPolicy.h), with the names its toast needs once that room may be gone.

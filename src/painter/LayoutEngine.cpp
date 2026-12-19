@@ -272,8 +272,10 @@ MessageLayout LayoutEngine::computeLayout(
             && ml.replyToText.isEmpty()
             && ml.reactions.isEmpty();
         if (pureImage) {
-            const qreal maxThumbW = ml.isOwn ? 240.0 : 380.0;
-            const qreal maxThumbH = ml.isOwn ? 300.0 : 380.0;
+            // A video plays in its card, so an own one gets the room the others have.
+            const bool small = ml.isOwn && !videoPoster;
+            const qreal maxThumbW = small ? 240.0 : 380.0;
+            const qreal maxThumbH = small ? 300.0 : 380.0;
             // The flush image may use the bubble's full width (no inner padding),
             // capped by the bubble's max width and the per-side thumb cap.
             const qreal imgMaxW = qMin(bubbleMaxWidth - avatarCol - margin, maxThumbW);

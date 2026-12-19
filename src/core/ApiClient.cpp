@@ -822,6 +822,17 @@ QNetworkReply *ApiClient::getAbsoluteUrl(const QString &path, int transferTimeou
     return m_nam.get(req);
 }
 
+QNetworkReply *ApiClient::getFilePart(const QString &path, qint64 first, qint64 last)
+{
+    QNetworkRequest req{QUrl(m_serverUrl + path)};
+    applyBasicAuth(req);
+    req.setTransferTimeout(30'000);      // a stall, not the whole transfer
+    req.setRawHeader("Range", "bytes=" + QByteArray::number(first) + '-' + QByteArray::number(last));
+    // Offsets count the file's own bytes: no compression on the way.
+    req.setRawHeader("Accept-Encoding", "identity");
+    return m_nam.get(req);               // the caller manages its lifetime
+}
+
 QNetworkReply *ApiClient::putAbsoluteUrl(const QString &path, const QByteArray &body)
 {
     QNetworkRequest req{QUrl(m_serverUrl + path)};

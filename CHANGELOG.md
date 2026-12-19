@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.9.0 "Koleda" — BETA (2026-12-19)
+
+### New
+* **Videos play inside the chat.** Click a video and it plays right in its message, without downloading it first: it
+  starts after a few seconds, however long it is. Pause it, drag along the line to any place, turn the sound off, or
+  make it full screen with the corner button or a double click. Scroll it away and it pauses. A kind of video your
+  computer cannot play here is downloaded and opened in another app, as before.
+* **The screen stays on while a video plays**: no screen saver and no lock in the middle of it. Paused or finished,
+  your usual times apply again.
+
+### Improved
+* **Your own videos are shown as large as everyone else's.**
+
 ## v1.8.0 "Koleda" — STABLE (2026-12-18)
 
 The Christmas release. It brings the 1.7.x line to everyone: raised hands and better polls, topics you read once and

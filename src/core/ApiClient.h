@@ -196,6 +196,8 @@ public:
     QNetworkReply *postAbsoluteUrl(const QString &path, const QByteArray &body = QByteArray());
 
     // PUT with absolute path — for WebDAV file uploads
+    // Bytes first..last (inclusive) of a file on the server, for playing it while it is fetched.
+    QNetworkReply *getFilePart(const QString &path, qint64 first, qint64 last);
     QNetworkReply *putAbsoluteUrl(const QString &path, const QByteArray &body);
 
     // Generic WebDAV verb (MKCOL / MOVE / PUT) with an absolute path, used by the

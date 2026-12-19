@@ -4584,6 +4584,25 @@ void MessageListModel::withDavPath(int fileId, std::function<void(const QString 
     done(davPath);
 }
 
+void MessageListModel::findFile(int fileId, QObject *context,
+                                std::function<void(const QString &)> done)
+{
+    const QPointer<QObject> ctx(context);
+    withDavPath(fileId, [this, ctx, done](const QString &path) {
+        if (!ctx) return;
+        done(path.isEmpty() ? QString()
+                            : QStringLiteral("/remote.php/dav/files/") + m_api->davUser()
+                                  + QLatin1Char('/') + ApiClient::encodeDavPath(path));
+    });
+}
+
+qint64 MessageListModel::fileSizeOf(int fileId) const
+{
+    for (const Message &m : m_messages)
+        if (m.fileId == fileId) return m.fileSize;
+    return 0;
+}
+
 void MessageListModel::fetchFileBytes(int fileId, qint64 maxBytes, QObject *context,
                                       std::function<void(const QByteArray &, const QString &)> done)
 {

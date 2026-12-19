@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.8.0 LANGUAGES CXX)
+project(talq VERSION 1.9.0 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -70,7 +70,7 @@ set(GST_INCLUDE_DIRS
     "${GSTREAMER_ROOT}/include"
 )
 set(GST_LIBRARY_DIRS "${GSTREAMER_ROOT}/lib")
-set(GST_LIBRARIES gstreamer-1.0 gstsdp-1.0 gstwebrtc-1.0 gstapp-1.0 gstrtp-1.0 gobject-2.0 glib-2.0 intl)
+set(GST_LIBRARIES gstreamer-1.0 gstsdp-1.0 gstwebrtc-1.0 gstapp-1.0 gstbase-1.0 gstvideo-1.0 gstrtp-1.0 gobject-2.0 glib-2.0 intl)
 
 find_package(Python3 COMPONENTS Interpreter)
 
@@ -150,6 +150,10 @@ qt_add_executable(talq
     src/core/Takeover.cpp
     src/core/AudioPlayer.h
     src/core/AudioPlayer.cpp
+    src/core/MediaStreamSource.h
+    src/core/MediaStreamSource.cpp
+    src/core/VideoPlayer.h
+    src/core/VideoPlayer.cpp
     src/core/VoiceWaveform.h
     src/core/VoiceWaveform.cpp
     src/core/PlayedVoiceStore.h
@@ -212,6 +216,8 @@ qt_add_executable(talq
     src/ui/EmojiPickerWidget.cpp
     src/ui/ImageViewerDialog.h
     src/ui/ImageViewerDialog.cpp
+    src/ui/VideoSurface.h
+    src/ui/VideoSurface.cpp
     src/ui/ImageClipboard.h
     src/ui/ImageClipboard.cpp
     src/core/EmojiData.h
@@ -507,6 +513,9 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 #
 # 1.8.x KEEPS "Koleda": the stable line that promotes the 1.7.x beta, released a week before
 # the day itself. Kalin's word, 2026-12-18: "We keep Koleda".
+#
+# 1.9.x KEEPS "Koleda" too: every release up to 26 December 2026 does, whatever its number.
+# Kalin's word, 2026-12-19. The first release after that day needs a new name. Odd minor: beta.
 set_source_files_properties(src/core/Version.cpp PROPERTIES COMPILE_DEFINITIONS
       "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Koleda\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
