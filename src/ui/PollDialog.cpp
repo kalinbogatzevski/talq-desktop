@@ -3,6 +3,7 @@
 #include "core/ApiClient.h"
 #include "core/TalkRefusalPolicy.h"
 #include "painter/PainterTheme.h"
+#include "ui/PollAnswerRow.h"
 
 #include <QButtonGroup>
 #include <QCheckBox>
@@ -14,17 +15,19 @@
 #include <QLineEdit>
 #include <QHBoxLayout>
 #include <QListWidget>
-#include <QMouseEvent>
-#include <QPainter>
 #include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
+#include <QScreen>
 #include <QSettings>
 #include <QStyle>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 // Which reason Talk's refusal of a vote or a close is (TalkRefusalPolicy.h); its code is never shown.
 static talq::TalkRefusal refusalOf(talq::TalkRequest request, const QJsonObject &data, int status)
@@ -38,7 +41,7 @@ namespace {
 // How often an open poll is asked for again, so the others' votes show.
 constexpr int kPollRefreshMs = 8000;
 // The answers scroll above this height, so the buttons stay on a small screen.
-constexpr int kMaxAnswersHeight = 420;
+constexpr int kMaxAnswersHeight = 460;
 
 PainterTheme dialogTheme()
 {
@@ -50,69 +53,41 @@ PainterTheme dialogTheme()
     return PainterTheme(PainterTheme::themeFromId(id, PainterTheme::Theme::Vivid));
 }
 
-// One answer's share of the people who voted, as a filled track. Says nothing the
-// "3 · 60%" beside the answer does not, so it carries no accessible text of its own.
-class ShareBar : public QWidget
+// Whether Windows shows animations (Settings > Accessibility > Visual effects).
+bool animationsOn()
 {
-public:
-    ShareBar(double share, bool leads, QWidget *parent)
-        : QWidget(parent), m_share(qBound(0.0, share, 1.0)), m_leads(leads)
-    {
-        setFixedHeight(8);
-    }
+#ifdef Q_OS_WIN
+    BOOL on = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0)) return on;
+#endif
+    return true;
+}
 
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        const PainterTheme th = dialogTheme();
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(Qt::NoPen);
-        const qreal r = height() / 2.0;
-        QColor track = th.textMuted;
-        track.setAlphaF(0.22f);
-        p.setBrush(track);
-        p.drawRoundedRect(QRectF(rect()), r, r);
-        if (m_share <= 0.0) return;
-        QColor fill = th.accent;
-        if (!m_leads) fill.setAlphaF(0.55f);
-        p.setBrush(fill);
-        // Never narrower than its own round ends.
-        p.drawRoundedRect(QRectF(0, 0, qMax(qreal(height()), width() * m_share), height()), r, r);
-    }
-
-private:
-    double m_share;
-    bool m_leads;
-};
-
-// An answer's words beside its button. A radio button or check box cannot wrap its own
-// text, so a long answer would be cut off; this wraps, and a click on it is a click on the
-// button.
-class AnswerLabel : public QLabel
+// As high as its content at the width it has, and no higher than the screen. Not adjustSize():
+// that stops at two thirds of the screen, and what did not fit was drawn over the buttons.
+void fitHeight(QDialog *dlg)
 {
-public:
-    AnswerLabel(const QString &text, QAbstractButton *button, QWidget *parent)
-        : QLabel(parent), m_button(button)
-    {
-        setTextFormat(Qt::PlainText);
-        setWordWrap(true);
-        setText(text);
-    }
+    QLayout *l = dlg->layout();
+    l->activate();
+    const int w = qMax(dlg->width(), dlg->minimumWidth());
+    int h = l->hasHeightForWidth() ? l->totalHeightForWidth(w) : l->totalSizeHint().height();
+    if (const QScreen *s = dlg->screen()) h = qMin(h, s->availableGeometry().height() - 60);
+    dlg->resize(w, h);
+}
 
-protected:
-    void mousePressEvent(QMouseEvent *e) override { e->accept(); }
-    void mouseReleaseEvent(QMouseEvent *e) override
-    {
-        if (e->button() == Qt::LeftButton && rect().contains(e->position().toPoint())) {
-            m_button->setFocus(Qt::MouseFocusReason);
-            m_button->click();
-        }
-    }
+// The answers' box: their own height, or less where the screen has no room for all of them.
+int answersHeight(const QDialog *dlg, int wanted)
+{
+    const QScreen *s = dlg->screen();
+    const int room = s ? s->availableGeometry().height() - 360 : kMaxAnswersHeight;
+    return qMin(wanted, qBound(120, room, kMaxAnswersHeight));
+}
 
-private:
-    QAbstractButton *m_button;
-};
+// The question, as the headline it is.
+void styleQuestion(QWidget *w, int px)
+{
+    w->setStyleSheet(QStringLiteral("font-size:%1px; font-weight:600;").arg(px));
+}
 
 } // namespace
 
@@ -129,32 +104,29 @@ PollDialog::PollDialog(ApiClient *api, const QString &token, int pollId, bool mo
     , m_pollId(pollId)
 {
     setWindowTitle(tr("Poll"));
-    setMinimumWidth(420);
+    setMinimumWidth(480);
 
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(20, 18, 20, 16);
-    root->setSpacing(12);
+    root->setContentsMargins(22, 18, 22, 18);
+    root->setSpacing(0);
+
+    m_meta = new QLabel(this);
+    m_meta->setTextFormat(Qt::PlainText);
+    m_meta->setProperty("role", "secondary");
+    root->addWidget(m_meta);
+    root->addSpacing(4);
 
     m_question = new QLabel(tr("Loading…"), this);
+    m_question->setTextFormat(Qt::PlainText);      // what somebody typed
     m_question->setWordWrap(true);
-    m_question->setProperty("role", "title");
-    QFont qf = m_question->font();
-    qf.setBold(true);
-    // Grown in the unit the font has. The app font is pixel-sized (main.cpp),
-    // and pointSizeF() is -1 for such a font, so "+ 1.5" used to ask for 0.5 pt.
-    // (role "title" in AppStyle sets size and weight too, and wins once the
-    // style sheet polishes the label.)
-    if (qf.pixelSize() > 0)
-        qf.setPixelSize(qf.pixelSize() + 2);
-    else
-        qf.setPointSizeF(qf.pointSizeF() + 1.5);
-    m_question->setFont(qf);
+    styleQuestion(m_question, 19);
     root->addWidget(m_question);
+    root->addSpacing(16);
 
     m_optionsHost = new QWidget;
     m_optionsLayout = new QVBoxLayout(m_optionsHost);
-    m_optionsLayout->setContentsMargins(0, 0, 8, 0);
-    m_optionsLayout->setSpacing(10);
+    m_optionsLayout->setContentsMargins(0, 0, 0, 0);
+    m_optionsLayout->setSpacing(8);
     m_scroll = new QScrollArea(this);
     m_scroll->setFrameShape(QFrame::NoFrame);
     m_scroll->setWidgetResizable(true);
@@ -164,25 +136,35 @@ PollDialog::PollDialog(ApiClient *api, const QString &token, int pollId, bool mo
     m_scroll->viewport()->setAutoFillBackground(false);
     m_optionsHost->setAutoFillBackground(false);
     root->addWidget(m_scroll, 1);
+    root->addSpacing(12);
 
     m_status = new QLabel(this);
     m_status->setWordWrap(true);
     m_status->setProperty("role", "secondary");
     root->addWidget(m_status);
+    root->addSpacing(18);
 
-    auto *buttons = new QDialogButtonBox(this);
-    m_voteBtn  = buttons->addButton(tr("Vote"), QDialogButtonBox::AcceptRole);
-    m_closeBtn = buttons->addButton(tr("End poll"), QDialogButtonBox::DestructiveRole);
-    buttons->addButton(QDialogButtonBox::Close)->setProperty("variant", "default");
+    // Ending a poll is for good, so it keeps away from the buttons used every time.
+    auto *buttons = new QHBoxLayout;
+    buttons->setSpacing(8);
+    m_closeBtn = new QPushButton(tr("End poll"), this);
+    auto *close = new QPushButton(tr("Close"), this);
+    m_voteBtn = new QPushButton(tr("Vote"), this);
+    buttons->addWidget(m_closeBtn);
+    buttons->addStretch(1);
+    buttons->addWidget(close);
+    buttons->addWidget(m_voteBtn);
     m_voteBtn->setProperty("variant", "primary");
+    close->setProperty("variant", "default");
     m_closeBtn->setProperty("variant", "danger");
+    m_voteBtn->setDefault(true);
     m_voteBtn->setEnabled(false);
     m_closeBtn->setVisible(false);
-    root->addWidget(buttons);
+    root->addLayout(buttons);
 
     connect(m_voteBtn,  &QPushButton::clicked, this, &PollDialog::submitVote);
     connect(m_closeBtn, &QPushButton::clicked, this, &PollDialog::closePoll);
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(close, &QPushButton::clicked, this, &QDialog::reject);
 
     m_refresh = new QTimer(this);
     m_refresh->setInterval(kPollRefreshMs);
@@ -277,58 +259,65 @@ void PollDialog::applyPoll(const QJsonObject &poll)
         voters[d.value(QStringLiteral("optionId")).toInt(-1)] << (name.isEmpty() ? tr("Guest") : name);
     }
 
+    const PainterTheme theme = dialogTheme();
+    const bool animate = isVisible() && animationsOn();
+    QHash<int, double> shares;
     for (int i = 0; i < options.size(); ++i) {
         const QString text = options.at(i).toString();
         // `votes` is keyed "option-<index>"; an answer nobody chose is left out of it.
         const int count = votes.value(QStringLiteral("option-") + QString::number(i)).toInt(0);
         const double share = numVoters > 0 ? double(count) / numVoters : 0.0;
 
-        auto *row = new QWidget(m_optionsHost);
-        auto *col = new QVBoxLayout(row);
-        col->setContentsMargins(0, 0, 0, 0);
-        col->setSpacing(4);
-        auto *line = new QHBoxLayout;
-        line->setSpacing(4);
-
-        QAbstractButton *btn = single ? static_cast<QAbstractButton *>(new QRadioButton(row))
-                                      : static_cast<QAbstractButton *>(new QCheckBox(row));
-        btn->setAccessibleName(text);
-        btn->setChecked(mine.contains(i));
-        btn->setEnabled(!readOnly);
-        if (m_group) m_group->addButton(btn, i);
-        line->addWidget(btn, 0, Qt::AlignTop);
-        line->addWidget(new AnswerLabel(text, btn, row), 1);
-        m_optionButtons.append(btn);
-        if (results) {
-            const QString tally = QStringLiteral("%1 · %2%").arg(count).arg(qRound(share * 100));
-            auto *number = new QLabel(tally, row);
-            number->setProperty("role", "secondary");
-            line->addSpacing(8);
-            line->addWidget(number, 0, Qt::AlignTop);
-            btn->setAccessibleDescription(count == 1 ? tr("1 vote") : tr("%1 votes").arg(count));
+        talq::PollAnswer answer;
+        answer.text = text;
+        answer.names = voters.value(i).join(QStringLiteral(", "));
+        answer.votes = count;
+        answer.share = share;
+        answer.results = results;
+        answer.mine = mine.contains(i);
+        answer.leads = count > 0 && count == most;
+        answer.open = !readOnly;
+        answer.markColumn = !readOnly || !mine.isEmpty();
+        const double before = m_shares.value(i);
+        QAbstractButton *row;
+        if (single) {
+            auto *one = new talq::PollAnswerRow<QRadioButton>(answer, theme, m_optionsHost);
+            if (animate) one->animateFrom(before);
+            row = one;
+        } else {
+            auto *many = new talq::PollAnswerRow<QCheckBox>(answer, theme, m_optionsHost);
+            if (animate) many->animateFrom(before);
+            row = many;
         }
-        col->addLayout(line);
-        if (results)
-            col->addWidget(new ShareBar(share, count > 0 && count == most, row));
-        if (voters.contains(i)) {
-            auto *names = new QLabel(voters.value(i).join(QStringLiteral(", ")), row);
-            names->setTextFormat(Qt::PlainText);
-            names->setWordWrap(true);
-            names->setProperty("role", "muted");
-            col->addWidget(names);
-        }
+        shares[i] = results ? share : 0.0;
+        if (m_group) m_group->addButton(row, i);
+        m_optionButtons.append(row);
         m_optionsLayout->addWidget(row);
         // Shown now, not when the layout gets round to it: a row still hidden counts for
         // nothing in the height measured below, and the answers got a box 0 pixels high.
         row->show();
 
-        connect(btn, &QAbstractButton::toggled, this, [this]() {
-            if (m_pollStatus == 0) m_voteBtn->setEnabled(true);
-        });
+        connect(row, &QAbstractButton::toggled, this, [this]() { updateVoteButton(); });
     }
+    m_shares = shares;
+    m_mine = mine;
+
+    // Who asks, and how many answers may be given.
+    QStringList meta;
+    const QString asker = poll.value(QStringLiteral("actorDisplayName")).toString();
+    if (!asker.isEmpty()) meta << tr("%1 asks").arg(asker);
+    if (m_pollStatus == 0)
+        meta << (single ? tr("choose one answer") : m_maxVotes > 1 ? tr("choose up to %1").arg(m_maxVotes)
+                                                                  : tr("choose as many as you like"));
+    else
+        meta << tr("ended");
+    m_meta->setText(meta.join(QStringLiteral(" · ")));
 
     QStringList notes;
-    if (m_pollStatus == 1) notes << tr("This poll has ended");
+    if (numVoters == 0 && m_pollStatus == 1)
+        notes << tr("Nobody voted");
+    else if (numVoters == 0)
+        notes << tr("No votes yet");
     if (numVoters > 0)
         notes << (numVoters == 1 ? tr("1 person voted") : tr("%1 people voted").arg(numVoters));
     if (m_pollStatus == 0 && hidden)
@@ -339,8 +328,8 @@ void PollDialog::applyPoll(const QJsonObject &poll)
         notes << tr("You can change your answer");
     m_status->setText(notes.join(QStringLiteral("  ·  ")));
 
-    m_voteBtn->setEnabled(false);
-    m_voteBtn->setVisible(m_pollStatus == 0);
+    m_voteBtn->setText(mine.isEmpty() ? tr("Vote") : tr("Change vote"));
+    updateVoteButton();
     // Only the author or a moderator may end a poll; the server refuses anyone else.
     const bool author = poll.value(QStringLiteral("actorType")).toString() == QLatin1String("users")
         && poll.value(QStringLiteral("actorId")).toString() == m_api->davUser();
@@ -357,10 +346,24 @@ void PollDialog::applyPoll(const QJsonObject &poll)
     m_optionsLayout->activate();
     const int h = m_optionsLayout->hasHeightForWidth() ? m_optionsLayout->totalHeightForWidth(w)
                                                        : m_optionsLayout->sizeHint().height();
-    m_scroll->setFixedHeight(qMin(kMaxAnswersHeight, h));
+    m_scroll->setFixedHeight(answersHeight(this, h));
     if (m_pollStatus == 0) m_refresh->start();
     else m_refresh->stop();
-    adjustSize();
+    fitHeight(this);
+}
+
+// Lit only when pressing it would change something.
+void PollDialog::updateVoteButton()
+{
+    QList<int> chosen;
+    for (int i = 0; i < m_optionButtons.size(); ++i)
+        if (m_optionButtons[i]->isChecked()) chosen.append(i);
+    QList<int> mine = m_mine;
+    std::sort(mine.begin(), mine.end());
+    const bool changed = chosen != mine;
+    m_voteBtn->setEnabled(m_pollStatus == 0 && !m_busy && changed);
+    // Once voted, the button is there only for another choice.
+    m_voteBtn->setVisible(m_pollStatus == 0 && (mine.isEmpty() || changed));
 }
 
 void PollDialog::submitVote()
@@ -458,38 +461,44 @@ PollComposerDialog::PollComposerDialog(QWidget *parent)
     : QDialog(parent)
 {
     setWindowTitle(tr("New poll"));
-    setMinimumWidth(420);
+    setMinimumWidth(480);
 
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(20, 18, 20, 16);
-    root->setSpacing(10);
+    root->setContentsMargins(22, 18, 22, 18);
+    root->setSpacing(0);
 
-    root->addWidget(new QLabel(tr("Question"), this));
+    const auto heading = [this, root](const QString &text) {
+        auto *l = new QLabel(text, this);
+        l->setProperty("role", "secondary");
+        root->addWidget(l);
+        root->addSpacing(6);
+    };
+    heading(tr("Question"));
     m_question = new QLineEdit(this);
     m_question->setPlaceholderText(tr("What do you want to ask?"));
+    styleQuestion(m_question, 15);
     root->addWidget(m_question);
+    root->addSpacing(18);
 
-    root->addWidget(new QLabel(tr("Answers"), this));
-    auto *optionsHost = new QWidget(this);
-    m_optionsLayout = new QVBoxLayout(optionsHost);
+    heading(tr("Answers"));
+    m_answersHost = new QWidget;
+    m_optionsLayout = new QVBoxLayout(m_answersHost);
     m_optionsLayout->setContentsMargins(0, 0, 0, 0);
     m_optionsLayout->setSpacing(6);
-    root->addWidget(optionsHost);
-
-    // Two rows to start: a poll with one answer is not a poll, and asking the
-    // user to press "add" twice before they can type anything is friction for
-    // no reason.
-    addOptionRow();
-    addOptionRow();
-
-    auto *addBtn = new QPushButton(tr("Add answer"), this);
-    addBtn->setProperty("variant", "ghost");
-    connect(addBtn, &QPushButton::clicked, this, [this]() { addOptionRow(); });
-    root->addWidget(addBtn);
+    m_answersScroll = new QScrollArea(this);
+    m_answersScroll->setFrameShape(QFrame::NoFrame);
+    m_answersScroll->setWidgetResizable(true);
+    m_answersScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_answersScroll->setWidget(m_answersHost);
+    m_answersScroll->viewport()->setAutoFillBackground(false);
+    m_answersHost->setAutoFillBackground(false);
+    root->addWidget(m_answersScroll);
+    root->addSpacing(18);
 
     m_multiChoice = new QCheckBox(tr("Allow more than one answer"), this);
     m_hideResults = new QCheckBox(tr("Hide results until the poll ends"), this);
     root->addWidget(m_multiChoice);
+    root->addSpacing(8);
     root->addWidget(m_hideResults);
 
     // Saving as a draft keeps the poll as a reusable template rather than
@@ -497,40 +506,130 @@ PollComposerDialog::PollComposerDialog(QWidget *parent)
     // setDraftsAvailable, called by the owner once capabilities are known.
     m_asDraft = new QCheckBox(tr("Save as a draft instead of posting it"), this);
     m_asDraft->setVisible(false);
+    root->addSpacing(8);
     root->addWidget(m_asDraft);
+    root->addSpacing(20);
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    buttons->button(QDialogButtonBox::Ok)->setText(tr("Create poll"));
-    buttons->button(QDialogButtonBox::Ok)->setProperty("variant", "primary");
-    buttons->button(QDialogButtonBox::Cancel)->setProperty("variant", "default");
-    root->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    auto *buttons = new QHBoxLayout;
+    buttons->setSpacing(8);
+    auto *cancel = new QPushButton(tr("Cancel"), this);
+    m_create = new QPushButton(tr("Create poll"), this);
+    cancel->setProperty("variant", "default");
+    m_create->setProperty("variant", "primary");
+    cancel->setAutoDefault(false);
+    m_create->setAutoDefault(false);      // Enter goes to the next answer
+    buttons->addStretch(1);
+    buttons->addWidget(cancel);
+    buttons->addWidget(m_create);
+    root->addLayout(buttons);
+    connect(m_create, &QPushButton::clicked, this, &QDialog::accept);
+    connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+    connect(static_cast<QCheckBox *>(m_asDraft), &QCheckBox::toggled, this, [this](bool draft) {
+        m_create->setText(draft ? tr("Save draft") : tr("Create poll"));
+    });
 
-    // A poll needs a question and at least two answers, so Ok stays disabled
-    // until it has them rather than letting the server refuse it.
-    auto revalidate = [this, buttons]() {
-        buttons->button(QDialogButtonBox::Ok)->setEnabled(
-            !question().isEmpty() && options().size() >= 2);
-    };
-    connect(m_question, &QLineEdit::textChanged, this, revalidate);
-    for (QLineEdit *e : m_optionEdits)
-        connect(e, &QLineEdit::textChanged, this, revalidate);
+    connect(m_question, &QLineEdit::textChanged, this, &PollComposerDialog::revalidate);
+    connect(m_question, &QLineEdit::returnPressed, this, [this]() {
+        m_optionEdits.first()->setFocus(Qt::TabFocusReason);
+    });
+    // Three to start: a poll with one answer is not a poll, and there is always an empty line
+    // after the last answer, so nothing has to be pressed to add one.
+    for (int i = 0; i < 3; ++i) addOptionRow();
     revalidate();
+    m_question->setFocus();
+}
+
+// Enter belongs to the fields (the next answer), so the window must not take it for "Create".
+void PollComposerDialog::keyPressEvent(QKeyEvent *e)
+{
+    if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
+        if (e->modifiers() & Qt::ControlModifier) {
+            if (m_create->isEnabled()) accept();
+        } else if (m_create->hasFocus() && m_create->isEnabled()) {
+            accept();
+        }
+        return;
+    }
+    QDialog::keyPressEvent(e);
 }
 
 void PollComposerDialog::addOptionRow()
 {
-    auto *e = new QLineEdit(this);
-    e->setPlaceholderText(tr("Answer %1").arg(m_optionEdits.size() + 1));
-    m_optionsLayout->addWidget(e);
+    auto *row = new QWidget(m_answersHost);
+    auto *line = new QHBoxLayout(row);
+    line->setContentsMargins(0, 0, 0, 0);
+    line->setSpacing(4);
+    auto *e = new QLineEdit(row);
+    auto *remove = new QPushButton(QStringLiteral("×"), row);
+    remove->setProperty("variant", "ghost");
+    remove->setProperty("glyph", "true");
+    remove->setFixedSize(30, 30);
+    remove->setStyleSheet(QStringLiteral("font-size:18px;"));
+    remove->setAutoDefault(false);
+    remove->setFocusPolicy(Qt::NoFocus);       // Tab goes from answer to answer
+    remove->setToolTip(tr("Remove this answer"));
+    remove->setAccessibleName(tr("Remove this answer"));
+    QSizePolicy keep = remove->sizePolicy();
+    keep.setRetainSizeWhenHidden(true);
+    remove->setSizePolicy(keep);
+    line->addWidget(e, 1);
+    line->addWidget(remove);
+    m_optionsLayout->addWidget(row);
     m_optionEdits.append(e);
-    // Rows added after construction still have to drive the Ok-button rule.
-    connect(e, &QLineEdit::textChanged, this, [this]() {
-        if (auto *box = findChild<QDialogButtonBox *>())
-            box->button(QDialogButtonBox::Ok)->setEnabled(
-                !question().isEmpty() && options().size() >= 2);
+    m_removeButtons.append(remove);
+    row->show();
+
+    connect(e, &QLineEdit::textChanged, this, [this]() { tidyAnswers(); });
+    connect(e, &QLineEdit::returnPressed, this, [this, e]() {
+        const int i = m_optionEdits.indexOf(e);
+        if (i >= 0 && i + 1 < m_optionEdits.size()) m_optionEdits[i + 1]->setFocus(Qt::TabFocusReason);
     });
+    connect(remove, &QPushButton::clicked, this, [this, e]() {
+        const int i = m_optionEdits.indexOf(e);
+        if (i < 0) return;
+        m_optionEdits.removeAt(i);
+        m_removeButtons.removeAt(i);
+        e->parentWidget()->hide();
+        e->parentWidget()->deleteLater();
+        tidyAnswers();
+        m_optionEdits[qMin(i, int(m_optionEdits.size()) - 1)]->setFocus();
+    });
+    numberAnswers();
+}
+
+// Always an empty line at the end while something is being typed, and never fewer than three.
+void PollComposerDialog::tidyAnswers()
+{
+    while (m_optionEdits.size() < 3 || !m_optionEdits.last()->text().trimmed().isEmpty())
+        addOptionRow();
+    numberAnswers();
+    revalidate();
+}
+
+void PollComposerDialog::numberAnswers()
+{
+    for (int i = 0; i < m_optionEdits.size(); ++i) {
+        // The empty line after the last answer invites; it has nothing to remove.
+        const bool last = i == m_optionEdits.size() - 1;
+        m_optionEdits[i]->setPlaceholderText(last && i >= 2 ? tr("Add another answer") : tr("Answer %1").arg(i + 1));
+        m_removeButtons[i]->setVisible(!last && m_optionEdits.size() > 3);
+    }
+    // As tall as the answers, up to the point where they scroll, with the newest in sight.
+    const int h = m_optionsLayout->sizeHint().height();
+    const int shown = answersHeight(this, h);
+    m_answersScroll->setFixedHeight(shown);
+    if (isVisible()) fitHeight(this);
+    if (h > shown)
+        QTimer::singleShot(0, this, [this]() {
+            if (QWidget *f = focusWidget()) m_answersScroll->ensureWidgetVisible(f, 0, 60);
+        });
+}
+
+// A poll needs a question and at least two answers, so Create stays disabled
+// until it has them rather than letting the server refuse it.
+void PollComposerDialog::revalidate()
+{
+    if (m_create) m_create->setEnabled(!question().isEmpty() && options().size() >= 2);
 }
 
 QString PollComposerDialog::question() const

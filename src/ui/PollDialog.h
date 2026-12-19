@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QStringList>
@@ -49,6 +50,7 @@ private:
     void applyPoll(const QJsonObject &poll);
     void submitVote();
     void closePoll();
+    void updateVoteButton();
     // A vote or close was refused because the poll is not there: say so, offer nothing more.
     void showGone();
 
@@ -57,12 +59,15 @@ private:
     QString     m_token;
     int         m_pollId;
 
+    QLabel       *m_meta = nullptr;       // who asks, how many answers
     QLabel       *m_question = nullptr;
     QLabel       *m_status   = nullptr;
     QScrollArea  *m_scroll   = nullptr;
     QWidget      *m_optionsHost = nullptr;
     QVBoxLayout  *m_optionsLayout = nullptr;
-    QList<QAbstractButton *> m_optionButtons;   // check boxes or radio buttons
+    QList<QAbstractButton *> m_optionButtons;   // PollAnswerRow: check boxes or radio buttons
+    QList<int>    m_mine;                // this user's vote as the server has it
+    QHash<int, double> m_shares;         // what each bar showed last, to grow from
     QPushButton  *m_voteBtn  = nullptr;
     QPushButton  *m_closeBtn = nullptr;
 
@@ -102,11 +107,19 @@ public:
     void        setDraftsAvailable(bool v);
 
 private:
+    void keyPressEvent(QKeyEvent *e) override;
     void addOptionRow();
+    void tidyAnswers();
+    void numberAnswers();
+    void revalidate();
 
     QLineEdit          *m_question = nullptr;
     QVBoxLayout        *m_optionsLayout = nullptr;
     QList<QLineEdit *>  m_optionEdits;
+    QList<QPushButton *> m_removeButtons;       // one beside each answer
+    QWidget            *m_answersHost = nullptr;
+    QScrollArea        *m_answersScroll = nullptr;
+    QPushButton        *m_create = nullptr;
     QAbstractButton    *m_hideResults = nullptr;
     QAbstractButton    *m_multiChoice = nullptr;
     QAbstractButton    *m_asDraft = nullptr;

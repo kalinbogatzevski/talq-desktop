@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.9.1 "Koleda" — BETA (2026-12-19)
+
+### Changed
+* **A new look for polls.** Each answer is one wide row: click it anywhere to choose it. The result fills the row, with
+  the percentage and the votes beside it, and your own choice stands out. The window also says who asks and how many
+  answers you may choose, and "End poll" keeps away from the Vote button.
+* **Writing a poll is quicker.** A new empty line appears after your last answer, Enter goes to the next one, and ×
+  removes an answer.
+
 ## v1.9.0 "Koleda" — BETA (2026-12-19)
 
 ### New
