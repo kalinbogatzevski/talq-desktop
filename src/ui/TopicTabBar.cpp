@@ -1,6 +1,11 @@
 #include "TopicTabBar.h"
 
+#include "core/TopicOrder.h"
+#include "core/TopicTitle.h"
+#include "core/TooltipText.h"
 #include "models/ThreadListModel.h"
+#include "ui/TopicMarks.h"
+#include "ui/TopicMenu.h"
 
 #include <QAbstractItemModel>
 #include <QEvent>
@@ -8,17 +13,8 @@
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QMenu>
-#include <QMessageBox>
-#include <QPainter>
-#include <QPainterPath>
-#include <QPixmap>
 #include <QPushButton>
-#include <QScrollArea>
-#include <QScrollBar>
-#include <QTimer>
-#include <QVBoxLayout>
-#include <QWheelEvent>
+#include <QResizeEvent>
 
 namespace {
 struct Pal {
@@ -58,36 +54,6 @@ Pal pal(PainterTheme::Theme t)
              n(th.inkOn(th.mutedBadge)) };
 }
 
-// The mark of a topic whose notifications are off: a bell with a slash through it,
-// drawn on a 14x14 grid in the chip's own ink. A painted shape, not a glyph or an
-// emoji: a glyph's size and baseline change with the font (an emoji would also be
-// drawn in colour, by a different engine than the rest of the chip).
-QPixmap mutedBellPixmap(const QColor &ink, int size, qreal dpr)
-{
-    QPixmap pm(QSize(size, size) * dpr);
-    pm.setDevicePixelRatio(dpr);
-    pm.fill(Qt::transparent);
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.scale(size / 14.0, size / 14.0);
-    p.setPen(QPen(ink, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.setBrush(Qt::NoBrush);
-    QPainterPath bell;
-    bell.moveTo(2.8, 10.2);
-    bell.cubicTo(4.0, 9.2, 4.3, 8.0, 4.3, 6.4);
-    bell.cubicTo(4.3, 4.5, 5.5, 3.2, 7.0, 3.2);
-    bell.cubicTo(8.5, 3.2, 9.7, 4.5, 9.7, 6.4);
-    bell.cubicTo(9.7, 8.0, 10.0, 9.2, 11.2, 10.2);
-    bell.closeSubpath();
-    p.drawPath(bell);
-    p.drawArc(QRectF(5.6, 10.6, 2.8, 2.2), 180 * 16, 180 * 16);   // the clapper
-    p.drawLine(QPointF(2.2, 2.0), QPointF(11.8, 12.2));            // the slash
-    return pm;
-}
-
-// QMessageBox button styling now lives once in the global app sheet
-// (AppStyle::sheet → "QMessageBox QPushButton"), so the boxes here inherit it
-// like every other message box. No per-box stylesheet needed.
 } // namespace
 
 TopicTabBar::TopicTabBar(QWidget *parent)
@@ -96,43 +62,54 @@ TopicTabBar::TopicTabBar(QWidget *parent)
     setFixedHeight(48);
     applyBarChrome();
 
-    auto *outer = new QVBoxLayout(this);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(0);
+    // [General] [topic...] as many as fit | [+] [15 topics  3 new v]. Nothing scrolls sideways: what does
+    // not fit is in the list the button opens (TopicListPanel).
+    auto *outer = new QHBoxLayout(this);
+    outer->setContentsMargins(14, 0, 12, 0);
+    outer->setSpacing(6);
+    m_row = new QWidget(this);
+    m_row->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    outer->addWidget(m_row, 1);
 
-    m_scroll = new QScrollArea(this);
-    m_scroll->setWidgetResizable(true);
-    m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    m_scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_scroll->setFrameShape(QFrame::NoFrame);
-    outer->addWidget(m_scroll, 1);
+    m_addBtn = new QPushButton(this);
+    m_addBtn->setCursor(Qt::PointingHandCursor);
+    m_addBtn->setFocusPolicy(Qt::NoFocus);
+    m_addBtn->setToolTip(tr("New topic"));
+    m_addBtn->setAccessibleName(tr("New topic"));
+    connect(m_addBtn, &QPushButton::clicked, this, &TopicTabBar::newTopicRequested);
+    outer->addWidget(m_addBtn, 0, Qt::AlignVCenter);
 
-    m_row = new QWidget(m_scroll);
-    m_rowLayout = new QHBoxLayout(m_row);
-    m_rowLayout->setContentsMargins(14, 0, 14, 0);
-    m_rowLayout->setSpacing(6);
-    m_rowLayout->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
-    m_rowLayout->addStretch();
-    m_scroll->setWidget(m_row);
-    // Vertical wheel → horizontal scroll over the strip (see eventFilter).
-    m_scroll->viewport()->installEventFilter(this);
+    m_listBtn = new QPushButton(this);
+    m_listBtn->setObjectName(QStringLiteral("topicListButton"));
+    m_listBtn->setCursor(Qt::PointingHandCursor);
+    m_listBtn->setFocusPolicy(Qt::NoFocus);
+    m_listBtn->setToolTip(tr("All topics (Ctrl+T)"));
+    connect(m_listBtn, &QPushButton::clicked, this, &TopicTabBar::listRequested);
+    outer->addWidget(m_listBtn, 0, Qt::AlignVCenter);
+
+    auto *listLay = new QHBoxLayout(m_listBtn);
+    listLay->setContentsMargins(12, 0, 10, 0);
+    listLay->setSpacing(8);
+    m_listLabel = new QLabel(m_listBtn);
+    m_listNews  = new QLabel(m_listBtn);
+    m_listNews->setObjectName(QStringLiteral("topicNewsCount"));
+    m_listNews->setFixedHeight(PainterTheme::badgeHeight);
+    m_listNews->setAlignment(Qt::AlignCenter);
+    m_listArrow = new QLabel(QStringLiteral("\uE70D"), m_listBtn);   // ChevronDown
+    for (QLabel *l : {m_listLabel, m_listNews, m_listArrow}) {
+        l->setAttribute(Qt::WA_TransparentForMouseEvents);
+        listLay->addWidget(l, 0, Qt::AlignVCenter);
+    }
 
     hide();
 }
 
 void TopicTabBar::applyBarChrome()
 {
+    setAttribute(Qt::WA_StyledBackground);
     const Pal c = pal(m_themeId);
     setStyleSheet(QStringLiteral(
-        "TopicTabBar { background: %1; border-bottom: 1px solid %2; }"
-        "QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {"
-        "  background: transparent; border: none; }"
-        "QScrollBar:horizontal { height: 4px; background: transparent; margin: 0; }"
-        "QScrollBar::handle:horizontal { background: %2; border-radius: 2px;"
-        "  min-width: 24px; }"
-        "QScrollBar::handle:horizontal:hover { background: %3; }"
-        "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
-    ).arg(c.barBg, c.border, c.inkDim));
+        "TopicTabBar { background: %1; border-bottom: 1px solid %2; }").arg(c.barBg, c.border));
 }
 
 void TopicTabBar::changeEvent(QEvent *e)
@@ -146,24 +123,19 @@ void TopicTabBar::changeEvent(QEvent *e)
     }
 }
 
-bool TopicTabBar::eventFilter(QObject *watched, QEvent *e)
+void TopicTabBar::resizeEvent(QResizeEvent *e)
 {
-    if (m_scroll && watched == m_scroll->viewport()
-        && e->type() == QEvent::Wheel) {
-        QScrollBar *h = m_scroll->horizontalScrollBar();
-        if (h && h->maximum() > h->minimum()) {
-            auto *we = static_cast<QWheelEvent *>(e);
-            // Honour a real horizontal wheel; otherwise map the vertical wheel
-            // onto horizontal travel so the strip scrolls under a normal mouse.
-            const QPoint d = we->angleDelta();
-            const int delta = d.x() != 0 ? d.x() : d.y();
-            if (delta != 0) {
-                h->setValue(h->value() - delta);
-                return true;   // consumed — don't let the area swallow it
-            }
-        }
-    }
-    return QWidget::eventFilter(watched, e);
+    QWidget::resizeEvent(e);
+    layoutChips();
+}
+
+// The chips stand still while the pointer is over them: a message that arrives as you aim must not
+// put another topic under the click. The new order waits until the pointer leaves.
+void TopicTabBar::leaveEvent(QEvent *e)
+{
+    QWidget::leaveEvent(e);
+    if (m_orderHeld)
+        rebuild();
 }
 
 void TopicTabBar::setModel(ThreadListModel *model)
@@ -215,8 +187,8 @@ void TopicTabBar::setCountMuted(bool on)
     rebuild();
 }
 
-QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
-                               int unreadCount, bool active, int notifLevel)
+QPushButton *TopicTabBar::makeChip(const QString &label, const QString &title, int threadId,
+                                   int unreadCount, bool active, int notifLevel)
 {
     auto *b = new QPushButton(m_row);
     const bool hasUnread = unreadCount > 0;
@@ -236,7 +208,7 @@ QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
     // chip. The capsule sits in the chip's right padding, inset kCountInset
     // from the chip edge on every side the height allows, so its round ends
     // nest inside the chip's (radius 16 around radius 9).
-    constexpr int kChipH = 32, kCountInset = 7, kTitleGap = 8;
+    constexpr int kChipH = 32, kCountInset = 7, kTitleGap = 8, kMaxTitleWidth = 190;
     const QString countStr = unreadCount > 99 ? QStringLiteral("99+")
                                                : QString::number(unreadCount);
     QFont badgeFont;
@@ -256,7 +228,14 @@ QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
     //   read   — the plain chip, dimmed ink, regular weight
     // Unread chips used to share the open chip's tint and border, which left
     // the open topic indistinguishable from every topic with news.
-    b->setText(label);
+    // A long name is cut, so one topic cannot take the whole bar; the tooltip has all of it.
+    QFont chipFont = font();
+    chipFont.setPixelSize(13);
+    chipFont.setWeight(QFont::DemiBold);
+    const QString shown = QFontMetrics(chipFont).elidedText(label, Qt::ElideRight, kMaxTitleWidth);
+    const bool cut = shown != label;
+    b->setText(QString(shown).replace(QLatin1Char('&'), QLatin1String("&&")));   // not a shortcut mark
+    b->setAccessibleName(title);
     b->setCursor(Qt::PointingHandCursor);
     b->setFixedHeight(kChipH);
     b->setFocusPolicy(Qt::NoFocus);
@@ -285,85 +264,24 @@ QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
             "QPushButton:hover { background: %4; color: %5; border-color: %6; }"
           ).arg(c.chipBg, c.inkDim, c.border, c.hoverBg, c.ink, c.accent);
     b->setStyleSheet(css.replace(QStringLiteral("%PAD%"), QString::number(padRight)));
-    connect(b, &QPushButton::clicked, this, [this, threadId, label]() {
+    connect(b, &QPushButton::clicked, this, [this, threadId, title]() {
         if (threadId == 0) emit allMessagesSelected();
-        else               emit threadSelected(threadId, label);
+        else               emit threadSelected(threadId, title);
     });
 
-    // Right-click menu. Real topics get Hide (reliable, client-side) + Delete
-    // (best-effort message delete, since Talk has no thread-delete). The
-    // "General"/All chip offers to restore any hidden topics.
     b->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(b, &QPushButton::customContextMenuRequested, this,
-            [this, b, threadId, label](const QPoint &pos) {
-        if (!m_model) return;
-        QMenu menu(this);
-
-        if (threadId > 0) {
-            // Per-topic notifications. Muting ONE topic is the thing that keeps
-            // a busy conversation readable -- muting the whole room is too
-            // blunt, and following everything is why people stop reading.
-            // Needs `threads`; on an older server the submenu is simply absent.
-            QMenu *notif = nullptr;
-            if (m_threadsCapable) {
-                notif = menu.addMenu(tr("Notifications"));
-                const int cur = m_model->notificationLevelForThread(threadId);
-                struct Lvl { int v; const char *label; };
-                const Lvl levels[] = {
-                    {0, QT_TR_NOOP("Default")},
-                    {1, QT_TR_NOOP("All messages")},
-                    {2, QT_TR_NOOP("Mentions only")},
-                    {3, QT_TR_NOOP("Never")},
-                };
-                for (const Lvl &l : levels) {
-                    QAction *a = notif->addAction(tr(l.label));
-                    a->setCheckable(true);
-                    a->setChecked(cur == l.v);
-                    a->setData(l.v);
-                }
-                menu.addSeparator();
-            }
-            QAction *hide = menu.addAction(tr("Hide topic"));
-            QAction *del  = menu.addAction(tr("Delete topic"));
-            QAction *chosen = menu.exec(b->mapToGlobal(pos));
-            if (notif && chosen && chosen->parentWidget() == notif) {
-                m_model->setThreadNotificationLevel(threadId, chosen->data().toInt());
-            } else if (chosen == hide) {
-                m_model->hideTopic(threadId);
-            } else if (chosen == del) {
-                QString name = label;
-                name.remove(QStringLiteral("#  "));   // strip the chip prefix
-                QMessageBox box(QMessageBox::Warning, tr("Delete topic"),
-                    tr("Delete the topic “%1”?\n\nNextcloud Talk has no "
-                       "topic-delete, so this removes the topic's messages where "
-                       "the server allows — your own (within the edit window) and "
-                       "others' only if you moderate this conversation. Anything "
-                       "it can't delete is left, and the topic is then hidden from "
-                       "your view. This can't be undone.").arg(name),
-                    QMessageBox::Yes | QMessageBox::No, this);
-                box.setDefaultButton(QMessageBox::No);
-                if (box.exec() == QMessageBox::Yes)
-                    m_model->deleteTopic(threadId);
-            }
-        } else {
-            // General / All-messages chip: topics-at-large actions.
-            QAction *followed = nullptr;
-            if (m_threadsCapable)
-                followed = menu.addAction(tr("Topics you follow…"));
-            const int n = m_model->hiddenTopicCount();
-            QAction *unhide = (n > 0)
-                ? menu.addAction(tr("Show %n hidden topic(s)", nullptr, n))
-                : nullptr;
-            if (!followed && !unhide) return;
-            QAction *chosen = menu.exec(b->mapToGlobal(pos));
-            if (chosen && chosen == followed)      emit subscribedTopicsRequested();
-            else if (chosen && chosen == unhide)   m_model->unhideAllTopics();
-        }
+            [this, b, threadId, title](const QPoint &pos) {
+        talq::showTopicMenu(this, m_model, threadId, title, m_threadsCapable, b->mapToGlobal(pos),
+                            [this]() { emit subscribedTopicsRequested(); });
     });
 
-    if (marked)
-        b->setToolTip(silenced ? tr("Notifications are off for this topic")
-                               : tr("Only mentions notify you in this topic"));
+    QStringList tips;
+    if (cut)    tips << title;
+    if (marked) tips << (silenced ? tr("Notifications are off for this topic")
+                                  : tr("Only mentions notify you in this topic"));
+    if (!tips.isEmpty())
+        b->setToolTip(talq::plainTooltipHtml(tips.join(QLatin1Char('\n'))));
     if (!showCount && !marked)
         return b;
 
@@ -379,7 +297,7 @@ QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
         mark->setFixedSize(kMarkW, kMarkW);
         mark->setAlignment(Qt::AlignCenter);
         if (silenced) {
-            mark->setPixmap(mutedBellPixmap(markInk, kMarkW, b->devicePixelRatioF()));
+            mark->setPixmap(talq::mutedBellPixmap(markInk, kMarkW, b->devicePixelRatioF()));
         } else {
             QFont f;
             f.setPixelSize(13);
@@ -432,99 +350,128 @@ QWidget *TopicTabBar::makeChip(const QString &label, int threadId,
 
 void TopicTabBar::rebuild()
 {
-    // Wipe existing chips, keep the trailing stretch.
-    while (m_rowLayout->count() > 1) {
-        QLayoutItem *it = m_rowLayout->takeAt(0);
-        if (it->widget()) it->widget()->deleteLater();
-        delete it;
+    for (const Chip &c : std::as_const(m_chips)) {
+        c.button->hide();
+        c.button->deleteLater();
     }
-    m_selectedChip = nullptr;   // re-captured below; drives auto-scroll-into-view
+    m_chips.clear();
 
-    const int topicCount = m_model ? m_model->rowCount() : 0;
-    if (!m_model || topicCount == 0) {
-        // No topics yet — still show the "+ New topic" affordance so the
-        // user can create the first one without digging into menus.
-        auto *add = new QPushButton(tr("+ New topic"), m_row);
-        add->setCursor(Qt::PointingHandCursor);
-        add->setFlat(true);
-        add->setFixedHeight(28);
-        add->setStyleSheet(QStringLiteral(
-            "QPushButton { background: transparent; color: %1;"
-            "  border: 1px dashed %1; border-radius: 14px; padding: 0 14px;"
-            "  font-size: 12px; font-weight: 600; letter-spacing: 0.5px; }"
-            "QPushButton:hover { background: %2; }"
-        ).arg(pal(m_themeId).accent, pal(m_themeId).hoverBg));
-        connect(add, &QPushButton::clicked, this, &TopicTabBar::newTopicRequested);
-        m_rowLayout->insertWidget(m_rowLayout->count() - 1, add);
-        // Visibility is controlled from MainWindow::updateTopicMode — a rebuild
-    // triggered by a model reset shouldn't unhide a 1-on-1's tab bar.   // visible as an empty-state prompt
+    const Pal c = pal(m_themeId);
+    const int rows = m_model ? m_model->rowCount() : 0;
+
+    // No topics yet: the bar is only the way to start the first one.
+    const bool any = rows > 0;
+    m_listBtn->setVisible(rows > 1);
+    m_addBtn->setText(any ? QStringLiteral("+") : tr("+ New topic"));
+    m_addBtn->setMinimumSize(0, 0);
+    m_addBtn->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    if (any) m_addBtn->setFixedSize(28, 28);
+    else     m_addBtn->setFixedHeight(28);
+    m_addBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; color: %1; border: 1px dashed %1;"
+        "  border-radius: 14px; padding: 0 %3px; font-size: %4px; font-weight: 600; }"
+        "QPushButton:hover { background: %2; }")
+        .arg(c.accent, c.hoverBg).arg(any ? 0 : 14).arg(any ? 15 : 12));
+    if (!any) {
+        m_order.clear();
+        m_orderHeld = false;
         return;
     }
 
-    // "General" chip first: the messages that are in no topic. It is not every message of the
-    // room (a topic's messages show only under the topic's own chip), so it carries the name TalQ
-    // for Android gives the same view.
-    // Its unread count is the model's General row (threadId 0), counted like a topic's.
-    int generalUnread = 0;
-    for (int i = 0; i < topicCount; ++i) {
+    // The model's order, or the one on screen while the pointer is over the bar.
+    QVector<int> wanted;
+    QHash<int, int> rowOf;
+    int news = 0;
+    for (int i = 0; i < rows; ++i) {
         const QModelIndex idx = m_model->index(i);
-        if (idx.data(ThreadListModel::IsAllMessagesRole).toBool()) {
-            generalUnread = idx.data(ThreadListModel::UnreadCountRole).toInt();
-            break;
-        }
+        const bool general = idx.data(ThreadListModel::IsAllMessagesRole).toBool();
+        const int id = general ? 0 : idx.data(ThreadListModel::ThreadIdRole).toInt();
+        wanted.append(id);
+        rowOf.insert(id, i);
+        if (idx.data(ThreadListModel::UnreadCountRole).toInt() > 0
+            && (general || m_countMuted
+                || idx.data(ThreadListModel::NotificationLevelRole).toInt() != 3))
+            ++news;
     }
-    auto *all = makeChip(QStringLiteral("\u2605  ") + tr("General"),
-                         0, generalUnread, m_selectedThreadId == 0);
-    if (m_selectedThreadId == 0) m_selectedChip = all;
-    m_rowLayout->insertWidget(m_rowLayout->count() - 1, all);
+    const QVector<int> shown = talq::topicorder::held(m_order, wanted, underMouse());
+    m_orderHeld = shown != wanted;
+    m_order = shown;
 
-    for (int i = 0; i < topicCount; ++i) {
-        QModelIndex idx = m_model->index(i);
-        // Row 0 is the synthetic "All Messages" placeholder the model
-        // prepends to its own list (threadId=0, isAllMessages=true). We
-        // already rendered it as the leading "\u2605 All messages" chip above \u2014
-        // looping over it again produced a duplicate "# General" chip that
-        // confused users into thinking their newly-created topic wasn't
-        // there.
-        if (idx.data(ThreadListModel::IsAllMessagesRole).toBool())
-            continue;
-        const int threadId = idx.data(ThreadListModel::ThreadIdRole).toInt();
-        QString title      = idx.data(ThreadListModel::TitleRole).toString();
-        if (title.isEmpty()) title = tr("Thread %1").arg(threadId);
-        const int unread   = idx.data(ThreadListModel::UnreadCountRole).toInt();
-        const int notif    = idx.data(ThreadListModel::NotificationLevelRole).toInt();
-
-        auto *chip = makeChip(QStringLiteral("#  ") + title, threadId, unread,
-                              m_selectedThreadId == threadId, notif);
-        if (m_selectedThreadId == threadId) m_selectedChip = chip;
-        m_rowLayout->insertWidget(m_rowLayout->count() - 1, chip);
+    for (int id : shown) {
+        const QModelIndex idx = m_model->index(rowOf.value(id));
+        const int unread = idx.data(ThreadListModel::UnreadCountRole).toInt();
+        const bool active = m_selectedThreadId == id;
+        // The messages that are in no topic. "General" until 1.11.0, which read like one more topic.
+        QString title = id == 0 ? tr("Main chat") : idx.data(ThreadListModel::TitleRole).toString();
+        if (title.isEmpty()) title = tr("Thread %1").arg(id);
+        const QString label = id == 0 ? QStringLiteral("\u2605  ") + title : talq::topicLabel(title);
+        const int level = id == 0 ? 0 : idx.data(ThreadListModel::NotificationLevelRole).toInt();
+        QPushButton *chip = makeChip(label, title, id, unread, active, level);
+        m_chips.append({ id, chip, chip->sizeHint().width(), chip->text() });
     }
 
-    // Trailing "+" chip.
-    auto *add = new QPushButton(QStringLiteral("+"), m_row);
-    add->setCursor(Qt::PointingHandCursor);
-    add->setFlat(true);
-    add->setFixedSize(28, 28);
-    add->setStyleSheet(QStringLiteral(
-        "QPushButton { background: transparent; color: %1;"
-        "  border: 1px dashed %1; border-radius: 14px;"
-        "  font-size: 15px; font-weight: 700; }"
-        "QPushButton:hover { background: %2; }"
-    ).arg(pal(m_themeId).accent, pal(m_themeId).hoverBg));
-    connect(add, &QPushButton::clicked, this, &TopicTabBar::newTopicRequested);
-    m_rowLayout->insertWidget(m_rowLayout->count() - 1, add);
+    m_listLabel->setText(rows == 2 ? tr("1 topic") : tr("%1 topics").arg(rows - 1));
+    m_listLabel->setStyleSheet(QStringLiteral(
+        "QLabel { color: %1; background: transparent; font-size: 13px; font-weight: 600; }").arg(c.ink));
+    m_listNews->setVisible(news > 0);
+    m_listNews->setText(tr("%1 new").arg(news));
+    m_listNews->setStyleSheet(QStringLiteral(
+        "QLabel { background: %1; color: %2; border-radius: %3px; padding: 0 7px;"
+        "  font-size: 11px; font-weight: 600; }")
+        .arg(c.unreadBadge, c.badgeInk).arg(PainterTheme::badgeHeight / 2));
+    m_listArrow->setStyleSheet(QStringLiteral(
+        "QLabel { color: %1; background: transparent; font-size: 9px;"
+        "  font-family: 'Segoe Fluent Icons','Segoe MDL2 Assets','Segoe UI Symbol'; }").arg(c.inkDim));
+    m_listBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; border: 1px solid %2; border-radius: 8px; }"
+        "QPushButton:hover { background: %3; border-color: %4; }")
+        .arg(c.chipBg, c.border, c.hoverBg, c.accent));
+    m_listBtn->setAccessibleName(m_listLabel->text()
+        + (news > 0 ? QStringLiteral(", ") + m_listNews->text() : QString()));
+    m_listBtn->setFixedSize(m_listBtn->layout()->sizeHint().width(), 32);
 
-    // Bring the selected topic into view (deferred so the row has laid out
-    // its chips first). Keeps the active topic visible even when there are
-    // more topics than fit the strip.
-    if (m_selectedChip) {
-        QPointer<TopicTabBar> self(this);
-        QTimer::singleShot(0, this, [self]() {
-            if (self && self->m_selectedChip && self->m_scroll)
-                self->m_scroll->ensureWidgetVisible(self->m_selectedChip, 24, 0);
-        });
+    if (layout()) layout()->activate();
+    layoutChips();
+}
+
+// Places the chips that fit, from the left. The open topic is always among them: when its own place
+// is past the edge it takes the last one. The others are hidden; the list has them all.
+void TopicTabBar::layoutChips()
+{
+    if (m_chips.isEmpty()) return;
+    constexpr int kGap = 6;
+    const int avail = m_row->width();
+    QVector<int> widths;
+    int open = -1;
+    for (int i = 0; i < m_chips.size(); ++i) {
+        widths.append(m_chips[i].width);
+        if (m_chips[i].threadId == m_selectedThreadId) open = i;
     }
+    const QVector<int> fit = talq::topicorder::fitting(widths, avail, kGap, open);
+    int x = 0;
+    for (int i : fit) {
+        // Not even the open topic fits a very narrow bar: its name is cut to what there is.
+        const int w = qMin(widths[i], qMax(0, avail - x));
+        QFont f = font();
+        f.setPixelSize(13);
+        f.setWeight(QFont::DemiBold);
+        const QFontMetrics fm(f);
+        const QString &full = m_chips[i].text;
+        const QString fits = w == widths[i] ? full
+            : fm.elidedText(full, Qt::ElideRight, fm.horizontalAdvance(full) - (widths[i] - w));
+        if (m_chips[i].button->text() != fits)
+            m_chips[i].button->setText(fits);
+        m_chips[i].button->setGeometry(x, (m_row->height() - 32) / 2, w, 32);
+        x += widths[i] + kGap;
+    }
+    for (int i = 0; i < m_chips.size(); ++i) {
+        const bool on = fit.contains(i);
+        if (!on) m_chips[i].button->resize(widths[i], 32);
+        m_chips[i].button->setVisible(on);
+    }
+}
 
-    // Visibility is controlled from MainWindow::updateTopicMode — a rebuild
-    // triggered by a model reset shouldn't unhide a 1-on-1's tab bar.
+QRect TopicTabBar::listButtonGlobalRect() const
+{
+    return QRect(m_listBtn->mapToGlobal(QPoint(0, 0)), m_listBtn->size());
 }

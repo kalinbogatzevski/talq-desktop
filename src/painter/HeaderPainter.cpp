@@ -166,12 +166,6 @@ void HeaderPainter::setIsInTopicMode(bool v) {
     update();
 }
 
-void HeaderPainter::setSidebarSqueezed(bool v) {
-    if (m_sidebarSqueezed == v) return;
-    m_sidebarSqueezed = v;
-    update();
-}
-
 void HeaderPainter::setConversationToken(const QString &v) {
     if (m_conversationToken == v) return;
     m_conversationToken = v;
@@ -340,7 +334,6 @@ void HeaderPainter::paintEvent(QPaintEvent *)
     paintLoadingLine(painter);
 
     // Clear hit-test rects
-    m_expandBtnRect = QRectF();
     m_backBtnRect = QRectF();
     m_audioCallRect = QRectF();
     m_videoCallRect = QRectF();
@@ -350,18 +343,6 @@ void HeaderPainter::paintEvent(QPaintEvent *)
     m_avatarRect = QRectF();
 
     qreal x = padLeft;
-
-    // ── Expand sidebar button (visible when sidebar squeezed and conversation active) ──
-    bool showExpandBtn = m_sidebarSqueezed && !m_conversationName.isEmpty();
-    if (showExpandBtn) {
-        // Draw a smaller 30px button for the arrow
-        qreal smallBtn = 30;
-        qreal btnYSmall = (h - smallBtn) / 2.0;
-        m_expandBtnRect = QRectF(x, btnYSmall, smallBtn, smallBtn);
-        paintBackButton(painter, m_expandBtnRect,
-                        m_hoveredButton == 0, m_pressedButton == 0);
-        x += smallBtn + spacing;
-    }
 
     // ── Back button (visible when viewing a thread) ──
     bool showBackBtn = m_activeThreadId > 0;
@@ -1212,7 +1193,6 @@ void HeaderPainter::requestAvatar()
 
 int HeaderPainter::buttonAtPos(const QPointF &pos) const
 {
-    if (m_expandBtnRect.isValid() && m_expandBtnRect.contains(pos)) return 0;
     if (m_backBtnRect.isValid() && m_backBtnRect.contains(pos)) return 1;
     if (m_audioCallRect.isValid() && m_audioCallRect.contains(pos)) return 2;
     if (m_videoCallRect.isValid() && m_videoCallRect.contains(pos)) return 3;
@@ -1226,7 +1206,6 @@ int HeaderPainter::buttonAtPos(const QPointF &pos) const
 QRectF HeaderPainter::buttonRect(int id) const
 {
     switch (id) {
-    case 0: return m_expandBtnRect;
     case 1: return m_backBtnRect;
     case 2: return m_audioCallRect;
     case 3: return m_videoCallRect;
@@ -1314,7 +1293,6 @@ void HeaderPainter::mouseReleaseEvent(QMouseEvent *event)
     if (btn != armed || btn < 0) { event->accept(); return; }
 
     switch (btn) {
-    case 0: emit expandSidebarClicked(); break;
     case 1: emit backClicked(); break;
     case 2: emit audioCallClicked(); break;
     case 3: emit videoCallClicked(); break;

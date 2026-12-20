@@ -10,7 +10,7 @@
 // poll). Filled in the way Message::quoteText fills in a quote, in one pass:
 // a person or a call reads "@name", anything else (a poll's question, a file's
 // name) its name; a placeholder without a name stays as typed.
-static QString previewWithParameters(const QString &text, const QJsonObject &params)
+QString Conversation::previewWithParameters(const QString &text, const QJsonObject &params)
 {
     if (params.isEmpty() || !text.contains(QLatin1Char('{')))
         return text;

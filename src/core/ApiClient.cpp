@@ -2193,6 +2193,14 @@ void ApiClient::setThreadNotificationLevel(const QString &token, int threadId, i
     post(path, body, callback ? callback : Callback([](bool, const QJsonObject &, int) {}));
 }
 
+void ApiClient::renameThread(const QString &token, int threadId, const QString &title, Callback callback)
+{
+    QJsonObject body;
+    body[QStringLiteral("threadTitle")] = title;
+    put(QStringLiteral("apps/spreed/api/v1/chat/") + token
+            + QStringLiteral("/threads/") + QString::number(threadId), body, callback);
+}
+
 void ApiClient::fetchThread(const QString &token, int threadId, Callback callback)
 {
     const QString path = QStringLiteral("apps/spreed/api/v1/chat/") + token

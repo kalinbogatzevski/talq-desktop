@@ -57,8 +57,6 @@ public:
     bool isInTopicMode() const { return m_isInTopicMode; }
     void setIsInTopicMode(bool v);
 
-    bool sidebarSqueezed() const { return m_sidebarSqueezed; }
-    void setSidebarSqueezed(bool v);
 
     QString conversationToken() const { return m_conversationToken; }
     void setConversationToken(const QString &v);
@@ -104,7 +102,6 @@ public:
     void setShiftStatus(ShiftStatusService *shiftStatus);
 
 signals:
-    void expandSidebarClicked();
     void backClicked();
     void audioCallClicked();
     void videoCallClicked();
@@ -134,7 +131,6 @@ private:
     static constexpr int TopicDotSize = 10;
 
     // ── Hit-test rectangles (set during paint) ──
-    QRectF m_expandBtnRect;
     QRectF m_backBtnRect;
     QRectF m_audioCallRect;
     QRectF m_videoCallRect;
@@ -202,7 +198,6 @@ private:
     QString m_activeThreadTitle;
     int m_activeThreadColor = 0;
     bool m_isInTopicMode = false;
-    bool m_sidebarSqueezed = false;
     QString m_conversationToken;
     int m_messageCount = 0;
     bool m_loading = false;

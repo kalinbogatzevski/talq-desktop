@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.10.0 LANGUAGES CXX)
+project(talq VERSION 1.11.0 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -168,6 +168,7 @@ qt_add_executable(talq
     src/painter/ChatPattern.h
     src/painter/SidebarPainter.cpp
     src/painter/HeaderPainter.cpp
+    src/painter/ThreadsPainter.h
     src/painter/ThreadsPainter.cpp
     src/painter/EmojiTextRenderer.h
     src/painter/EmojiTextRenderer.cpp
@@ -243,6 +244,13 @@ qt_add_executable(talq
     src/ui/NextcloudFilePickerDialog.cpp
     src/ui/TopicTabBar.h
     src/ui/TopicTabBar.cpp
+    src/ui/TopicListPanel.h
+    src/ui/TopicListPanel.cpp
+    src/ui/TopicMenu.h
+    src/ui/TopicMarks.h
+    src/core/TopicTitle.h
+    src/core/TopicOrder.h
+    src/core/TopicView.h
     src/ui/ShareOverlay.h
     src/ui/ShareOverlay.cpp
     src/ui/UpcomingRemindersDialog.h
@@ -528,6 +536,8 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 #
 # 1.10.x KEEPS "Koleda": the stable line that promotes the 1.9.x beta, 2026-12-20. The build that
 # goes to the Microsoft Store.
+#
+# 1.11.x KEEPS "Koleda" (before 26 December). Odd minor: beta.
 set_source_files_properties(src/core/Version.cpp PROPERTIES COMPILE_DEFINITIONS
       "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Koleda\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )

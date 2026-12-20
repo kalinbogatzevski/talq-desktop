@@ -1,70 +1,50 @@
 #include "ThreadsPainter.h"
-#include "models/ThreadListModel.h"
-#include "core/TooltipText.h"
-#include "EmojiTextRenderer.h"
-#include <QPainter>
-#include <QPainterPath>
-#include <QPaintEvent>
-#include <QWheelEvent>
-#include <QMouseEvent>
-#include <QHoverEvent>
-#include <QHelpEvent>
-#include <QToolTip>
-#include <QFontMetrics>
-#include <QCursor>
-#include <QtMath>
 
-// ===============================================================
-// Constructor
-// ===============================================================
+#include "EmojiTextRenderer.h"
+#include "core/TooltipText.h"
+#include "core/TopicOrder.h"
+#include "core/TopicTitle.h"
+#include "models/ThreadListModel.h"
+#include "ui/TopicMarks.h"
+
+#include <QContextMenuEvent>
+#include <QFontMetrics>
+#include <QHash>
+#include <QHelpEvent>
+#include <QHoverEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QToolTip>
+#include <QWheelEvent>
 
 ThreadsPainter::ThreadsPainter(QWidget *parent)
     : QWidget(parent)
-    , m_theme(m_darkMode, 1.0)
+    , m_theme(m_themeId, 1.0)
 {
     setAttribute(Qt::WA_Hover);
     setMouseTracking(true);
 }
 
-// ===============================================================
-// Properties
-// ===============================================================
-
-void ThreadsPainter::setModel(ThreadListModel *mdl)
+void ThreadsPainter::setModel(ThreadListModel *model)
 {
-    if (mdl == m_model) return;
-
+    if (model == m_model) return;
+    if (m_model) disconnect(m_model, nullptr, this, nullptr);
+    m_model = model;
     if (m_model) {
-        disconnect(m_model, nullptr, this, nullptr);
-    }
-
-    m_model = mdl;
-
-    if (m_model) {
-        connect(m_model, &QAbstractItemModel::dataChanged, this, &ThreadsPainter::onDataChanged);
-        connect(m_model, &QAbstractItemModel::modelReset, this, &ThreadsPainter::onModelReset);
-        connect(m_model, &QAbstractItemModel::rowsInserted, this, &ThreadsPainter::onRowsInserted);
-        connect(m_model, &QAbstractItemModel::rowsRemoved, this, &ThreadsPainter::onRowsRemoved);
-        connect(m_model, &ThreadListModel::loadingChanged, this, [this]() {
-            m_modelLoading = m_model->isLoading();
-            update();
+        connect(m_model, &QAbstractItemModel::dataChanged, this, &ThreadsPainter::rebuildLayouts);
+        connect(m_model, &QAbstractItemModel::modelReset, this, &ThreadsPainter::rebuildLayouts);
+        connect(m_model, &QAbstractItemModel::rowsInserted, this, &ThreadsPainter::rebuildLayouts);
+        connect(m_model, &QAbstractItemModel::rowsRemoved, this, &ThreadsPainter::rebuildLayouts);
+        connect(m_model, &ThreadListModel::tokenChanged, this, [this]() {
+            m_scrollY = 0;
+            m_markedId = -1;
         });
     }
-
     rebuildLayouts();
-}
-
-void ThreadsPainter::setDarkMode(bool dark)
-{
-    if (m_darkMode == dark) return;
-    m_darkMode = dark;
-    m_theme = PainterTheme(m_darkMode, 1.0);
-    update();
 }
 
 void ThreadsPainter::setTheme(PainterTheme::Theme t)
 {
-    if (m_themeId == t) return;
     m_themeId = t;
     m_theme = PainterTheme(t, 1.0);
     update();
@@ -74,140 +54,164 @@ void ThreadsPainter::setSelectedThreadId(int id)
 {
     if (m_selectedThreadId == id) return;
     m_selectedThreadId = id;
+    revealSelected();
     update();
 }
 
-void ThreadsPainter::setGroupName(const QString &name)
+void ThreadsPainter::revealSelected()
 {
-    if (m_groupName == name) return;
-    m_groupName = name;
+    if (!isVisible()) return;   // no height to judge by yet; showEvent does it
+    for (int i = 0; i < m_layouts.size(); ++i)
+        if (m_layouts[i].threadId == m_selectedThreadId) reveal(i);
+}
+
+void ThreadsPainter::setFilterText(const QString &text)
+{
+    const QString wanted = text.trimmed();
+    if (m_filter == wanted) return;
+    m_filter = wanted;
+    m_scrollY = 0;
+    rebuildLayouts();
+    // Enter opens the first hit: mark it, so it shows which one that is.
+    m_markedId = m_filter.isEmpty() || m_layouts.isEmpty() ? -1 : m_layouts.first().threadId;
     update();
 }
 
-void ThreadsPainter::setCreating(bool c)
+void ThreadsPainter::setCountMuted(bool on)
 {
-    if (m_creating == c) return;
-    m_creating = c;
+    if (m_countMuted == on) return;
+    m_countMuted = on;
     update();
 }
 
-// ===============================================================
-// Model signal handlers
-// ===============================================================
-
-void ThreadsPainter::onDataChanged(const QModelIndex &, const QModelIndex &)
+void ThreadsPainter::setHoldOrder(bool hold)
 {
-    rebuildLayouts();
+    if (m_holdOrder == hold) return;
+    m_holdOrder = hold;
+    if (!hold) rebuildLayouts();
 }
-
-void ThreadsPainter::onModelReset()
-{
-    rebuildLayouts();
-}
-
-void ThreadsPainter::onRowsInserted(const QModelIndex &, int, int)
-{
-    rebuildLayouts();
-}
-
-void ThreadsPainter::onRowsRemoved(const QModelIndex &, int, int)
-{
-    rebuildLayouts();
-}
-
-// ===============================================================
-// Layout
-// ===============================================================
 
 void ThreadsPainter::rebuildLayouts()
 {
     m_layouts.clear();
-
-    if (!m_model) {
-        update();
-        return;
-    }
-
-    m_modelLoading = m_model->isLoading();
-    int count = m_model->rowCount();
-    m_layouts.reserve(count);
-
+    const int count = m_model ? m_model->rowCount() : 0;
+    QVector<int> wanted;
+    QHash<int, int> rowOf;
     for (int i = 0; i < count; ++i) {
-        QModelIndex idx = m_model->index(i);
+        const QModelIndex idx = m_model->index(i);
+        const int id = idx.data(ThreadListModel::IsAllMessagesRole).toBool()
+            ? 0 : idx.data(ThreadListModel::ThreadIdRole).toInt();
+        wanted.append(id);
+        rowOf.insert(id, i);
+    }
+    const bool hold = m_holdOrder || (isVisible() && underMouse());
+    m_order = talq::topicorder::held(m_order, wanted, hold);
+    m_orderHeld = m_order != wanted;
+
+    for (int id : std::as_const(m_order)) {
+        const QModelIndex idx = m_model->index(rowOf.value(id));
         ThreadLayout tl;
-        tl.threadId = m_model->data(idx, ThreadListModel::ThreadIdRole).toInt();
-        tl.title = m_model->data(idx, ThreadListModel::TitleRole).toString();
-        tl.lastMessage = m_model->data(idx, ThreadListModel::LastMessageRole).toString();
-        tl.lastAuthor = m_model->data(idx, ThreadListModel::LastAuthorRole).toString();
-        tl.lastActivity = m_model->data(idx, ThreadListModel::LastActivityRole).toLongLong();
-        tl.replyCount = m_model->data(idx, ThreadListModel::ReplyCountRole).toInt();
-        tl.iconColor = m_model->data(idx, ThreadListModel::IconColorRole).toInt();
-        tl.unreadCount = m_model->data(idx, ThreadListModel::UnreadCountRole).toInt();
-        tl.isAllMessages = m_model->data(idx, ThreadListModel::IsAllMessagesRole).toBool();
-
-        tl.threadColor = PainterTheme::topicColor(tl.iconColor);
-        tl.timeString = PainterTheme::formatRelativeTime(tl.lastActivity);
-        tl.previewText = PainterTheme::formatPreviewText(tl.lastAuthor, tl.lastMessage);
-
+        tl.threadId = id;
+        tl.isAllMessages = id == 0;
+        tl.title = tl.isAllMessages ? tr("Main chat") : idx.data(ThreadListModel::TitleRole).toString();
+        if (tl.title.isEmpty()) tl.title = tr("Thread %1").arg(id);
+        if (!m_filter.isEmpty() && !tl.title.contains(m_filter, Qt::CaseInsensitive))
+            continue;
+        const talq::TopicTitle parts = tl.isAllMessages ? talq::TopicTitle{ {}, tl.title }
+                                                        : talq::splitTopicTitle(tl.title);
+        tl.icon = parts.icon;
+        tl.name = parts.name;
+        tl.timeString = PainterTheme::formatRelativeTime(idx.data(ThreadListModel::LastActivityRole).toLongLong());
+        tl.previewText = PainterTheme::formatPreviewText(idx.data(ThreadListModel::LastAuthorRole).toString(),
+                                                         idx.data(ThreadListModel::LastMessageRole).toString());
+        tl.iconColor = idx.data(ThreadListModel::IconColorRole).toInt();
+        tl.unreadCount = idx.data(ThreadListModel::UnreadCountRole).toInt();
+        tl.notificationLevel = tl.isAllMessages ? 0 : idx.data(ThreadListModel::NotificationLevelRole).toInt();
         m_layouts.append(tl);
     }
-
+    m_pressedRow = -1;   // it names a row, and the rows are new
     clampScroll();
     update();
 }
 
 void ThreadsPainter::clampScroll()
 {
-    qreal contentH = m_layouts.size() * RowHeight;
-    qreal viewH = listBottom() - listTop();
-    qreal maxScroll = qMax(0.0, contentH - viewH);
-    m_scrollY = qBound(0.0, m_scrollY, maxScroll);
+    m_scrollY = qBound(0.0, m_scrollY, qMax(0.0, qreal(contentHeight() - height())));
 }
 
-int ThreadsPainter::rowAtY(qreal viewportY) const
+void ThreadsPainter::reveal(int row)
 {
-    // viewportY is in widget coordinates
-    qreal listY = viewportY - listTop();
-    if (listY < 0) return -1;
-
-    qreal canvasY = listY + m_scrollY;
-    int row = static_cast<int>(canvasY / RowHeight);
-    if (row < 0 || row >= m_layouts.size())
-        return -1;
-    return row;
+    const qreal top = row * RowHeight;
+    if (top < m_scrollY) m_scrollY = top;
+    else if (top + RowHeight > m_scrollY + height()) m_scrollY = top + RowHeight - height();
+    clampScroll();
 }
 
-bool ThreadsPainter::isInNewTopicButton(qreal y) const
+int ThreadsPainter::rowAtY(qreal y) const
 {
-    return y >= height() - NewTopicHeight;
+    if (y < 0 || y >= height()) return -1;
+    const int row = int((y + m_scrollY) / RowHeight);
+    return row < m_layouts.size() ? row : -1;
 }
 
-bool ThreadsPainter::isInBackButton(qreal x, qreal y) const
+void ThreadsPainter::moveMark(int delta)
 {
-    return y < HeaderHeight && x < 40;
+    if (m_layouts.isEmpty()) return;
+    int at = -1;
+    for (int i = 0; i < m_layouts.size(); ++i)
+        if (m_layouts[i].threadId == m_markedId) at = i;
+    if (at < 0) {
+        // The first press starts from the open topic.
+        for (int i = 0; i < m_layouts.size(); ++i)
+            if (m_layouts[i].threadId == m_selectedThreadId) at = i;
+    }
+    at = qBound(0, at < 0 ? (delta > 0 ? 0 : rowCount() - 1) : at + delta, rowCount() - 1);
+    m_markedId = m_layouts[at].threadId;
+    reveal(at);
+    update();
 }
 
-// ===============================================================
-// Geometry
-// ===============================================================
+void ThreadsPainter::openMarked()
+{
+    for (const ThreadLayout &tl : std::as_const(m_layouts)) {
+        if (tl.threadId != m_markedId) continue;
+        const int id = tl.threadId;        // a copy: the slot can rebuild the rows
+        const QString title = tl.title;
+        emit threadClicked(id, title);
+        return;
+    }
+}
+
+void ThreadsPainter::clearMark()
+{
+    m_markedId = -1;
+    update();
+}
+
+// ── Input ──────────────────────────────────────────────
 
 void ThreadsPainter::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     clampScroll();
-    update();
 }
 
-// ===============================================================
-// Input handling
-// ===============================================================
+// From the top, where the topics with something new are, unless the open one is further down.
+void ThreadsPainter::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    m_scrollY = 0;
+    revealSelected();
+}
 
 void ThreadsPainter::wheelEvent(QWheelEvent *event)
 {
-    qreal delta = event->angleDelta().y();
-    qreal scroll = -delta / 120.0 * 40.0;
-    m_scrollY += scroll;
+    // A touchpad says how many pixels; a wheel only its notches.
+    const qreal dy = !event->pixelDelta().isNull() ? event->pixelDelta().y()
+                                                   : event->angleDelta().y() / 120.0 * RowHeight;
+    m_scrollY -= dy;
     clampScroll();
+    m_hoveredRow = rowAtY(event->position().y());
     update();
     event->accept();
 }
@@ -215,435 +219,234 @@ void ThreadsPainter::wheelEvent(QWheelEvent *event)
 void ThreadsPainter::mousePressEvent(QMouseEvent *event)
 {
     event->accept();
+    if (event->button() != Qt::LeftButton) return;
+    const QRectF thumb = thumbRect();
+    if (!thumb.isEmpty() && event->position().x() >= thumb.left() - 4) {
+        const qreal y = event->position().y();
+        m_thumbGrab = y >= thumb.top() && y <= thumb.bottom() ? y - thumb.top() : thumb.height() / 2;
+        mouseMoveEvent(event);
+        return;
+    }
+    m_pressedRow = rowAtY(event->position().y());
+}
+
+void ThreadsPainter::mouseMoveEvent(QMouseEvent *event)
+{
+    if (m_thumbGrab < 0) { QWidget::mouseMoveEvent(event); return; }
+    const qreal track = height() - thumbRect().height();
+    if (track > 0)
+        m_scrollY = (event->position().y() - m_thumbGrab) / track * (contentHeight() - height());
+    clampScroll();
+    update();
 }
 
 void ThreadsPainter::mouseReleaseEvent(QMouseEvent *event)
 {
-    qreal mx = event->position().x();
-    qreal my = event->position().y();
-
-    // Back button
-    if (isInBackButton(mx, my)) {
-        emit backClicked();
-        event->accept();
-        return;
-    }
-
-    // New topic button
-    if (isInNewTopicButton(my)) {
-        emit newTopicClicked();
-        event->accept();
-        return;
-    }
-
-    // Thread row
-    int row = rowAtY(my);
-    if (row >= 0 && row < m_layouts.size()) {
-        const auto &tl = m_layouts[row];
-        m_selectedThreadId = tl.threadId;
-        emit threadClicked(tl.threadId, tl.title);
-        update();
-    }
-
     event->accept();
+    if (event->button() != Qt::LeftButton) return;
+    if (m_thumbGrab >= 0) { m_thumbGrab = -1; return; }
+    // Opened on release, over the row that was pressed.
+    const int row = rowAtY(event->position().y());
+    const bool same = row >= 0 && row == m_pressedRow;
+    m_pressedRow = -1;
+    if (!same) return;
+    const int id = m_layouts[row].threadId;
+    const QString title = m_layouts[row].title;
+    emit threadClicked(id, title);
+}
+
+void ThreadsPainter::contextMenuEvent(QContextMenuEvent *event)
+{
+    const int row = rowAtY(event->pos().y());
+    if (row < 0) return;
+    const int id = m_layouts[row].threadId;
+    const QString title = m_layouts[row].title;
+    emit menuRequested(id, title, event->globalPos());
 }
 
 bool ThreadsPainter::event(QEvent *e)
 {
-    if (e->type() == QEvent::ToolTip) {
+    switch (e->type()) {
+    case QEvent::ToolTip: {
         auto *he = static_cast<QHelpEvent *>(e);
-        int row = rowAtY(he->pos().y());
-        if (row >= 0 && row < m_layouts.size()) {
-            const ThreadLayout &tl = m_layouts[row];
-            if (tl.titleElided && tl.titleRect.contains(he->pos())) {
-                // A topic title is typed by whoever started it; a tooltip is rich text.
-                QToolTip::showText(he->globalPos(), talq::plainTooltipHtml(tl.title), this);
-                return true;
-            }
-        }
-        QToolTip::hideText();
+        const int row = rowAtY(he->pos().y());
+        // A topic's title is typed by whoever started it; a tooltip is rich text.
+        if (row >= 0 && m_layouts[row].nameElided && m_layouts[row].nameRect.contains(he->pos()))
+            QToolTip::showText(he->globalPos(), talq::plainTooltipHtml(m_layouts[row].title), this);
+        else
+            QToolTip::hideText();
         return true;
     }
-    if (e->type() == QEvent::HoverMove) {
-        auto *he = static_cast<QHoverEvent *>(e);
-        qreal mx = he->position().x();
-        qreal my = he->position().y();
-
-        int newHover;
-        if (isInBackButton(mx, my)) {
-            newHover = -3;
-        } else if (isInNewTopicButton(my)) {
-            newHover = -2;
-        } else {
-            newHover = rowAtY(my);
-        }
-
-        if (newHover != m_hoveredRow) {
-            m_hoveredRow = newHover;
-            if (newHover == -3 || newHover == -2 || newHover >= 0)
-                setCursor(QCursor(Qt::PointingHandCursor));
-            else
-                setCursor(QCursor(Qt::ArrowCursor));
+    case QEvent::HoverMove: {
+        const int row = rowAtY(static_cast<QHoverEvent *>(e)->position().y());
+        if (row != m_hoveredRow) {
+            m_hoveredRow = row;
+            setCursor(row >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
             update();
         }
         return true;
     }
-    if (e->type() == QEvent::HoverLeave) {
-        if (m_hoveredRow != -1) {
-            m_hoveredRow = -1;
-            setCursor(Qt::ArrowCursor);
-            update();
-        }
-        return true;
+    case QEvent::HoverLeave:
+        m_hoveredRow = -1;
+        setCursor(Qt::ArrowCursor);
+        update();
+        break;
+    case QEvent::Leave:
+        // The order that waited for the pointer to go.
+        if (m_orderHeld && !m_holdOrder) rebuildLayouts();
+        break;
+    default:
+        break;
     }
     return QWidget::event(e);
 }
 
-// ===============================================================
-// PAINT
-// ===============================================================
+// ── Painting ───────────────────────────────────────────
 
 void ThreadsPainter::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setRenderHint(QPainter::TextAntialiasing, true);
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
+    p.fillRect(rect(), m_theme.bgSidebar);
 
-    p.fillRect(QRectF(0, 0, width(), height()), m_theme.bgSecondary);
-
-    paintHeader(&p);
-
-    if (m_layouts.isEmpty() && !m_modelLoading) {
+    if (m_layouts.isEmpty()) {
         paintEmptyState(&p);
+        return;
+    }
+    for (int i = qMax(0, int(m_scrollY / RowHeight)); i < m_layouts.size(); ++i) {
+        if (i * RowHeight - m_scrollY > height()) break;
+        paintRow(&p, m_layouts[i], i);
+    }
+    const QRectF thumb = thumbRect();
+    if (!thumb.isEmpty()) {
+        QColor c = m_theme.textMuted;
+        c.setAlphaF(m_thumbGrab >= 0 ? 0.7f : 0.4f);
+        p.setPen(Qt::NoPen);
+        p.setBrush(c);
+        p.drawRoundedRect(thumb, 2, 2);
+    }
+}
+
+void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
+{
+    const qreal top = row * RowHeight - m_scrollY;
+    const qreal w = width();
+    const bool selected = tl.threadId == m_selectedThreadId;
+    const bool marked = tl.threadId == m_markedId && m_markedId >= 0;
+    const bool silenced = tl.notificationLevel == 3;
+    const bool mentionsOnly = tl.notificationLevel == 2;
+    const bool loud = tl.unreadCount > 0 && !silenced;
+
+    if (selected)                  p->fillRect(QRectF(0, top, w, RowHeight), m_theme.bgSelected);
+    else if (row == m_hoveredRow)  p->fillRect(QRectF(0, top, w, RowHeight), m_theme.bgHover);
+    if (marked) {
+        p->setBrush(Qt::NoBrush);
+        p->setPen(QPen(m_theme.accentText, 1.5));
+        p->drawRoundedRect(QRectF(4, top + 2, w - 8, RowHeight - 4),
+                           PainterTheme::radiusControl, PainterTheme::radiusControl);
+    }
+
+    // The icon: the title's own emoji on a quiet tile, or a tile in the topic's colour.
+    const QRectF tile(PainterTheme::spacingNormal, top + (RowHeight - IconSize) / 2.0, IconSize, IconSize);
+    const QColor fill = !tl.icon.isEmpty() ? (selected ? m_theme.bgSidebar : m_theme.bgSelected)
+                      : tl.isAllMessages   ? m_theme.accent
+                                           : PainterTheme::topicColor(tl.iconColor);
+    p->setPen(Qt::NoPen);
+    p->setBrush(fill);
+    p->drawRoundedRect(tile, PainterTheme::radiusControl, PainterTheme::radiusControl);
+    QFont iconFont = font();
+    if (!tl.icon.isEmpty()) {
+        iconFont.setPixelSize(15);
+        p->setFont(iconFont);
+        p->setPen(m_theme.textPrimary);
+        p->drawText(tile, Qt::AlignCenter, tl.icon);
     } else {
-        p.save();
-        p.setClipRect(QRectF(0, listTop(), width(), listBottom() - listTop()));
-
-        qreal vpTop = m_scrollY;
-        qreal vpBottom = m_scrollY + (listBottom() - listTop());
-
-        for (int i = 0; i < m_layouts.size(); ++i) {
-            qreal rowTop = i * RowHeight;
-            qreal rowBottom = rowTop + RowHeight;
-
-            if (rowBottom < vpTop || rowTop > vpBottom)
-                continue;
-
-            paintRow(&p, m_layouts[i], i);
-        }
-
-        paintScrollbar(&p);
-        p.restore();
+        iconFont.setPixelSize(14);
+        iconFont.setWeight(QFont::DemiBold);
+        p->setFont(iconFont);
+        p->setPen(m_theme.inkOn(fill));
+        p->drawText(tile, Qt::AlignCenter, tl.isAllMessages ? QStringLiteral("\u2605") : QStringLiteral("#"));
     }
 
-    if (m_modelLoading && m_layouts.isEmpty()) {
-        QFont loadFont;
-        loadFont.setPixelSize(m_theme.fontSizeSmall);
-        p.setFont(loadFont);
-        p.setPen(m_theme.textSecondary);
-        qreal cy = (listTop() + listBottom()) / 2.0;
-        p.drawText(QRectF(0, cy - 10, width(), 20), Qt::AlignCenter, tr("Loading..."));
-    }
+    const qreal left = tile.right() + 10;
+    const qreal right = w - PainterTheme::spacingNormal;
+    const qreal line1 = top + 7, h1 = 20, line2 = top + 27, h2 = 18;
 
-    paintNewTopicButton(&p);
-}
-
-// ===============================================================
-// Header
-// ===============================================================
-
-void ThreadsPainter::paintHeader(QPainter *p)
-{
-    // Background
-    p->fillRect(QRectF(0, 0, width(), HeaderHeight), m_theme.bgSurface);
-
-    QFont arrowFont;
-    arrowFont.setPixelSize(16);
-    arrowFont.setWeight(QFont::DemiBold);
-    p->setFont(arrowFont);
-    p->setPen(m_theme.accentText);
-
-    // Draw a simple left arrow using text
-    QRectF backRect(PainterTheme::spacingSmall, 0, 28, HeaderHeight);
-    p->drawText(backRect, Qt::AlignCenter, QStringLiteral("\u276E")); // ❮
-
-    // Group name
-    QFont nameFont;
-    nameFont.setPixelSize(m_theme.fontSizeLarge);
-    nameFont.setWeight(QFont::DemiBold);
-    p->setFont(nameFont);
-    p->setPen(m_theme.textPrimary);
-
-    QString title = m_groupName.isEmpty() ? tr("Topics") : m_groupName;
-    qreal textLeft = PainterTheme::spacingSmall + 30;
-    qreal textRight = width() - PainterTheme::spacingNormal;
-    QFontMetrics fm(nameFont);
-    QString elided = fm.elidedText(title, Qt::ElideRight, static_cast<int>(textRight - textLeft));
-    p->drawText(QRectF(textLeft, 0, textRight - textLeft, HeaderHeight),
-                Qt::AlignLeft | Qt::AlignVCenter, elided);
-
-    // Bottom divider
-    p->setPen(Qt::NoPen);
-    p->setBrush(m_theme.divider);
-    p->drawRect(QRectF(0, HeaderHeight - 1, width(), 1));
-}
-
-// ===============================================================
-// Thread row
-// ===============================================================
-
-void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int rowIdx)
-{
-    qreal rowTop = rowIdx * RowHeight - m_scrollY + listTop();
-    qreal w = width();
-
-    bool selected = (tl.threadId == m_selectedThreadId);
-    bool hovered = (rowIdx == m_hoveredRow);
-
-    // Background
-    if (selected) {
-        // Tinted background using thread color at 10% alpha
-        QColor tint = tl.threadColor;
-        tint.setAlphaF(0.1f);
-        p->fillRect(QRectF(0, rowTop, w, RowHeight), tint);
-    } else if (hovered) {
-        p->fillRect(QRectF(0, rowTop, w, RowHeight), m_theme.bgHover);
-    }
-
-    // Selection bar (left edge, thread colored)
-    if (selected) {
-        p->setPen(Qt::NoPen);
-        p->setBrush(tl.threadColor);
-        p->drawRect(QRectF(0, rowTop, SelectionBarWidth, RowHeight));
-    }
-
-    // Layout constants
-    qreal padLeft = PainterTheme::spacingLarge;
-    qreal padRight = PainterTheme::spacingNormal;
-    qreal padTop = PainterTheme::spacingSmall;
-
-    // Colored dot
-    qreal dotY = rowTop + (RowHeight - DotSize) / 2.0;
-    p->setPen(Qt::NoPen);
-    p->setBrush(tl.threadColor);
-    p->drawEllipse(QRectF(padLeft, dotY, DotSize, DotSize));
-
-    qreal textLeft = padLeft + DotSize + PainterTheme::spacingNormal;
-    qreal textRight = w - padRight;
-
-    // Top line: Title .......... Time
-    QFont titleFont;
-    titleFont.setPixelSize(m_theme.fontSizeNormal);
-    titleFont.setWeight(QFont::DemiBold);
-    p->setFont(titleFont);
-
-    QFont timeFont;
+    // Line 1: name, the notification mark, time.
+    QFont timeFont = font();
     timeFont.setPixelSize(m_theme.fontSizeTiny);
-    QFontMetrics timeFM(timeFont);
-    qreal timeW = timeFM.horizontalAdvance(tl.timeString);
-
-    qreal titleY = rowTop + padTop;
-    qreal titleRight = textRight - timeW - PainterTheme::spacingSmall;
-
-    // Title (elided)
-    QFontMetrics titleFM(titleFont);
-    QString elidedTitle = titleFM.elidedText(tl.title, Qt::ElideRight,
-                                              static_cast<int>(titleRight - textLeft));
-    const QRectF titleDrawRect(textLeft, titleY, titleRight - textLeft, m_theme.fontSizeNormal + 6);
-    tl.titleRect = titleDrawRect;
-    tl.titleElided = (elidedTitle != tl.title);
-    p->setPen(m_theme.textPrimary);
-    p->setFont(titleFont);
-    p->drawText(titleDrawRect, Qt::AlignLeft | Qt::AlignVCenter, elidedTitle);
-
-    // Timestamp
-    p->setPen(m_theme.textTime);
+    const qreal timeW = QFontMetrics(timeFont).horizontalAdvance(tl.timeString);
     p->setFont(timeFont);
-    p->drawText(QRectF(textRight - timeW, titleY, timeW, m_theme.fontSizeNormal + 6),
-                Qt::AlignRight | Qt::AlignVCenter, tl.timeString);
+    p->setPen(loud ? m_theme.accentText : m_theme.textTime);
+    p->drawText(QRectF(right - timeW, line1, timeW, h1), Qt::AlignRight | Qt::AlignVCenter, tl.timeString);
 
-    // Bottom line: Preview .......... [badge]
-    qreal bottomY = titleY + m_theme.fontSizeNormal + 6 + 2;
+    QFont nameFont = font();
+    nameFont.setPixelSize(m_theme.fontSizeNormal);
+    nameFont.setWeight(selected || loud ? QFont::DemiBold : QFont::Normal);
+    const bool marks = silenced || mentionsOnly;
+    const qreal nameMax = right - timeW - PainterTheme::spacingSmall - left - (marks ? 18 : 0);
+    const QFontMetrics nameFm(nameFont);
+    const QString shown = nameFm.elidedText(tl.name, Qt::ElideRight, int(nameMax));
+    tl.nameRect = QRectF(left, line1, nameMax, h1);
+    tl.nameElided = shown != tl.name;
+    p->setFont(nameFont);
+    p->setPen(selected ? m_theme.accentText : silenced ? m_theme.textSecondary : m_theme.textPrimary);
+    p->drawText(tl.nameRect, Qt::AlignLeft | Qt::AlignVCenter, shown);
+    if (marks) {
+        const QRectF at(left + nameFm.horizontalAdvance(shown) + 5, line1 + 3, 14, 14);
+        if (silenced) {
+            p->drawPixmap(at.topLeft(), talq::mutedBellPixmap(m_theme.textSecondary, 14, devicePixelRatioF()));
+        } else {
+            QFont atFont = font();
+            atFont.setPixelSize(12);
+            atFont.setWeight(QFont::DemiBold);
+            p->setFont(atFont);
+            p->setPen(m_theme.textSecondary);
+            p->drawText(at, Qt::AlignCenter, QStringLiteral("@"));
+        }
+    }
 
-    // Badge width
-    qreal rightStuffW = 0;
-    if (tl.unreadCount > 0 && !selected) {
-        QString countStr = tl.unreadCount > 99
-            ? QStringLiteral("99+") : QString::number(tl.unreadCount);
-        QFont badgeFont;
-        badgeFont.setPixelSize(BadgeFontSize);
+    // Line 2: the last message, the unread count.
+    qreal previewRight = right;
+    if (tl.unreadCount > 0) {
+        const QString count = tl.unreadCount > 99 ? QStringLiteral("99+") : QString::number(tl.unreadCount);
+        QFont badgeFont = font();
+        badgeFont.setPixelSize(PainterTheme::badgeFontSize);
         badgeFont.setWeight(QFont::DemiBold);
-        QFontMetrics bfm(badgeFont);
-        qreal textW2 = bfm.horizontalAdvance(countStr);
-        qreal badgeW = qMax(BadgeHeight * 1.0, textW2 + 10.0);
-        rightStuffW = badgeW + PainterTheme::spacingSmall;
+        const qreal bh = PainterTheme::badgeHeight;
+        const qreal bw = qMax(bh, QFontMetrics(badgeFont).horizontalAdvance(count) + 10.0);
+        const QRectF badge(right - bw, line2, bw, bh);
+        const QColor bfill = silenced && !m_countMuted ? m_theme.mutedBadge : m_theme.unreadBadge;
+        p->setPen(Qt::NoPen);
+        p->setBrush(bfill);
+        p->drawRoundedRect(badge, bh / 2, bh / 2);
+        p->setFont(badgeFont);
+        p->setPen(m_theme.inkOn(bfill));
+        p->drawText(badge, Qt::AlignCenter, count);
+        previewRight = badge.left() - PainterTheme::spacingSmall;
     }
-
-    // Preview text — textSecondary for readable contrast (textMuted is
-    // reserved for disabled-looking states; see the preview-text comment in
-    // SidebarPainter::paintRowNormal, which paints this identical concept
-    // the same way).
-    QFont previewFont;
+    QFont previewFont = font();
     previewFont.setPixelSize(m_theme.fontSizeSmall);
-    qreal previewRight = textRight - rightStuffW;
-    p->setPen(m_theme.textSecondary);
     p->setFont(previewFont);
-    EmojiTextRenderer::drawElided(p,
-        QRectF(textLeft, bottomY, previewRight - textLeft, m_theme.fontSizeSmall + 4),
-        tl.previewText,
-        Qt::ElideRight);
-
-    // Unread badge
-    if (tl.unreadCount > 0 && !selected) {
-        QRectF badgeArea(previewRight, bottomY - 1, textRight - previewRight, BadgeHeight);
-        paintUnreadBadge(p, tl.unreadCount, tl.threadColor, badgeArea);
-    }
+    p->setPen(m_theme.textSecondary);
+    EmojiTextRenderer::drawElided(p, QRectF(left, line2, previewRight - left, h2), tl.previewText, Qt::ElideRight);
 }
-
-// ===============================================================
-// Unread badge
-// ===============================================================
-
-void ThreadsPainter::paintUnreadBadge(QPainter *p, int count, const QColor &color, const QRectF &badgeArea)
-{
-    QString countStr = count > 99 ? QStringLiteral("99+") : QString::number(count);
-    QFont badgeFont;
-    badgeFont.setPixelSize(BadgeFontSize);
-    badgeFont.setWeight(QFont::DemiBold);
-    QFontMetrics bfm(badgeFont);
-    qreal textW = bfm.horizontalAdvance(countStr);
-    qreal badgeW = qMax(BadgeHeight * 1.0, textW + 10.0);
-
-    // Right-align within area
-    qreal badgeX = badgeArea.right() - badgeW;
-    qreal badgeY = badgeArea.top() + (badgeArea.height() - BadgeHeight) / 2.0;
-
-    p->setPen(Qt::NoPen);
-    p->setBrush(color);
-    p->drawRoundedRect(QRectF(badgeX, badgeY, badgeW, BadgeHeight),
-                       BadgeHeight / 2.0, BadgeHeight / 2.0);
-
-    // Was a flat m_theme.controlInk regardless of fill -- the exact item-15
-    // defect (SidebarPainter's TalQ badge), at the OTHER topicColor ink
-    // site, missed in the first pass: this badge's fill is `color`
-    // (tl.threadColor = PainterTheme::topicColor(tl.iconColor)) and
-    // iconColor can select any of the 6 topic hues, so this failed AA on
-    // ALL SIX on Paper (2.09-3.31:1), not the one hue the TalQ badge fixed.
-    p->setPen(m_theme.inkOn(color));   // No-Gray: ink scored against the actual fill
-    p->setFont(badgeFont);
-    p->drawText(QRectF(badgeX, badgeY, badgeW, BadgeHeight), Qt::AlignCenter, countStr);
-}
-
-// ===============================================================
-// New Topic button
-// ===============================================================
-
-void ThreadsPainter::paintNewTopicButton(QPainter *p)
-{
-    qreal btnTop = height() - NewTopicHeight;
-
-    // Top divider
-    p->setPen(Qt::NoPen);
-    p->setBrush(m_theme.divider);
-    p->drawRect(QRectF(0, btnTop, width(), 1));
-
-    // Background (hover)
-    bool hovered = (m_hoveredRow == -2);
-    if (hovered) {
-        p->fillRect(QRectF(0, btnTop, width(), NewTopicHeight), m_theme.bgHover);
-    }
-
-    // "+" label
-    QFont plusFont;
-    plusFont.setPixelSize(18);
-    plusFont.setWeight(QFont::Bold);
-    p->setFont(plusFont);
-    p->setPen(m_theme.accentText);
-
-    qreal plusLeft = PainterTheme::spacingLarge;
-    QFontMetrics plusFM(plusFont);
-    qreal plusW = plusFM.horizontalAdvance(QStringLiteral("+"));
-    p->drawText(QRectF(plusLeft, btnTop, plusW + 4, NewTopicHeight),
-                Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("+"));
-
-    // "New Topic" text
-    QFont labelFont;
-    labelFont.setPixelSize(m_theme.fontSizeSmall);
-    p->setFont(labelFont);
-    p->setPen(m_theme.accentText);
-    p->drawText(QRectF(plusLeft + plusW + PainterTheme::spacingSmall, btnTop,
-                        width() - plusLeft - plusW - PainterTheme::spacingSmall - PainterTheme::spacingLarge,
-                        NewTopicHeight),
-                Qt::AlignLeft | Qt::AlignVCenter, tr("New Topic"));
-}
-
-// ===============================================================
-// Empty state
-// ===============================================================
 
 void ThreadsPainter::paintEmptyState(QPainter *p)
 {
-    qreal cy = (listTop() + listBottom()) / 2.0;
-
-    // Chat bubble emoji (circle background)
-    qreal circleSize = 56;
-    qreal circleX = (width() - circleSize) / 2.0;
-    qreal circleY = cy - circleSize - 10;
-    p->setPen(Qt::NoPen);
-    p->setBrush(m_theme.bgSurface);
-    p->drawEllipse(QRectF(circleX, circleY, circleSize, circleSize));
-
-    QFont emojiFont;
-    emojiFont.setPixelSize(24);
-    p->setFont(emojiFont);
-    p->setPen(m_theme.textPrimary);
-    p->drawText(QRectF(circleX, circleY, circleSize, circleSize),
-                Qt::AlignCenter, QStringLiteral("\U0001F4AC")); // speech bubble
-
-    // "No topics yet"
-    QFont titleFont;
-    titleFont.setPixelSize(m_theme.fontSizeNormal);
-    titleFont.setWeight(QFont::DemiBold);
-    p->setFont(titleFont);
-    p->setPen(m_theme.textPrimary);
-    qreal titleH = QFontMetrics(titleFont).height();
-    qreal titleTop = cy - 4;
-    p->drawText(QRectF(0, titleTop, width(), titleH), Qt::AlignHCenter | Qt::AlignTop,
-                tr("No topics yet"));
-
-    // "Reply to a message to start a thread"
-    QFont subFont;
-    subFont.setPixelSize(m_theme.fontSizeSmall);
-    p->setFont(subFont);
+    if (m_filter.isEmpty()) return;   // a chat without topics never shows this list
+    QFont f = font();
+    f.setPixelSize(m_theme.fontSizeSmall);
+    p->setFont(f);
     p->setPen(m_theme.textSecondary);
-    qreal subH = QFontMetrics(subFont).height();
-    qreal subTop = titleTop + titleH + PainterTheme::spacingSmall;
-    p->drawText(QRectF(0, subTop, width(), subH), Qt::AlignHCenter | Qt::AlignTop,
-                tr("Reply to a message to start a thread"));
+    p->drawText(rect().adjusted(16, 16, -16, 0), Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+                tr("No topic with that name"));
 }
 
-// ===============================================================
-// Scrollbar
-// ===============================================================
-
-void ThreadsPainter::paintScrollbar(QPainter *p)
+QRectF ThreadsPainter::thumbRect() const
 {
-    qreal viewH = listBottom() - listTop();
-    qreal contentH = m_layouts.size() * RowHeight;
-    if (contentH <= viewH)
-        return;
-
-    qreal thumbH = qMax(20.0, (viewH / contentH) * viewH);
-    qreal maxScroll = contentH - viewH;
-    qreal thumbY = listTop() + (m_scrollY / maxScroll) * (viewH - thumbH);
-
-    qreal scrollbarW = 4;
-    qreal scrollbarX = width() - scrollbarW - 1;
-
-    p->setPen(Qt::NoPen);
-    QColor thumbColor = m_theme.textMuted;
-    thumbColor.setAlphaF(0.3f);
-    p->setBrush(thumbColor);
-    p->drawRoundedRect(QRectF(scrollbarX, thumbY, scrollbarW, thumbH), 2, 2);
+    const qreal content = contentHeight(), view = height();
+    if (content <= view) return {};
+    const qreal h = qMax(28.0, view / content * view);
+    return QRectF(width() - 6, m_scrollY / (content - view) * (view - h), 4, h);
 }

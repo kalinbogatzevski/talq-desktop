@@ -125,6 +125,8 @@ public:
     // be deleted remain; topicDeleteFinished reports the tally and refresh()
     // drops the chip once the topic has no surviving messages.
     Q_INVOKABLE void deleteTopic(int threadId);
+    // Changes the topic's title on the server, for everyone.
+    void renameTopic(int threadId, const QString &title);
 
     // Client-side hide. Talk has no thread delete and only tombstones messages,
     // so the only reliable way to make a topic disappear from view is to hide
@@ -156,6 +158,8 @@ private slots:
     void onCachedThreadsLoaded(const QString &token, const QVector<QJsonObject> &threads);
 
 signals:
+    // `ok` false: the server refused (not yours to rename, read-only chat) or could not be reached.
+    void topicRenameFinished(int threadId, const QString &title, bool ok);
     void tokenChanged();
     void loadingChanged();
     void countChanged();

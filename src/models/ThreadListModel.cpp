@@ -1,5 +1,6 @@
 #include "ThreadListModel.h"
 #include "models/ConversationListModel.h"
+#include "models/Conversation.h"
 #include "core/TopicLevelStore.h"
 #include "core/TopicOpenPolicy.h"
 #include "core/TopicSeenSyncLogic.h"
@@ -172,6 +173,8 @@ void ThreadListModel::onCachedThreadsLoaded(const QString &token, const QVector<
     // counts, so unread-first is moot here — fetchThreads re-sorts with unread
     // once it lands).
     std::sort(cached.begin(), cached.end(), [](const ThreadInfo &a, const ThreadInfo &b) {
+        if ((a.notificationLevel == 3) != (b.notificationLevel == 3))
+            return b.notificationLevel == 3;
         return a.lastActivity > b.lastActivity;
     });
 
@@ -181,9 +184,6 @@ void ThreadListModel::onCachedThreadsLoaded(const QString &token, const QVector<
     allMsg.title = "General";
     allMsg.isAllMessages = true;
     allMsg.iconColor = 0;
-    if (!cached.isEmpty()) {
-        allMsg.lastActivity = cached.first().lastActivity;
-    }
     cached.prepend(allMsg);
 
     beginResetModel();
@@ -227,6 +227,12 @@ void ThreadListModel::setConversationToken(const QString &token)
     m_threads.clear();
     endResetModel();
     emit countChanged();
+    // Loading from here on, not only from the second request: whoever shows the topics must be able to
+    // tell "none yet" from "none". The scan ends it, whatever it finds.
+    if (m_loading == m_token.isEmpty()) {
+        m_loading = !m_token.isEmpty();
+        emit loadingChanged();
+    }
     if (hadTopics) emit hasTopicsChanged();
 
     if (!m_token.isEmpty()) {
@@ -527,6 +533,7 @@ void ThreadListModel::setThreadNotificationLevel(int threadId, int level)
                 m_threads[i].notificationLevel = level;
                 emit dataChanged(index(i), index(i), {NotificationLevelRole});
                 publishMutedUnread();
+                refresh();   // a silenced topic goes to the end, or comes back from there
                 break;
             }
         });
@@ -547,6 +554,28 @@ int ThreadListModel::colorForThread(int threadId) const
             return t.iconColor;
     }
     return 0;
+}
+
+void ThreadListModel::renameTopic(int threadId, const QString &title)
+{
+    const QString wanted = title.trimmed();
+    if (threadId <= 0 || m_token.isEmpty() || !m_api || wanted.isEmpty()) return;
+    const QString token = m_token;
+    QPointer<ThreadListModel> guard(this);
+    m_api->renameThread(token, threadId, wanted,
+        [this, guard, token, threadId, wanted](bool ok, const QJsonObject &, int) {
+            if (!guard || token != m_token) return;
+            if (ok) {
+                for (int i = 0; i < m_threads.size(); ++i) {
+                    if (m_threads[i].threadId != threadId) continue;
+                    m_threads[i].title = wanted;
+                    emit dataChanged(index(i), index(i), {TitleRole});
+                    break;
+                }
+                refresh();
+            }
+            emit topicRenameFinished(threadId, wanted, ok);
+        });
 }
 
 void ThreadListModel::deleteTopic(int threadId)
@@ -771,7 +800,9 @@ void ThreadListModel::fetchThreads()
                                               .value(QStringLiteral("notificationLevel")).toInt(0);
                     // `last` is the thread's most recent message, or null.
                     const QJsonObject last = o.value(QStringLiteral("last")).toObject();
-                    info.lastMessage  = last.value(QStringLiteral("message")).toString();
+                    info.lastMessage  = Conversation::previewWithParameters(
+                        last.value(QStringLiteral("message")).toString(),
+                        last.value(QStringLiteral("messageParameters")).toObject());
                     info.lastAuthor   = last.value(QStringLiteral("actorDisplayName")).toString();
                     // Unread is derived in the scan's merge, against the
                     // topic's own read floor.
@@ -865,6 +896,9 @@ void ThreadListModel::scanThreadsFromMessages()
         // message (own ones included) and the messages from someone else that count.
         int generalNewestId = 0;
         QVector<int> generalOthersIds;
+        // What General's row shows as its last message.
+        qint64 generalLastTs = 0;
+        QString generalLastText, generalLastAuthor;
 
         for (const QJsonValue &val : data) {
             const QJsonObject msg = val.toObject();
@@ -897,6 +931,13 @@ void ThreadListModel::scanThreadsFromMessages()
                     generalNewestId = qMax(generalNewestId, msgId);
                     if (!own)
                         generalOthersIds.append(msgId);
+                    const qint64 ts = msg["timestamp"].toVariant().toLongLong();
+                    if (ts > generalLastTs) {
+                        generalLastTs = ts;
+                        generalLastText = Conversation::previewWithParameters(
+                            msg["message"].toString(), msg["messageParameters"].toObject());
+                        generalLastAuthor = msg["actorDisplayName"].toString();
+                    }
                 }
                 if (m_generalFloorAtOpen > 0 && msgId > m_generalFloorAtOpen && counts && !own)
                     generalUnread = true;
@@ -942,7 +983,8 @@ void ThreadListModel::scanThreadsFromMessages()
             const qint64 ts = msg["timestamp"].toVariant().toLongLong();
             if (ts > acc.latestTimestamp) {
                 acc.latestTimestamp = ts;
-                acc.latestMessage = msg["message"].toString();
+                acc.latestMessage = Conversation::previewWithParameters(
+                    msg["message"].toString(), msg["messageParameters"].toObject());
                 acc.latestAuthor = msg["actorDisplayName"].toString();
             }
         }
@@ -1085,8 +1127,12 @@ void ThreadListModel::scanThreadsFromMessages()
 
         // Sort: topics with unread first, then by most recent activity. Keeps
         // the topics that need attention at the front of the bar; everything
-        // else is ordered by the last message received.
+        // else is ordered by the last message received. Silenced topics (level 3)
+        // come after all others, whatever waits in them.
         std::sort(threads.begin(), threads.end(), [](const ThreadInfo &a, const ThreadInfo &b) {
+            const bool as = a.notificationLevel == 3;
+            const bool bs = b.notificationLevel == 3;
+            if (as != bs) return bs;
             const bool au = a.unreadCount > 0;
             const bool bu = b.unreadCount > 0;
             if (au != bu) return au;
@@ -1099,11 +1145,9 @@ void ThreadListModel::scanThreadsFromMessages()
         allMsg.title = "General";
         allMsg.isAllMessages = true;
         allMsg.iconColor = 0;  // teal
-        if (!threads.isEmpty()) {
-            allMsg.lastActivity = threads.first().lastActivity;
-            allMsg.lastMessage = threads.first().lastMessage;
-            allMsg.lastAuthor = threads.first().lastAuthor;
-        }
+        allMsg.lastActivity = generalLastTs;
+        allMsg.lastMessage = generalLastText;
+        allMsg.lastAuthor = generalLastAuthor;
         // 1.2.2 -- General's unread count, so its chip says when a message in no topic waits (it
         // showed none, and such a message went unnoticed beside topics that had counts). Counted as
         // a topic's: others' messages past General's own read point (topicReadFloor(0), which the

@@ -157,6 +157,8 @@ public:
     QString objectType;
 
     static Conversation fromJson(const QJsonObject &json);
+    // A message's text as one preview line, its "{object}" placeholders filled in from its parameters.
+    static QString previewWithParameters(const QString &text, const QJsonObject &params);
 
     // For sorting: most recent activity first
     bool operator<(const Conversation &other) const {

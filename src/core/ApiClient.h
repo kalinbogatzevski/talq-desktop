@@ -441,6 +441,8 @@ public:
     // this for a message in a chat that is NOT open, where no topic list is
     // loaded, before deciding whether to show it. v1; a 404 means no such topic.
     void fetchThread(const QString &token, int threadId, Callback callback);
+    // Gives a topic a new title, for everyone (`threads`). 403 = not yours and you are no moderator.
+    void renameThread(const QString &token, int threadId, const QString &title, Callback callback);
 
     // The newest `limit` messages of a chat, WITHOUT touching its read state: the
     // popup gate reads a room it is not showing, to see a mention or a topic that

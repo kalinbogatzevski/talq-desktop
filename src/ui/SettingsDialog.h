@@ -140,6 +140,9 @@ public:
 signals:
     void closeBehaviorChanged(CloseBehavior::Mode mode);
     void linkPreviewsChanged(bool enabled);
+    // Both already stored (core/TopicView.h).
+    void topicViewChanged();
+    void chatListIconsOnlyChanged(bool on);
     void themeIdChanged(int themeId);   // PainterTheme::Theme as int
     // Interface size picked (a step of talq::zoom::kSteps); already stored.
     void interfaceScaleChanged(double scale);
@@ -298,6 +301,8 @@ private:
     QComboBox *m_themeCombo = nullptr;
     QComboBox *m_interfaceScaleCombo = nullptr;
     QComboBox *m_chatPatternCombo = nullptr;
+    QComboBox *m_chatListCombo = nullptr;    // whole, or icons and counters
+    QComboBox *m_topicViewCombo = nullptr;   // bar or column
 
     // Updates tab
     class CtiService *m_cti = nullptr;

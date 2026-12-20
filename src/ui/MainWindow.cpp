@@ -45,7 +45,9 @@
 #include "painter/ChatPainter.h"
 #include "painter/SidebarPainter.h"
 #include "painter/HeaderPainter.h"
-#include "painter/ThreadsPainter.h"
+#include "core/TopicTitle.h"
+#include "core/TopicView.h"
+#include "ui/TopicListPanel.h"
 #include "painter/PainterTheme.h"
 #include "painter/BodyHtml.h"
 #include "core/ApiClient.h"
@@ -696,6 +698,22 @@ MainWindow::MainWindow(
             toggleUnreadView();
     });
 
+    // The chat list narrow or whole; the topic list; the next topic with something new.
+    const auto onChatPage = [this]() { return m_stack && m_chatPage && m_stack->currentWidget() == m_chatPage; };
+    auto *rail = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")), this);
+    rail->setAutoRepeat(false);
+    connect(rail, &QShortcut::activated, this, [this, onChatPage]() {
+        if (onChatPage()) setSidebarSqueezed(!m_sidebarSqueezed);
+    });
+    auto *topics = new QShortcut(QKeySequence(QStringLiteral("Ctrl+T")), this);
+    topics->setAutoRepeat(false);
+    connect(topics, &QShortcut::activated, this, [this, onChatPage]() { if (onChatPage()) openTopicList(); });
+    for (const int dir : {1, -1}) {
+        auto *next = new QShortcut(QKeySequence(dir > 0 ? QStringLiteral("Alt+Shift+Down")
+                                                        : QStringLiteral("Alt+Shift+Up")), this);
+        connect(next, &QShortcut::activated, this, [this, onChatPage, dir]() { if (onChatPage()) goToUnreadTopic(dir); });
+    }
+
     // Start minimized: the user's setting, or a relaunch by the auto-updater
     // of a TalQ that was minimized or in the tray when it installed (written
     // by maybeLaunchPendingInstaller). The relaunch flag is one-shot.
@@ -841,6 +859,8 @@ void MainWindow::buildChatPage()
     // so an entry placed there would not exist on a server without tags, and
     // folders are local. Everything the tag refresh appends lands AFTER this.
     m_filterMenu->addSeparator();
+    m_railAct = m_filterMenu->addAction(tr("Icons and counters only\tCtrl+Shift+L"));
+    connect(m_railAct, &QAction::triggered, this, [this]() { setSidebarSqueezed(true); });
     m_groupMenu = m_filterMenu->addMenu(tr("Group by"));
     m_groupModeGroup = new QActionGroup(m_groupMenu);
     m_groupModeGroup->setExclusive(true);
@@ -885,6 +905,16 @@ void MainWindow::buildChatPage()
     if (m_conversations)
         connect(m_conversations, &ConversationListModel::totalUnreadChanged, this, &MainWindow::styleUnreadButton);
 
+    m_railBtn = new QPushButton(QStringLiteral("\uE76C"), sidebarCol);   // ChevronRight
+    m_railBtn->setObjectName("sbIcon");
+    m_railBtn->setFixedSize(32, 32);
+    m_railBtn->setFocusPolicy(Qt::NoFocus);
+    m_railBtn->setCursor(Qt::PointingHandCursor);
+    m_railBtn->setToolTip(tr("Show the whole chat list (Ctrl+Shift+L)"));
+    m_railBtn->setAccessibleName(tr("Show the whole chat list"));
+    m_railBtn->hide();
+    connect(m_railBtn, &QPushButton::clicked, this, [this]() { setSidebarSqueezed(false); });
+
     m_searchRow = new QWidget(sidebarCol);
     auto *searchRowLayout = new QHBoxLayout(m_searchRow);
     searchRowLayout->setContentsMargins(10, 6, 10, 6);
@@ -893,6 +923,7 @@ void MainWindow::buildChatPage()
     searchRowLayout->addWidget(m_searchField, 1);
     searchRowLayout->addWidget(m_unreadBtn);
     searchRowLayout->addWidget(m_filterBtn);
+    searchRowLayout->addWidget(m_railBtn);
     auto *searchRow = m_searchRow;
 
     // ── User profile header ──
@@ -922,7 +953,7 @@ void MainWindow::buildChatPage()
     m_statusPill->setToolTip(tr("Set your status"));
     connect(m_statusPill, &QPushButton::clicked, this, &MainWindow::openStatusPopover);
 
-    auto *idCol = new QWidget(profileBar);
+    auto *idCol = m_identityCol = new QWidget(profileBar);
     auto *idLay = new QVBoxLayout(idCol);
     idLay->setContentsMargins(0, 0, 0, 0);
     idLay->setSpacing(1);
@@ -937,7 +968,7 @@ void MainWindow::buildChatPage()
                       profileAvatar->height() - m_statusDot->height());
     m_statusDot->show();
 
-    auto *newChatBtn = new QPushButton(QStringLiteral("\uE710"), profileBar);  // Add
+    auto *newChatBtn = m_newChatBtn = new QPushButton(QStringLiteral("\uE710"), profileBar);  // Add
     newChatBtn->setObjectName("sbIcon");
     newChatBtn->setFixedSize(30, 30);
     newChatBtn->setFocusPolicy(Qt::NoFocus);
@@ -1516,39 +1547,35 @@ void MainWindow::buildChatPage()
     sidebarCol->setMinimumWidth(200);
     sidebarCol->setMaximumWidth(500);
 
-    // ── Topics panel ──
-    m_threadsPanel = new QWidget(m_chatPage);
-    auto *threadsLayout = new QVBoxLayout(m_threadsPanel);
-    threadsLayout->setContentsMargins(0, 0, 0, 0);
-    threadsLayout->setSpacing(0);
-
-    m_threadsPainter = new ThreadsPainter(m_threadsPanel);
-    m_threadsPainter->setModel(m_threads);
-    m_threadsPainter->setTheme(m_themeId);
-    m_threadsPainter->setSelectedThreadId(-1);
-    threadsLayout->addWidget(m_threadsPainter, 1);
-    m_threadsPanel->hide();
-
-    connect(m_threadsPainter, &ThreadsPainter::backClicked, this, [this]() {
-        m_sidebarSqueezed = false;
-        sidebarSqueezedChanged();
-    });
-
-    connect(m_threadsPainter, &ThreadsPainter::threadClicked, this, [this](int threadId, const QString &title) {
-        if (threadId == 0) {
-            closeThread();
-            m_messages->setHideThreadMessages(true);
-        } else {
-            openThread(threadId, title);
-            m_messages->setHideThreadMessages(false);
+    // ── Topics: the column beside the messages, and the same list opened from the bar ──
+    m_topicColumn = new TopicListPanel(TopicListPanel::Mode::Column, m_chatPage);
+    m_topicColumn->setMinimumWidth(talq::topicview::kColumnMin);
+    m_topicColumn->setMaximumWidth(talq::topicview::kColumnMax);
+    m_topicColumn->hide();
+    m_topicPopup = new TopicListPanel(TopicListPanel::Mode::Popup, this);
+    for (TopicListPanel *list : {m_topicColumn, m_topicPopup}) {
+        list->setModel(m_threads);
+        list->setTheme(m_themeId);
+        connect(list, &TopicListPanel::topicChosen, this, &MainWindow::topicPicked);
+        connect(list, &TopicListPanel::newTopicRequested, this, &MainWindow::createNewTopic);
+        connect(list, &TopicListPanel::keepOpenRequested, this, &MainWindow::setTopicColumnWanted);
+        connect(list, &TopicListPanel::subscribedTopicsRequested, this, &MainWindow::showFollowedTopics);
+        connect(list, &TopicListPanel::searchLeft, this, [this]() { if (m_composer) m_composer->setFocus(); });
+    }
+    connect(m_threads, &ThreadListModel::topicRenameFinished, this,
+            [this](int threadId, const QString &title, bool ok) {
+        if (!ok) {
+            QMessageBox::information(this, tr("Rename topic"),
+                tr("The topic could not be renamed. Only the person who started it and the chat's "
+                   "moderators can do that."));
+            return;
         }
-        m_threads->selectTopic(threadId);
-        m_activeThreadColor = m_threads->colorForThread(threadId);
-        m_header->setActiveThreadColor(m_activeThreadColor);
+        if (threadId != m_activeThreadId) return;
+        // The open topic: its name is also in the header and in the message field.
+        m_activeThreadTitle = talq::topicLabel(title);
+        m_header->setActiveThreadTitle(m_activeThreadTitle);
+        m_composer->setTopicName(m_activeThreadTitle);
     });
-
-    connect(m_threadsPainter, &ThreadsPainter::newTopicClicked,
-            this, &MainWindow::createNewTopic);
 
     // ── Chat area ──
     auto *chatCol = new QWidget(m_chatPage);
@@ -1569,10 +1596,14 @@ void MainWindow::buildChatPage()
     // "Count muted chats and topics" (Settings > Notifications): whether a silenced topic's number is
     // in the unread colour or grey. The same switch as for a muted chat; off by default.
     if (m_notifications) {
-        m_topicTabBar->setCountMuted(m_notifications->countMutedChats());
-        connect(m_notifications, &NotificationManager::countMutedChatsChanged, m_topicTabBar, [this]() {
-            m_topicTabBar->setCountMuted(m_notifications->countMutedChats());
-        });
+        const auto apply = [this]() {
+            const bool on = m_notifications->countMutedChats();
+            m_topicTabBar->setCountMuted(on);
+            m_topicColumn->setCountMuted(on);
+            m_topicPopup->setCountMuted(on);
+        };
+        apply();
+        connect(m_notifications, &NotificationManager::countMutedChatsChanged, m_topicTabBar, apply);
     }
     // Followed topics across every conversation. Opening one has to do BOTH
     // halves -- switch conversation and then select the topic -- or the list is
@@ -1589,53 +1620,16 @@ void MainWindow::buildChatPage()
         QTimer::singleShot(600, this, [this, token]() { openConversation(token); });
     });
 
-    connect(m_topicTabBar, &TopicTabBar::subscribedTopicsRequested, this, [this]() {
-        auto *dlg = new SubscribedTopicsDialog(m_api, m_conversations, this);
-        dlg->setAttribute(Qt::WA_DeleteOnClose);
-        connect(dlg, &SubscribedTopicsDialog::topicChosen, this,
-                [this](const QString &token, int threadId) {
-            m_topicPullToken.clear();   // a topic was named: nothing may move the view elsewhere
-            // The room opens in General on its way to the topic. General is on screen only for
-            // that moment: it must not count as read (its first page and refresh would mark it
-            // seen and move the room's read marker past its unread messages).
-            if (m_messages)
-                m_messages->suspendReadsForTopicOpen(token);
-            openConversation(token);
-            // The topic bar is rebuilt by the conversation switch, so the
-            // selection has to wait for it rather than race it.
-            QTimer::singleShot(500, this, [this, token, threadId]() {
-                // Not in another room the user went to meanwhile: the topic is not there.
-                if (m_threads && m_activeConvToken == token) {
-                    // The title comes from the model now that the bar has rebuilt. openThread
-                    // selects the topic itself, after the view has placed its "New messages"
-                    // divider (selecting first would mark the topic seen before that).
-                    openThread(threadId, m_threads->titleForThread(threadId));
-                }
-                if (m_messages)
-                    m_messages->resumeReads(token);
-            });
-        });
-        dlg->show();
-    });
+    connect(m_topicTabBar, &TopicTabBar::subscribedTopicsRequested, this, &MainWindow::showFollowedTopics);
     m_topicTabBar->setTheme(m_themeId);   // bug 10 — theme the chips from PainterTheme
     chatLayout->addWidget(m_topicTabBar);
     // A chip clicked by the user: the user picked the tab, so the room no longer moves by itself (#182).
-    connect(m_topicTabBar, &TopicTabBar::threadSelected, this,
-            [this](int threadId, const QString &title) {
-        m_topicPullToken.clear();
-        openThread(threadId, title);
-    });
-    connect(m_topicTabBar, &TopicTabBar::allMessagesSelected, this, [this]() {
-        m_topicPullToken.clear();
-        closeThread();
-    });
+    connect(m_topicTabBar, &TopicTabBar::threadSelected, this, &MainWindow::topicPicked);
+    connect(m_topicTabBar, &TopicTabBar::allMessagesSelected, this, [this]() { topicPicked(0, QString()); });
+    connect(m_topicTabBar, &TopicTabBar::listRequested, this, &MainWindow::openTopicList);
     connect(m_topicTabBar, &TopicTabBar::newTopicRequested,
             this, &MainWindow::createNewTopic);
 
-    connect(m_header, &HeaderPainter::expandSidebarClicked, this, [this]() {
-        m_sidebarSqueezed = false;
-        sidebarSqueezedChanged();
-    });
     connect(m_header, &HeaderPainter::backClicked, this, &MainWindow::closeThread);
     connect(m_header, &HeaderPainter::audioCallClicked, this, [this]() {
         m_callManager->setRemotePeerInfo(m_header->conversationName(), m_header->conversationUserId());
@@ -2859,7 +2853,7 @@ void MainWindow::buildChatPage()
     // Splitter: sidebar | topics | chat
     m_splitter = new QSplitter(Qt::Horizontal, m_chatPage);
     m_splitter->addWidget(sidebarCol);
-    m_splitter->addWidget(m_threadsPanel);
+    m_splitter->addWidget(m_topicColumn);
     m_splitter->addWidget(chatCol);
     m_splitter->setStretchFactor(0, 0);
     m_splitter->setStretchFactor(1, 0);
@@ -2876,11 +2870,34 @@ void MainWindow::buildChatPage()
     {
         const QByteArray saved =
             m_settings.value("WindowGeometry/splitterState").toByteArray();
-        if (!saved.isEmpty())
+        if (!saved.isEmpty()) {
+            m_splitter->resize(4000, 100);   // not laid out yet: too small, it would cut what it restores
             m_splitter->restoreState(saved);
+        }
     }
+    // The chat list's own width, kept apart from the splitter's state: that one is as wide as the window
+    // of the moment and counts the topics column in. Taken over once from the state saved before.
+    if (!m_settings.contains(QStringLiteral("Sidebar/width")) && m_splitter->sizes().value(0) >= 200)
+        m_settings.setValue(QStringLiteral("Sidebar/width"), m_splitter->sizes().value(0));
+    m_splitter->setCollapsible(1, false);
+    m_splitter->setCollapsible(2, false);
+    // The chat list dragged to nothing used to be gone until somebody found the edge again. Now that
+    // is how it becomes the narrow list; one that was left at nothing comes back as that.
+    m_sidebarSqueezed = m_settings.value(talq::topicview::railKey(), false).toBool()
+                        || (!m_splitter->sizes().isEmpty() && m_splitter->sizes().constFirst() == 0);
+    if (m_sidebarSqueezed) {
+        m_settings.setValue(talq::topicview::railKey(), true);
+        sidebarSqueezedChanged();
+    }
+    // Again once the window has its size: until then the splitter is too small to give it.
+    QTimer::singleShot(0, this, &MainWindow::applySidebarWidth);
     connect(m_splitter, &QSplitter::splitterMoved, this,
             [this](int, int) {
+        const QList<int> now = m_splitter->sizes();
+        if (!m_sidebarSqueezed && now.value(0) == 0) {
+            QTimer::singleShot(0, this, [this]() { setSidebarSqueezed(true); });
+            return;
+        }
         // splitterMoved fires per pixel during drag — collapse to one
         // QSettings write after the user releases by deferring through a
         // 250 ms single-shot timer. Same debounce shape as the
@@ -2890,9 +2907,19 @@ void MainWindow::buildChatPage()
             m_splitterSaveDebounce->setSingleShot(true);
             m_splitterSaveDebounce->setInterval(250);
             connect(m_splitterSaveDebounce, &QTimer::timeout, this, [this]() {
-                if (m_splitter)
-                    m_settings.setValue("WindowGeometry/splitterState",
-                                        m_splitter->saveState());
+                if (!m_splitter) return;
+                // Still held: a pause on the way to the edge is no width that was chosen.
+                if (QGuiApplication::mouseButtons() & Qt::LeftButton) {
+                    m_splitterSaveDebounce->start();
+                    return;
+                }
+                const QList<int> sizes = m_splitter->sizes();
+                m_settings.setValue("WindowGeometry/splitterState", m_splitter->saveState());
+                if (m_topicColumn->isVisible())
+                    m_settings.setValue(QStringLiteral("Topics/columnWidth"), sizes.value(1));
+                if (!m_sidebarSqueezed && sizes.value(0) > 0)
+                    m_settings.setValue(QStringLiteral("Sidebar/width"), sizes.value(0));
+                applyTopicView();   // does the column still fit?
             });
         }
         m_splitterSaveDebounce->start();
@@ -2980,6 +3007,7 @@ void MainWindow::buildChatPage()
     });
     // #182: the first scan of a room opened from the chat list decides where it opens.
     connect(m_threads, &ThreadListModel::topicsScanned, this, &MainWindow::maybeOpenUnreadTopic);
+    connect(m_threads, &ThreadListModel::loadingChanged, this, &MainWindow::applyTopicView);
 
     // Keep header updated with typing/call state
     connect(m_signaling, &SignalingClient::typingUserChanged, this, [this]() {
@@ -3219,6 +3247,8 @@ void MainWindow::buildChatPage()
             m_threads->setThreadsCapable(m_auth->hasThreadsSupport());
         if (m_topicTabBar)
             m_topicTabBar->setThreadsCapable(m_auth->hasThreadsSupport());
+        for (TopicListPanel *list : {m_topicColumn, m_topicPopup})
+            if (list) list->setThreadsCapable(m_auth->hasThreadsSupport());
         // Same for the single-request message-context fetch behind
         // search-result and notification jumps.
         if (m_messages)
@@ -3873,36 +3903,156 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     return QMainWindow::eventFilter(obj, event);
 }
 
+void MainWindow::setSidebarSqueezed(bool on)
+{
+    if (m_sidebarSqueezed == on) return;
+    if (on && m_splitter && m_splitter->sizes().value(0) > 0)
+        m_settings.setValue(QStringLiteral("Sidebar/width"), m_splitter->sizes().value(0));
+    m_sidebarSqueezed = on;
+    m_settings.setValue(talq::topicview::railKey(), on);
+    sidebarSqueezedChanged();
+}
+
 void MainWindow::sidebarSqueezedChanged()
 {
-    m_sidebar->setSqueezed(m_sidebarSqueezed);
-    m_header->setSidebarSqueezed(m_sidebarSqueezed);
+    const bool rail = m_sidebarSqueezed;
+    // A search has no field there to show it or to clear it.
+    if (rail && !m_searchField->text().isEmpty())
+        m_searchField->clear();
+    m_sidebar->setSqueezed(rail);
 
-    // In squeezed mode: hide search and settings, keep avatar only
-    m_searchField->setVisible(!m_sidebarSqueezed);
-    if (m_homeBtn) m_homeBtn->setVisible(!m_sidebarSqueezed);
-    // The 56 px column has room for the funnel only; Ctrl+Shift+U still works.
-    if (m_unreadBtn) m_unreadBtn->setVisible(!m_sidebarSqueezed);
-    m_settingsBtn->setVisible(!m_sidebarSqueezed);
-    m_profileNameLabel->setVisible(!m_sidebarSqueezed);
-    if (m_statusPill) m_statusPill->setVisible(!m_sidebarSqueezed);
+    for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_homeBtn, m_unreadBtn, m_filterBtn,
+                                                        m_settingsBtn, m_themeBtn, m_newChatBtn, m_identityCol })
+        if (w) w->setVisible(!rail);
+    m_railBtn->setVisible(rail);
+    m_profileBar->layout()->setContentsMargins(rail ? 12 : 14, 10, rail ? 12 : 10, 10);
+    m_searchRow->layout()->setContentsMargins(rail ? 14 : 10, 6, rail ? 14 : 10, 6);
 
-    if (m_sidebarSqueezed) {
-        // Center avatar in the narrow bar
-        auto *lay = qobject_cast<QHBoxLayout *>(m_profileBar->layout());
-        if (lay) lay->setContentsMargins(0, 8, 0, 8);
-    } else {
-        auto *lay = qobject_cast<QHBoxLayout *>(m_profileBar->layout());
-        if (lay) lay->setContentsMargins(12, 8, 12, 8);
+    m_splitter->setCollapsible(0, !rail);
+    m_sidebarCol->setMinimumWidth(rail ? talq::topicview::kRailWidth : 200);
+    m_sidebarCol->setMaximumWidth(rail ? talq::topicview::kRailWidth : 500);
+    applySidebarWidth();
+}
+
+void MainWindow::applySidebarWidth()
+{
+    const int width = m_sidebarSqueezed ? talq::topicview::kRailWidth
+        : qBound(200, m_settings.value(QStringLiteral("Sidebar/width"), 280).toInt(), 500);
+    const int topics = m_topicColumn->isVisibleTo(m_splitter) ? m_splitter->sizes().value(1) : 0;
+    m_splitter->setSizes({ width, topics, qMax(1, m_splitter->width() - width - topics) });
+    applyTopicView();
+}
+
+void MainWindow::topicPicked(int threadId, const QString &title)
+{
+    m_topicPullToken.clear();   // the user picked the tab, so the room no longer moves by itself (#182)
+    if (threadId <= 0) closeThread();
+    else               openThread(threadId, title);
+}
+
+void MainWindow::setTopicColumnWanted(bool column)
+{
+    using namespace talq::topicview;
+    setViewFor(m_settings, m_activeConvToken, column ? View::Column : View::Bar);
+    applyTopicView();
+    if (column && !m_topicColumn->isVisible())
+        showToastFor(tr("Too narrow here. The topics move beside the messages when the window is wider, "
+                        "or the chat list shows icons only (Ctrl+Shift+L)."), 5000);
+}
+
+void MainWindow::applyTopicView()
+{
+    if (!m_topicColumn || !m_topicTabBar || !m_splitter) return;
+    using namespace talq::topicview;
+    const int total = m_splitter->width();
+    const int list = m_splitter->sizes().value(0);
+    bool column = m_showTopics && viewFor(m_settings, m_activeConvToken) == View::Column
+                  && columnFits(total, list);
+    // A chat without topics has the bar, with its "+ New topic". Between two chats that have them the
+    // column stays where it is while the new one's topics load.
+    if (column && !m_threads->hasTopics())
+        column = m_topicColumn->isVisibleTo(m_splitter) && m_threads->isLoading();
+
+    m_topicTabBar->setVisible(m_showTopics && !column);
+    if (m_topicColumn->isVisibleTo(m_splitter) == column) {
+        // Still the column. It gives the messages room when the window or the chat list took theirs, and
+        // has its own width back when there is space again. Not while its edge is being dragged.
+        const int room = columnWidth(total, list,
+            m_settings.value(QStringLiteral("Topics/columnWidth"), kColumnDefault).toInt());
+        if (column && room != m_splitter->sizes().value(1)
+            && !(m_splitterSaveDebounce && m_splitterSaveDebounce->isActive()))
+            m_splitter->setSizes({ list, room, total - list - room });
+        return;
     }
+    if (column && m_topicPopup) m_topicPopup->hide();
+    m_topicColumn->setVisible(column);
+    if (column) {
+        const int w = columnWidth(total, list,
+            m_settings.value(QStringLiteral("Topics/columnWidth"), kColumnDefault).toInt());
+        m_splitter->setSizes({ list, w, total - list - w });
+    }
+}
 
-    // Adjust sidebar constraints for squeeze mode
-    m_sidebarCol->setMinimumWidth(m_sidebarSqueezed ? 56 : 200);
-    m_sidebarCol->setMaximumWidth(m_sidebarSqueezed ? 56 : 500);
+void MainWindow::openTopicList()
+{
+    if (!m_showTopics || !m_threads || !m_threads->hasTopics()) return;
+    if (m_topicColumn->isVisible()) {
+        m_topicColumn->focusSearch();
+        return;
+    }
+    if (m_topicPopup->isVisible()) { m_topicPopup->hide(); return; }
+    const QWidget *area = m_chatPage;
+    m_topicPopup->popupUnder(m_topicTabBar->listButtonGlobalRect(),
+                             QRect(area->mapToGlobal(QPoint(0, 0)), area->size()));
+}
 
-    int sideW = m_sidebarSqueezed ? 56 : 280;
-    int topicsW = m_showTopics ? 240 : 0;
-    m_splitter->setSizes({sideW, topicsW, m_splitter->width() - sideW - topicsW});
+// The next topic (or General) with something new, in the order shown, round the end. Silenced topics
+// do not call for anybody, so they are passed over.
+void MainWindow::goToUnreadTopic(int direction)
+{
+    if (!m_showTopics || !m_threads) return;
+    const int n = m_threads->rowCount();
+    int at = 0;
+    for (int i = 0; i < n; ++i)
+        if (m_threads->index(i).data(ThreadListModel::ThreadIdRole).toInt() == m_activeThreadId) at = i;
+    for (int step = 1; step < n; ++step) {
+        const QModelIndex idx = m_threads->index(((at + direction * step) % n + n) % n);
+        if (idx.data(ThreadListModel::UnreadCountRole).toInt() <= 0
+            || idx.data(ThreadListModel::NotificationLevelRole).toInt() == 3)
+            continue;
+        topicPicked(idx.data(ThreadListModel::ThreadIdRole).toInt(), idx.data(ThreadListModel::TitleRole).toString());
+        return;
+    }
+}
+
+void MainWindow::showFollowedTopics()
+{
+    auto *dlg = new SubscribedTopicsDialog(m_api, m_conversations, this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dlg, &SubscribedTopicsDialog::topicChosen, this,
+            [this](const QString &token, int threadId) {
+        m_topicPullToken.clear();   // a topic was named: nothing may move the view elsewhere
+        // The room opens in General on its way to the topic. General is on screen only for
+        // that moment: it must not count as read (its first page and refresh would mark it
+        // seen and move the room's read marker past its unread messages).
+        if (m_messages)
+            m_messages->suspendReadsForTopicOpen(token);
+        openConversation(token);
+        // The topic bar is rebuilt by the conversation switch, so the
+        // selection has to wait for it rather than race it.
+        QTimer::singleShot(500, this, [this, token, threadId]() {
+            // Not in another room the user went to meanwhile: the topic is not there.
+            if (m_threads && m_activeConvToken == token) {
+                // The title comes from the model now that the bar has rebuilt. openThread
+                // selects the topic itself, after the view has placed its "New messages"
+                // divider (selecting first would mark the topic seen before that).
+                openThread(threadId, m_threads->titleForThread(threadId));
+            }
+            if (m_messages)
+                m_messages->resumeReads(token);
+        });
+    });
+    dlg->show();
 }
 
 void MainWindow::applyRoomGuards()
@@ -4137,7 +4287,6 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
         m_composer->setParticipantType(m_conversations->participantTypeForToken(token));
     }
     m_threads->setConversationToken(token);
-    m_threadsPainter->setGroupName(name);
 
     m_messages->setThreadId(0);
     m_messages->setHideThreadMessages(false);
@@ -4202,14 +4351,16 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
 void MainWindow::openThread(int threadId, const QString &title)
 {
     m_activeThreadId = threadId;
-    m_activeThreadTitle = title;
+    m_activeThreadTitle = talq::topicLabel(title);   // with its icon, or "#"
     m_header->setActiveThreadId(threadId);
-    m_header->setActiveThreadTitle(title);
+    m_header->setActiveThreadTitle(m_activeThreadTitle);
     m_messages->setThreadId(threadId);
-    m_composer->setTopicName(title);
+    m_composer->setTopicName(m_activeThreadTitle);
     // 0.40.9 — sync the topic-bar selection so the active topic chip is
     // visibly highlighted instead of "All messages" staying lit.
     if (m_topicTabBar) m_topicTabBar->setSelectedThreadId(threadId);
+    m_topicColumn->setSelectedThreadId(threadId);
+    m_topicPopup->setSelectedThreadId(threadId);
     // Tell the topic model which topic is open, so it counts that topic as
     // read. The chips come through here and never did, so the model only
     // learned of topics opened from the old side panel.
@@ -4258,6 +4409,8 @@ void MainWindow::closeThread()
     m_messages->setThreadId(0);
     m_composer->setTopicName("");
     if (m_topicTabBar) m_topicTabBar->setSelectedThreadId(0);
+    m_topicColumn->setSelectedThreadId(0);
+    m_topicPopup->setSelectedThreadId(0);
     if (m_threads) m_threads->selectTopic(0);
 }
 
@@ -4267,11 +4420,7 @@ void MainWindow::updateTopicMode(bool active)
     m_isInTopicMode = active;
     m_header->setIsInTopicMode(active);
     m_messages->setHideThreadMessages(active);
-    // The old 3rd column is gone — topics live in m_topicTabBar above the
-    // chat now. Keep m_threadsPanel hidden unconditionally so the two UIs
-    // don't double up.
-    m_threadsPanel->setVisible(false);
-    if (m_topicTabBar) m_topicTabBar->setVisible(active);
+    applyTopicView();
 
     if (active) {
         m_conversations->setHasTopics(m_activeConvToken, true);
@@ -4283,6 +4432,7 @@ void MainWindow::switchToChat()
     m_chatMode = true;
     m_stack->setCurrentWidget(m_chatPage);
     restoreChatGeometry();
+    QTimer::singleShot(0, this, &MainWindow::applySidebarWidth);   // the window has its size now
     m_conversations->refresh();
 
     // Show the Mission Control home (rebuilds only if a theme change happened
@@ -5914,7 +6064,8 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     m_sidebar->setTheme(t);
     m_header->setTheme(t);
     m_chatPainter->setTheme(t);
-    m_threadsPainter->setTheme(t);
+    m_topicColumn->setTheme(t);
+    m_topicPopup->setTheme(t);
     if (m_callWindow) m_callWindow->setTheme(t);
     if (m_topicTabBar) m_topicTabBar->setTheme(t);   // bug 10
     if (m_cti) m_cti->setTheme(t);
@@ -6221,6 +6372,11 @@ void MainWindow::resizeEvent(QResizeEvent *e)
     // immediately unless the column count actually changed, so dragging a
     // window edge does not rebuild the grid on every pixel.
     relayoutWelcomeTiles();
+    // After the layout has given the splitter its new width.
+    if (!m_topicViewPending) {
+        m_topicViewPending = true;
+        QTimer::singleShot(0, this, [this]() { m_topicViewPending = false; applyTopicView(); });
+    }
 }
 
 // Every "Update:" line goes to talq_debug.log AND to talq_update.log, which is
@@ -8835,6 +8991,8 @@ void MainWindow::ensureSettingsDialog()
             });
     connect(m_settingsDialog, &SettingsDialog::interfaceScaleChanged,
             this, [](double z) { talq::zoom::apply(z); });
+    connect(m_settingsDialog, &SettingsDialog::topicViewChanged, this, &MainWindow::applyTopicView);
+    connect(m_settingsDialog, &SettingsDialog::chatListIconsOnlyChanged, this, &MainWindow::setSidebarSqueezed);
     connect(m_settingsDialog, &SettingsDialog::chatPatternChanged,
             this, [this](const QString &id) {
                 applyChatPattern(id, /*fromSync*/ false);

@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "core/TopicView.h"
 #include "core/Organisation.h"
 
 #include "core/CtiService.h"
@@ -1811,6 +1812,28 @@ QWidget *SettingsDialog::buildGeneralTab()
         tr("A faint pattern behind the messages in a conversation."),
         m_chatPatternCombo));
 
+    m_chatListCombo = new QComboBox;
+    m_chatListCombo->addItem(tr("Names and last messages"), false);
+    m_chatListCombo->addItem(tr("Icons and counters only"), true);
+    connect(m_chatListCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        const bool on = m_chatListCombo->currentData().toBool();
+        emit chatListIconsOnlyChanged(on);   // the window stores it: it has its own button and Ctrl+Shift+L
+    });
+    layout->addWidget(makeSettingRow(
+        tr("Chat list"), tr("Ctrl+Shift+L switches it too."), m_chatListCombo));
+
+    m_topicViewCombo = new QComboBox;
+    m_topicViewCombo->addItem(tr("In a bar above the messages"), talq::topicview::id(talq::topicview::View::Bar));
+    m_topicViewCombo->addItem(tr("In a column beside them"), talq::topicview::id(talq::topicview::View::Column));
+    connect(m_topicViewCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        m_settings.setValue(talq::topicview::defaultKey(), m_topicViewCombo->currentData().toString());
+        emit topicViewChanged();
+    });
+    layout->addWidget(makeSettingRow(
+        tr("Topics of a chat"),
+        tr("A chat can have its own choice: \"Keep open\" in its list of topics (Ctrl+T)."),
+        m_topicViewCombo));
+
     layout->addSpacing(kGroupGap - kRowGap);
     layout->addWidget(makeSectionHeader("Startup"));
 
@@ -2596,6 +2619,13 @@ void SettingsDialog::loadGeneralSettings()
         m_themeCombo->blockSignals(true);
         m_themeCombo->setCurrentIndex(idx < 0 ? 2 : idx);
         m_themeCombo->blockSignals(false);
+    }
+
+    if (m_chatListCombo && m_topicViewCombo) {
+        const QSignalBlocker quietList(m_chatListCombo), quietTopics(m_topicViewCombo);
+        m_chatListCombo->setCurrentIndex(m_settings.value(talq::topicview::railKey(), false).toBool() ? 1 : 0);
+        m_topicViewCombo->setCurrentIndex(
+            talq::topicview::defaultView(m_settings) == talq::topicview::View::Column ? 1 : 0);
     }
 
     if (m_chatPatternCombo) {

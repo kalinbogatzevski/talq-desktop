@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.11.0 "Koleda" — BETA (2026-12-20)
+
+### New
+* **Finding a topic without scrolling sideways.** The bar above a chat shows the topics that fit, and a button at its end
+  says how many there are and how many have something new. It opens the whole list, with a search field, the last message
+  and the time. Ctrl+T opens it too: type a few letters and press Enter.
+* **Topics beside the chat.** "Keep open" in that list shows the topics as a column next to the messages. Each chat
+  remembers its own choice, and Settings > General has the one for all chats. In a narrow window the bar comes back by
+  itself.
+* **The chat list as icons and counters.** Press Ctrl+Shift+L, choose it in the filter menu, or drag the list's edge all
+  the way to the left. Point at an icon to see the name; the arrow on top brings the whole list back.
+* **Topics can have an icon.** Start a topic's name with an emoji and TalQ shows it as the icon. Other apps show the emoji
+  in the name.
+* **Rename a topic**, with a right-click on it.
+* **Alt+Shift+Down** goes to the next topic with unread messages, Alt+Shift+Up to the one before.
+
+### Improved
+* **Topics hold still while the mouse is over them**, so a new message no longer puts another topic under your click.
+* **Muted topics come after all others.**
+* **"General" is now called "Main chat"**: the messages that belong to no topic.
+
+### Fixed
+* **The chat list can no longer get lost.** Dragged to nothing, it used to disappear; now it becomes the icons.
+
 ## v1.10.0 "Koleda" — STABLE (2026-12-20)
 
 It brings the 1.9.x line to everyone: videos that play inside the chat, a new look for polls, a way to report a message,

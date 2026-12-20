@@ -161,13 +161,8 @@ void SidebarPainter::setSqueezed(bool sq)
     if (m_squeezed == sq) return;
     m_squeezed = sq;
     m_scrollY = 0;
-    // The icon rail has no room for a folder header (and the build drops them
-    // there), but nothing else rebuilds the rows on a squeeze: without this the
-    // rail would keep painting the open list's headers until the next model
-    // refresh, up to 30 s. Folders only -- the tag path has always waited for
-    // the next signal and is left byte-for-byte as it was.
-    if (m_groupMode == GroupFolders && !m_folders.isEmpty())
-        rebuildLayouts();
+    // The rows have another height there, and no folder or tag headers.
+    rebuildLayouts();
     update();
 }
 
@@ -802,7 +797,8 @@ bool SidebarPainter::event(QEvent *e)
         if (row >= 0 && row < static_cast<int>(m_rows.size())
             && !m_rows[row].isHeader()) {
             const ConversationLayout &cl = m_layouts[m_rows[row].layoutIndex];
-            if (cl.nameElided && cl.nameRect.contains(he->pos())) {
+            // Icons only: the name is nowhere else.
+            if (m_squeezed || (cl.nameElided && cl.nameRect.contains(he->pos()))) {
                 // The name comes from the server and a tooltip is rich text.
                 QToolTip::showText(he->globalPos(), talq::plainTooltipHtml(cl.displayName), this);
                 return true;

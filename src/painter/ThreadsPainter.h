@@ -1,41 +1,36 @@
 #pragma once
 
-#include <QWidget>
 #include <QVector>
+#include <QWidget>
+
 #include "PainterTheme.h"
 
 class ThreadListModel;
 
 /**
- * Pre-computed layout for a single thread row.
+ * Pre-computed layout for a single topic row.
  */
 struct ThreadLayout {
     int threadId = 0;
-    QString title;
-    QString lastMessage;
-    QString lastAuthor;
-    qint64 lastActivity = 0;
-    int replyCount = 0;
-    int iconColor = 0;
-    int unreadCount = 0;
-    bool isAllMessages = false;
-
-    // Computed
+    QString title;         // as the server has it
+    QString icon;          // its leading emoji, or empty (core/TopicTitle.h)
+    QString name;          // the title without it
     QString timeString;
     QString previewText;   // "author: message"
-    QColor threadColor;
-    qreal y = 0;
+    int iconColor = 0;
+    int unreadCount = 0;
+    int notificationLevel = 0;
+    bool isAllMessages = false;
 
-    // Title-label geometry as last painted. mutable: paintRow receives this
-    // struct by const ref; caching where the (possibly elided) title landed
-    // is a paint-time byproduct, read back by event()'s QEvent::ToolTip
-    // handler -- same idiom as SidebarPainter's nameRect/nameElided.
-    mutable QRectF titleRect;
-    mutable bool titleElided = false;
+    // Where the (possibly cut) name was last painted, for the tooltip. mutable: paintRow takes the
+    // row by const ref, and this is a by-product of painting (the sidebar does the same).
+    mutable QRectF nameRect;
+    mutable bool nameElided = false;
 };
 
 /**
- * QWidget that renders the thread/topics list using QPainter.
+ * The topics of one chat as a list that scrolls up and down: icon, name, last message, time and
+ * unread count. Only the rows; the search field and the buttons around it are TopicListPanel's.
  */
 class ThreadsPainter : public QWidget
 {
@@ -44,79 +39,69 @@ class ThreadsPainter : public QWidget
 public:
     explicit ThreadsPainter(QWidget *parent = nullptr);
 
-    // Property accessors
     void setModel(ThreadListModel *model);
-
-    bool darkMode() const { return m_darkMode; }
-    void setDarkMode(bool dark);
     void setTheme(PainterTheme::Theme t);
-
-    int selectedThreadId() const { return m_selectedThreadId; }
     void setSelectedThreadId(int id);
+    // Only topics whose title holds this text. Empty: all.
+    void setFilterText(const QString &text);
+    // A silenced topic's number in the unread colour instead of grey, as in the bar and the chat list.
+    void setCountMuted(bool on);
+    // While set, the rows keep their places (the list is open over the chat). With the pointer over the
+    // list they do so in any case.
+    void setHoldOrder(bool hold);
 
-    QString groupName() const { return m_groupName; }
-    void setGroupName(const QString &name);
+    // Keyboard: the marked row moves, and is opened. No row is marked until the first move or a search.
+    void moveMark(int delta);
+    void openMarked();
+    void clearMark();
 
-    bool creating() const { return m_creating; }
-    void setCreating(bool c);
+    int rowCount() const { return int(m_layouts.size()); }
+    int threadIdAt(int row) const { return row >= 0 && row < m_layouts.size() ? m_layouts[row].threadId : -1; }
+    int contentHeight() const { return rowCount() * RowHeight; }
+
+    static constexpr int RowHeight = 52;
 
 signals:
     void threadClicked(int threadId, const QString &title);
-    void backClicked();
-    void newTopicClicked();
+    void menuRequested(int threadId, const QString &title, const QPoint &globalPos);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
     bool event(QEvent *event) override;
 
-private slots:
-    void onDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight);
-    void onModelReset();
-    void onRowsInserted(const QModelIndex &parent, int first, int last);
-    void onRowsRemoved(const QModelIndex &parent, int first, int last);
-
 private:
-    // Layout constants
-    static constexpr int HeaderHeight = 54;
-    static constexpr int RowHeight = 64;
-    static constexpr int DotSize = 8;
-    static constexpr int BadgeHeight = PainterTheme::badgeHeight;
-    static constexpr int BadgeFontSize = PainterTheme::badgeFontSize;
-    static constexpr int SelectionBarWidth = 3;
-    static constexpr int NewTopicHeight = 44;
+    static constexpr int IconSize = 28;
 
     void rebuildLayouts();
     void clampScroll();
-    int rowAtY(qreal viewportY) const;  // returns row index, or -1
-    qreal listTop() const { return HeaderHeight; }
-    qreal listBottom() const { return height() - NewTopicHeight; }
-    bool isInNewTopicButton(qreal y) const;
-    bool isInBackButton(qreal x, qreal y) const;
+    void reveal(int row);
+    void revealSelected();
+    int rowAtY(qreal y) const;   // -1 = none
+    QRectF thumbRect() const;    // empty while everything fits
 
-    // Painting helpers
-    void paintHeader(QPainter *p);
-    void paintRow(QPainter *p, const ThreadLayout &tl, int visibleIdx);
-    void paintUnreadBadge(QPainter *p, int count, const QColor &color, const QRectF &badgeArea);
-    void paintNewTopicButton(QPainter *p);
+    void paintRow(QPainter *p, const ThreadLayout &tl, int row);
     void paintEmptyState(QPainter *p);
-    void paintScrollbar(QPainter *p);
 
-    // State
     ThreadListModel *m_model = nullptr;
-    bool m_darkMode = true;
     PainterTheme::Theme m_themeId = PainterTheme::Theme::Vivid;
-    int m_selectedThreadId = -1;
-    QString m_groupName;
-    bool m_creating = false;
-    qreal m_scrollY = 0;
-    int m_hoveredRow = -1;     // -1 = none, -2 = new topic button, -3 = back button
-    bool m_modelLoading = false;
-
     PainterTheme m_theme;
-
     QVector<ThreadLayout> m_layouts;
+    QVector<int> m_order;          // every topic's id as shown, the filter left out
+    QString m_filter;
+    bool m_countMuted = false;
+    bool m_holdOrder = false;
+    bool m_orderHeld = false;      // the model has another order, waiting
+    int m_selectedThreadId = -1;
+    int m_hoveredRow = -1;
+    int m_pressedRow = -1;
+    int m_markedId = -1;           // the keyboard's row, by topic
+    qreal m_scrollY = 0;
+    qreal m_thumbGrab = -1;        // where on the thumb it was taken; -1 = not dragging
 };

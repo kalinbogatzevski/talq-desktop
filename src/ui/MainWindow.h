@@ -49,7 +49,7 @@ enum class FolderSyncSwitchEvent;   // core/FolderSyncUiLogic.h
 class ChatPainter;
 class SidebarPainter;
 class HeaderPainter;
-class ThreadsPainter;
+class TopicListPanel;
 class ComposerWidget;
 class LoginWidget;
 class CallWindow;
@@ -115,7 +115,18 @@ public:
     void quietNotice(const QString &title, const QString &text);
 
     // Must be public for sidebarSqueezedChanged call in cpp
+    // The chat list as pictures and counters only (remembered), and the state applied to the widgets.
+    void setSidebarSqueezed(bool on);
     void sidebarSqueezedChanged();
+    void applySidebarWidth();
+    // Bar or column for the open chat's topics (core/TopicView.h). Called again when the window or the
+    // chat list changes width: the column gives way to the bar when the messages would get too narrow.
+    void applyTopicView();
+    void setTopicColumnWanted(bool column);
+    void topicPicked(int threadId, const QString &title);
+    void showFollowedTopics();
+    void openTopicList();                  // Ctrl+T
+    void goToUnreadTopic(int direction);   // Alt+Shift+Down / Up
 
     // Accessors for DebugMonitor instrumentation
     ChatPainter *chatPainter() const { return m_chatPainter; }
@@ -428,9 +439,9 @@ private:
     QWidget *m_chatPage = nullptr;
     SidebarPainter *m_sidebar = nullptr;
     QLineEdit *m_searchField = nullptr;
-    ThreadsPainter *m_threadsPainter = nullptr;
+    TopicListPanel *m_topicColumn = nullptr;   // the topics beside the messages
+    TopicListPanel *m_topicPopup = nullptr;    // the same list, opened from the bar
     class TopicTabBar *m_topicTabBar = nullptr;
-    QWidget *m_threadsPanel = nullptr;
     HeaderPainter *m_header = nullptr;
     ChatPainter *m_chatPainter = nullptr;
     ComposerWidget *m_composer = nullptr;
@@ -777,6 +788,11 @@ private:
     qreal m_fontScale = 1.0;
     bool m_showTopics = false;
     bool m_sidebarSqueezed = false;
+    bool m_topicViewPending = false;       // applyTopicView() is queued
+    QPushButton *m_railBtn = nullptr;      // shown in the narrow chat list: back to the whole one
+    QPushButton *m_newChatBtn = nullptr;
+    QWidget *m_identityCol = nullptr;      // name and status beside the avatar
+    QAction *m_railAct = nullptr;
     CloseBehavior::Mode m_closeBehavior = CloseBehavior::Mode::MinimizeToTaskbar;  // what X does
     bool m_linkPreviews = true;     // Settings > Link previews
     // Windows: RegisterWindowMessage id for the "TaskbarButtonCreated"
