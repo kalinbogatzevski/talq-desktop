@@ -8,6 +8,7 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QPainter>
 #include <QPixmap>
@@ -17,6 +18,7 @@ namespace talq::searchclear {
 namespace {
 
 constexpr char kActionName[] = "searchFieldClear";
+constexpr char kMagnifierName[] = "searchMagnifier";
 // QLineEdit draws a side action at the style's PM_LineEditIconSize, 16 px.
 constexpr int kIconPx = 16;
 
@@ -116,16 +118,30 @@ void retint(QLineEdit *field, const PainterTheme &theme)
 {
     if (QAction *clear = clearAction(field))
         clear->setIcon(makeIcon(theme));
+    if (auto *glass = field ? field->findChild<QLabel *>(QLatin1String(kMagnifierName)) : nullptr)
+        glass->setStyleSheet(QStringLiteral("color:%1;font-size:13px;background:transparent;border:none;padding:0;"
+            "font-family:'Segoe Fluent Icons','Segoe MDL2 Assets','Segoe UI Symbol';")
+            .arg(theme.textSecondary.name(QColor::HexRgb)));
 }
 
-QString sidebarPillStyleSheet(const PainterTheme &t)
+void attachMagnifier(QLineEdit *field)
+{
+    auto *glass = new QLabel(QStringLiteral("\uE721"), field);
+    glass->setObjectName(QLatin1String(kMagnifierName));
+    glass->setAttribute(Qt::WA_TransparentForMouseEvents);
+    glass->setAlignment(Qt::AlignCenter);
+    glass->setGeometry(0, 0, 32, 32);
+    field->setTextMargins(16, 0, 0, 0);
+}
+
+QString sidebarPillStyleSheet(const PainterTheme &t, const QColor &ground)
 {
     auto hx = [](const QColor &c) { return c.name(QColor::HexRgb); };
     return QString(
         "QLineEdit{background:%1;border:1px solid %2;border-radius:16px;"
         "padding:4px 14px;font-size:13px;color:%3;}"
         "QLineEdit:focus{border-color:%4;background:%5;}")
-        .arg(hx(t.bgSecondary), hx(t.divider), hx(t.textPrimary),
+        .arg(hx(ground.isValid() ? ground : t.bgSecondary), hx(t.divider), hx(t.textPrimary),
              hx(t.accent), hx(t.bgHover));
 }
 

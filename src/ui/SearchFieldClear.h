@@ -40,6 +40,8 @@ void retint(QLineEdit *field, const PainterTheme &theme);
 
 // The chat list's pill-shaped search field, from theme tokens. Lives here so the test renders
 // exactly the sheet MainWindow::restyleChrome() applies.
-QString sidebarPillStyleSheet(const PainterTheme &t);
+// The look of a list's search field: a pill, and a magnifier in it (attachMagnifier). `ground` invalid = the usual one.
+QString sidebarPillStyleSheet(const PainterTheme &t, const QColor &ground = QColor());
+void attachMagnifier(QLineEdit *field);     // coloured by retint()
 
 } // namespace talq::searchclear

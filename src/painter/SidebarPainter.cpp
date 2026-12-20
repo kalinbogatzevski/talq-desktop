@@ -42,7 +42,7 @@ namespace {
 // mime, so a URL-shaped payload could be dropped onto the open chat and
 // uploaded. Foreign drops (files, text) are ignored by the sidebar for the same
 // reason in reverse -- it has no use for them.
-constexpr char kConversationMime[] = "application/x-talq-conversation-token";
+constexpr const char *kConversationMime = SidebarPainter::kConversationMime;
 
 // While a drag hovers this close to the top or bottom edge the list scrolls
 // toward that edge, faster the nearer the edge (talq::dragAutoScrollStep).
@@ -176,6 +176,7 @@ void SidebarPainter::setFilterText(const QString &text)
         m_hoveredPerson = -1;
     }
     rebuildLayouts();
+    if (text.isEmpty()) followSelected();    // a chat found in another folder was opened
 }
 
 void SidebarPainter::setSortMode(int mode)
@@ -381,6 +382,10 @@ void SidebarPainter::rebuildLayouts()
 
     buildVisibleRows(matching);
     m_matching = matching;
+    if (foldersBranchActive()) {
+        countForStrip();
+        emit folderCountsChanged();
+    }
 
     // Restore selection: find the new index for the previously selected token
     if (!prevSelectedToken.isEmpty()) {
@@ -534,6 +539,22 @@ void SidebarPainter::buildFolderRows(const QVector<int> &matching, int rowH)
         talq::addToRollup(inFolder ? m_folderRollups[f] : m_otherRollup,
                           cl.unreadCount, cl.unreadMention, cl.unreadMentionDirect,
                           cl.mutedCount);
+    }
+
+    if (m_folderStrip) {
+        // The folders are beside the list: the chats of the shown one, flat. A search looks everywhere.
+        const QString shown = shownFolder();
+        const bool everything = searching || shown == QLatin1String(kAllChats);
+        const int section = shown.isEmpty() ? talq::kFolderOther : folderIndexOfId(shown);
+        for (int idx : everything ? matching : section == talq::kFolderOther ? other : members[section]) {
+            talq::SidebarRow r;
+            r.layoutIndex = idx;
+            if (!everything) r.folderIndex = section;   // a drop on a row of it changes nothing
+            m_rows.push_back(r);
+        }
+        talq::assignRowGeometry(m_rows, rowH, HeaderHeight);
+        m_listEmpty = m_rows.empty();
+        return;
     }
 
     // The folder index is stamped on the header AND on every row under it, so
@@ -709,6 +730,54 @@ void SidebarPainter::refreshHover()
     m_hoveredPerson = personAtY(y);
 }
 
+int SidebarPainter::folderIndexOfId(const QString &id) const
+{
+    for (int i = 0; i < m_folders.size(); ++i)
+        if (m_folders[i].id == id) return i;
+    return -1;
+}
+
+QString SidebarPainter::shownFolder() const
+{
+    return m_shownFolder.isEmpty() || folderIndexOfId(m_shownFolder) >= 0 ? m_shownFolder : QString::fromLatin1(kAllChats);
+}
+
+void SidebarPainter::setFolderStrip(bool on)
+{
+    if (m_folderStrip == on) return;
+    m_folderStrip = on;
+    rebuildLayouts();
+    followSelected();
+}
+
+void SidebarPainter::countForStrip()
+{
+    m_allRollup = m_stripOther = talq::FolderRollup();
+    m_stripRollups = QVector<talq::FolderRollup>(m_folders.size());
+    for (const ConversationLayout &cl : std::as_const(m_layouts)) {
+        if (cl.isArchived) continue;
+        const int f = m_tokenToFolderIndex.value(cl.token, -1);
+        for (talq::FolderRollup *r : { &m_allRollup, f >= 0 && f < m_stripRollups.size() ? &m_stripRollups[f] : &m_stripOther })
+            talq::addToRollup(*r, cl.unreadCount, cl.unreadMention, cl.unreadMentionDirect, cl.mutedCount);
+    }
+}
+
+// The open chat is always to be seen when the list becomes icons or a search ends. Not at other times: the user
+// may look through another folder meanwhile.
+void SidebarPainter::followSelected()
+{
+    if (m_folderStrip && m_filterText.isEmpty() && !m_selectedToken.isEmpty()) revealToken(m_selectedToken);
+}
+
+void SidebarPainter::setShownFolder(const QString &folderId)
+{
+    if (m_shownFolder == folderId) return;
+    m_shownFolder = folderId;
+    if (!m_folderStrip) return;
+    m_scrollY = 0;
+    rebuildLayouts();
+}
+
 void SidebarPainter::revealToken(const QString &token)
 {
     if (!foldersBranchActive())
@@ -722,8 +791,15 @@ void SidebarPainter::revealToken(const QString &token)
     // selection invisible. (While a search is on the folder is already shown
     // open, so folderDisplayedClosed() is false and nothing is toggled.)
     const int section = sectionOfToken(token);
-    if (folderDisplayedClosed(section))
+    if (m_folderStrip) {
+        const QString in = folderIdOfSection(section), shown = shownFolder();
+        if (m_filterText.isEmpty() && shown != QLatin1String(kAllChats) && shown != in) {
+            setShownFolder(in);
+            emit shownFolderChanged();
+        }
+    } else if (folderDisplayedClosed(section)) {
         setSectionCollapsed(section, false);
+    }
 
     // Re-find the row by layout index: setSectionCollapsed() rebuilt m_rows.
     for (const talq::SidebarRow &r : m_rows) {
@@ -1249,7 +1325,10 @@ void SidebarPainter::paintEvent(QPaintEvent *)
         // hiding everything, which reads differently from a genuinely empty
         // conversation list. Idiom copied from ThreadsPainter::paintEmptyState.
         QString msg;
-        if (!m_filterText.isEmpty()) {
+        if (m_filterText.isEmpty() && m_filterMode == FilterAll && m_folderStrip && foldersBranchActive()
+            && shownFolder() != QLatin1String(kAllChats)) {
+            msg = tr("No chats in this folder yet");
+        } else if (!m_filterText.isEmpty()) {
             msg = tr("No conversations match \"%1\"").arg(m_filterText);
         } else if (!m_tagFilterId.isEmpty()) {
             // A tag filter hiding everything reads differently again — and
@@ -1333,26 +1412,7 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     bool selected = (modelIdx == m_selectedIndex);
     bool hovered = (visibleIdx == m_hoveredRow);
 
-    if (selected) {
-        p->fillRect(QRectF(0, rowTop, w, rowH), m_theme.bgSelected);
-    } else if (hovered) {
-        p->fillRect(QRectF(0, rowTop, w, rowH), m_theme.bgHover);
-    }
-
-    // ── Selection indicator bar (+ soft accent glow flavour) ──
-    if (selected) {
-        qreal barH = rowH * 0.5;
-        qreal barY = rowTop + (rowH - barH) / 2.0;
-        QLinearGradient gg(0, 0, 28, 0);
-        QColor g0 = m_theme.glow; g0.setAlpha(46);
-        QColor g1 = m_theme.glow; g1.setAlpha(0);
-        gg.setColorAt(0, g0);
-        gg.setColorAt(1, g1);
-        p->setPen(Qt::NoPen);
-        p->fillRect(QRectF(0, rowTop, 28, rowH), gg);
-        p->setBrush(m_theme.accent);
-        p->drawRoundedRect(QRectF(0, barY, SelectionBarWidth, barH), 2, 2);
-    }
+    paintRowGround(p, rowTop, selected, hovered);
 
     // ── Layout constants ──
     qreal padLeft = PainterTheme::spacingLarge;
@@ -1431,7 +1491,7 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     p->drawText(nameDrawRect, Qt::AlignLeft | Qt::AlignVCenter, elidedName);
 
     if (!kindLabel.isEmpty()) {
-        p->setPen(m_theme.textMuted);
+        p->setPen(selected ? m_theme.textSecondary : m_theme.textMuted);
         p->setFont(timeFont);
         p->drawText(QRectF(textRight - timeW - PainterTheme::spacingSmall - kindW, nameY,
                            kindW, m_theme.fontSizeNormal + 6),
@@ -1453,7 +1513,8 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     // Timestamp
     // accentText, not accent: this is an 11px timestamp, and the fill-tuned
     // accent scores 2.85:1 on the selected row in the light theme.
-    QColor timeColor = cl.unreadCount > 0 ? m_theme.accentText : m_theme.textTime;
+    // Not in the accent: the bold name and the count say it already. The quieter ink is too weak on the tint.
+    QColor timeColor = cl.unreadCount > 0 || selected ? m_theme.textSecondary : m_theme.textTime;
     p->setPen(timeColor);
     p->setFont(timeFont);
     p->drawText(QRectF(textRight - timeW, nameY, timeW, m_theme.fontSizeNormal + 6),
@@ -1509,7 +1570,7 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     // invisible), drawn into the width measured above rather than a
     // hardcoded 30px rect that clipped longer translations.
     if (cl.notificationLevel == 3) {
-        p->setPen(m_theme.textMuted);
+        p->setPen(selected ? m_theme.textSecondary : m_theme.textMuted);
         p->setFont(mutedFont);
         p->drawText(QRectF(right - mutedLabelW, bottomY, mutedLabelW, m_theme.fontSizeSmall + 4),
                     Qt::AlignRight | Qt::AlignVCenter, mutedLabel);
@@ -1529,6 +1590,18 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
 // ═══════════════════════════════════════════════════════
 // Squeezed row painting (avatar-only sidebar)
 // ═══════════════════════════════════════════════════════
+
+// The open chat: the accent's tint, as the chosen folder and the open topic have it, and the line at the left that
+// only the open chat has. The same as icons, where the picture leaves little of the row to see.
+void SidebarPainter::paintRowGround(QPainter *p, qreal rowTop, bool selected, bool hovered)
+{
+    if (!selected && !hovered) return;
+    p->fillRect(QRectF(0, rowTop, width(), RowHeight), selected ? m_theme.accentSoft : m_theme.bgHover);
+    if (!selected) return;
+    p->setPen(Qt::NoPen);
+    p->setBrush(m_theme.accent);
+    p->drawRoundedRect(QRectF(0, rowTop + RowHeight * 0.25, SelectionBarWidth, RowHeight * 0.5), 2, 2);
+}
 
 // The picture with the person's shift (bottom left) and presence (bottom right).
 void SidebarPainter::paintAvatarMarked(QPainter *p, const ConversationLayout &cl, const QRectF &avatarRect)
@@ -1612,11 +1685,7 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
     // Selection highlight
     bool selected = (modelIdx == m_selectedIndex);
     bool hovered = (visibleIdx == m_hoveredRow);
-    if (selected) {
-        p->fillRect(QRectF(0, rowTop, w, rowH), m_theme.bgSelected);
-    } else if (hovered) {
-        p->fillRect(QRectF(0, rowTop, w, rowH), m_theme.bgHover);
-    }
+    paintRowGround(p, rowTop, selected, hovered);
 
     // Where the whole row has it (paintRowNormal), so it stays put when the words come and go.
     QRectF avatarRect(PainterTheme::spacingLarge, rowTop + (rowH - AvatarSize) / 2.0, AvatarSize, AvatarSize);
@@ -1649,7 +1718,7 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
         badgeFont.setPixelSize(BadgeFontSize);
         badgeFont.setWeight(QFont::DemiBold);
         const qreal badgeW = unreadBadgeWidth(count);
-        qreal badgeX = avatarRect.right() - badgeW / 2.0;
+        qreal badgeX = avatarRect.right() + 5 - badgeW;
         qreal badgeY = avatarRect.top() - BadgeHeight / 2.0 + 2;
 
         // Three levels rather than two. `unreadMention` is set by an @all
@@ -1663,7 +1732,11 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
                        : cl.unreadMentionDirect ? m_theme.danger
                        : cl.unreadMention       ? m_theme.amber
                                                 : m_theme.accent;
+        // Ringed in its ground, so it reads on any picture.
         p->setPen(Qt::NoPen);
+        p->setBrush(selected ? m_theme.accentSoft : hovered ? m_theme.bgHover : m_theme.bgSidebar);
+        p->drawRoundedRect(QRectF(badgeX, badgeY, badgeW, BadgeHeight).adjusted(-1.5, -1.5, 1.5, 1.5),
+                           BadgeHeight / 2.0 + 1.5, BadgeHeight / 2.0 + 1.5);
         p->setBrush(bgColor);
         p->drawRoundedRect(QRectF(badgeX, badgeY, badgeW, BadgeHeight),
                            BadgeHeight / 2.0, BadgeHeight / 2.0);
@@ -2160,8 +2233,8 @@ void SidebarPainter::paintFolderHeader(QPainter *p, const talq::SidebarRow &row,
 
     const qreal textX = cx + 12;
     const QFontMetrics fm(f);
-    const QString count = QString::number(ru.count);
-    const qreal countW = fm.horizontalAdvance(count) + 8;
+    // No number of chats: it stood where the unread numbers stand and read like one.
+    const qreal countW = 0;
     // A CLOSED folder with anything unread shows the sum so nothing hides in it.
     // The badge and the count are placed from the right edge first and the name
     // elided against what is left (talq::folderHeaderSpans), never the reverse.
@@ -2180,8 +2253,6 @@ void SidebarPainter::paintFolderHeader(QPainter *p, const talq::SidebarRow &row,
                                        Qt::ElideRight, static_cast<int>(sp.nameW));
     p->drawText(QRectF(textX, top, sp.nameW, row.height),
                 Qt::AlignVCenter | Qt::AlignLeft, name);
-    p->drawText(QRectF(sp.countX, top, countW, row.height),
-                Qt::AlignVCenter | Qt::AlignRight, count);
 
     if (showBadge) {
         // Three-level colour (direct @you / @all / plain) comes from the very

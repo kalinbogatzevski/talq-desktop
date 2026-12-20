@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.11.3 "Koleda" — BETA (2026-12-20)
+
+### New
+* **Your folders stand at the left edge while the chat list is icons**: folders, then chats, then topics. Each folder has
+  its icon, its name and its unread number. Click one and the list shows only its chats; "All" shows every chat. Drop a
+  chat on a folder to put it there.
+* **Folders have icons**, drawn in one colour so they never look like a person or a group. TalQ picks one by the folder's
+  name; a right-click on the folder, then Icon, has twenty to choose from. The choice stays on this computer.
+
+### Improved
+* **You always see where you are.** What is open has the same quiet tint in all three columns, and the open chat has a line
+  at its left as well, also as an icon. Look through another folder, and the folder of the open chat keeps that line.
+* **Fewer bright numbers.** A folder shows its sum as a plain number, filled only when somebody mentions you; the chats
+  and topics keep their counts.
+* **Topics do not look like chats**: a small "#" or the emoji of the name, without a coloured tile.
+* **Under the mouse the list covers the topics exactly**, with more room for names and messages.
+* The tops of folders, chats, topics and messages stand in one line, and both search fields look the same.
+
 ## v1.11.2 "Koleda" — BETA (2026-12-20)
 
 ### New

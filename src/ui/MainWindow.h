@@ -127,6 +127,10 @@ public:
     void openList(bool open);
     void checkListPeek();                // m_peekTimer: is the mouse on it?
     void dropListFade();
+    // The folders beside the list while it is icons.
+    bool folderStripWanted() const;
+    int  railWidth() const;              // the icons, and the folders beside them
+    void refreshFolderStrip();
     void endListPeek();                  // at once: the layout itself changes
     int fullSidebarWidth() const;
     // Bar or column for the open chat's topics (core/TopicView.h). Called again when the window or the
@@ -468,6 +472,9 @@ private:
     // 5 s. Stored as milliseconds-since-epoch; 0 = "never refreshed".
     qint64 m_lastActivationStatusRefreshMs = 0;
     QWidget *m_sidebarHost = nullptr;        // the chat list's pane in the splitter, empty:
+    class FolderStrip *m_folderStrip = nullptr;
+    int  m_stripShown = 0;                   // how much of the folders' strip is out
+    QTimer m_stripRefresh;
     QWidget *m_sidebarCol = nullptr;         // ...the list lies over it (placeSidebar), so it can be wider
     bool m_listOpen = false;                 // as icons, and opened under the mouse
     int  m_openWidth = 0;                    // how wide it is then; 0 = as its pane
@@ -817,7 +824,6 @@ private:
     bool m_topicViewPending = false;       // applyTopicView() is queued
     QPushButton *m_railBtn = nullptr;      // in the whole chat list: minify it, or keep it open
     QPushButton *m_railSearchBtn = nullptr;   // in the list as icons, where the search field starts
-    QLabel *m_searchGlyph = nullptr;
     QPushButton *m_newChatBtn = nullptr;
     QWidget *m_identityCol = nullptr;      // name and status beside the avatar
     QAction *m_railAct = nullptr;

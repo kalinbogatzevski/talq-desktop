@@ -26,12 +26,13 @@ TopicListPanel::TopicListPanel(Mode mode, QWidget *parent)
     m_search->setAccessibleName(tr("Search topics"));
     m_search->setFixedHeight(32);
     talq::searchclear::attach(m_search, PainterTheme(m_theme));
+    talq::searchclear::attachMagnifier(m_search);
     m_search->installEventFilter(this);
 
     m_new = new QPushButton(mode == Mode::Popup ? tr("New") : QStringLiteral("\uE710"), this);       // Add
     m_new->setToolTip(tr("New topic"));
     m_new->setAccessibleName(tr("New topic"));
-    m_pin = new QPushButton(mode == Mode::Popup ? tr("Keep open") : QStringLiteral("\uE77A"), this);  // Unpin
+    m_pin = new QPushButton(mode == Mode::Popup ? tr("Keep open") : QStringLiteral("\uE70E"), this);  // ChevronUp: it folds up into the bar
     m_pin->setToolTip(mode == Mode::Popup ? tr("Show the topics of this chat beside the messages")
                                           : tr("Show the topics of this chat as a bar"));
     m_pin->setAccessibleName(m_pin->toolTip());
@@ -43,7 +44,7 @@ TopicListPanel::TopicListPanel(Mode mode, QWidget *parent)
     }
 
     auto *top = new QHBoxLayout;
-    top->setContentsMargins(10, 10, 10, 8);
+    top->setContentsMargins(10, 11, 10, 11);   // as tall as the chat's header beside it
     top->setSpacing(6);
     top->addWidget(m_search, 1);
     top->addWidget(m_new);
@@ -120,7 +121,7 @@ void TopicListPanel::popupUnder(const QRect &anchor, const QRect &bounds)
     m_search->clear();
     m_list->clearMark();
     const int w = qMin(380, bounds.width() - 16);
-    const int wanted = 52 + qMax(2, m_list->rowCount()) * ThreadsPainter::RowHeight + 2;
+    const int wanted = 54 + qMax(2, m_list->rowCount()) * ThreadsPainter::RowHeight + 2;
     const int top = anchor.bottom() + 6;
     const int h = qBound(160, wanted, qMax(160, qMin(560, bounds.bottom() - 8 - top)));
     const int x = qBound(bounds.left() + 8, anchor.right() - w + 1, qMax(bounds.left() + 8, bounds.right() - 8 - w));
@@ -165,11 +166,8 @@ void TopicListPanel::restyle()
     setStyleSheet(QStringLiteral("QWidget#topicListPanel { background: %1; border: %2; }")
         .arg(hx(t.bgSecondary), m_mode == Mode::Popup ? QStringLiteral("1px solid ") + hx(t.divider)
                                                     : QStringLiteral("none")));
-    m_search->setStyleSheet(QStringLiteral(
-        "QLineEdit { background: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 0 10px;"
-        "  font-size: 13px; }"
-        "QLineEdit:focus { border-color: %4; }")
-        .arg(hx(t.bgSurface), hx(t.textPrimary), hx(t.divider), hx(t.accent)));
+    m_search->setStyleSheet(talq::searchclear::sidebarPillStyleSheet(t, t.bgSurface));
+    talq::searchclear::retint(m_search, t);
     const QString words = QStringLiteral(
         "QPushButton { background: %1; color: %2; border: none; border-radius: 8px; padding: 0 12px;"
         "  font-size: 12px; font-weight: 600; }"

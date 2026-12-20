@@ -47,7 +47,9 @@
 #include "painter/HeaderPainter.h"
 #include "core/TopicTitle.h"
 #include "core/TopicView.h"
+#include "core/FolderIcons.h"
 #include "ui/ElidedLabel.h"
+#include "ui/FolderStrip.h"
 #include "ui/ListFade.h"
 #include "ui/TopicListPanel.h"
 #include <QVariantAnimation>
@@ -797,6 +799,9 @@ void MainWindow::buildChatPage()
     m_sidebarCol->setAutoFillBackground(true); // it lies over others while it is open
     m_sidebarCol->installEventFilter(this);    // the mouse comes to it: checkListPeek()
     m_openShadow = new talq::EdgeShadow(m_chatPage);
+    m_folderStrip = new FolderStrip(m_chatPage);
+    m_folderStrip->setTheme(m_themeId);
+    m_folderStrip->hide();
     m_peekTimer.setInterval(80);
     connect(&m_peekTimer, &QTimer::timeout, this, &MainWindow::checkListPeek);
     auto *sidebarCol = m_sidebarCol;
@@ -937,11 +942,7 @@ void MainWindow::buildChatPage()
         m_searchField->setFocus();
         m_peekTimer.start();
     });
-    m_searchGlyph = new QLabel(QStringLiteral("\uE721"), m_searchField);
-    m_searchGlyph->setAttribute(Qt::WA_TransparentForMouseEvents);
-    m_searchGlyph->setAlignment(Qt::AlignCenter);
-    m_searchGlyph->setGeometry(0, 0, 32, 32);
-    m_searchField->setTextMargins(16, 0, 0, 0);
+    talq::searchclear::attachMagnifier(m_searchField);
 
     m_searchRow = new QWidget(sidebarCol);
     auto *searchRowLayout = new QHBoxLayout(m_searchRow);
@@ -958,12 +959,12 @@ void MainWindow::buildChatPage()
     // ── User profile header ──
     m_profileBar = new QWidget(sidebarCol);
     auto *profileBar = m_profileBar;
-    profileBar->setFixedHeight(56);
+    profileBar->setFixedHeight(54);   // as the topics' and the chat's header beside it
     profileBar->installEventFilter(this);
 
     auto *profileLayout = new QHBoxLayout(profileBar);
     // The own picture stands above the middle of the chats' pictures, in the whole list and as icons.
-    profileLayout->setContentsMargins(20, 10, 10, 10);
+    profileLayout->setContentsMargins(20, 9, 10, 9);
     profileLayout->setSpacing(4);
 
     auto *profileAvatar = new QLabel(profileBar);
@@ -1264,6 +1265,24 @@ void MainWindow::buildChatPage()
     });
     connect(m_sidebar, &SidebarPainter::folderContextMenuRequested,
             this, &MainWindow::showFolderHeaderMenu);
+    // The same folders as the strip beside the icons.
+    m_sidebar->setShownFolder(m_settings.value(QStringLiteral("Sidebar/shownFolder"),
+                                               QLatin1String(SidebarPainter::kAllChats)).toString());
+    m_stripRefresh.setSingleShot(true);      // the list says it on every unread message
+    m_stripRefresh.setInterval(0);
+    connect(&m_stripRefresh, &QTimer::timeout, this, &MainWindow::refreshFolderStrip);
+    connect(m_sidebar, &SidebarPainter::folderCountsChanged, &m_stripRefresh, qOverload<>(&QTimer::start));
+    connect(m_sidebar, &SidebarPainter::shownFolderChanged, this, [this]() {
+        m_settings.setValue(QStringLiteral("Sidebar/shownFolder"), m_sidebar->shownFolder());
+        refreshFolderStrip();
+    });
+    connect(m_folderStrip, &FolderStrip::picked, this, [this](const QString &id) {
+        m_sidebar->setShownFolder(id);
+        m_settings.setValue(QStringLiteral("Sidebar/shownFolder"), id);
+        refreshFolderStrip();
+    });
+    connect(m_folderStrip, &FolderStrip::menuRequested, this, &MainWindow::showFolderHeaderMenu);
+    connect(m_folderStrip, &FolderStrip::dropped, m_sidebar, &SidebarPainter::conversationDropped);
     // Group by: None / Tags / Folders. The check state is recomputed whenever
     // the submenu opens, so it cannot go stale.
     connect(m_groupModeGroup, &QActionGroup::triggered, this, [this](QAction *a) {
@@ -2964,6 +2983,7 @@ void MainWindow::buildChatPage()
     });
 
     mainLayout->addWidget(m_splitter);
+    m_folderStrip->raise();
     m_sidebarCol->raise();
     m_listGrip = new talq::EdgeGrip(m_splitter, m_chatPage);
     m_listGrip->raise();
@@ -3983,8 +4003,11 @@ void MainWindow::showSidebarSqueezed(bool rail)
     showListLooks(rail);
     placeSidebar();
     m_splitter->setCollapsible(0, !rail);
-    m_sidebarHost->setMinimumWidth(rail ? talq::topicview::kRailWidth : 200);
-    m_sidebarHost->setMaximumWidth(rail ? talq::topicview::kRailWidth : 500);
+    const bool strip = rail && folderStripWanted();
+    m_stripShown = strip ? FolderStrip::kWidth : 0;
+    m_sidebar->setFolderStrip(strip);
+    m_sidebarHost->setMinimumWidth(rail ? railWidth() : 200);
+    m_sidebarHost->setMaximumWidth(rail ? railWidth() : 500);
     // Under the mouse already: it opens when that comes back, not now.
     m_peekArmed = !rail;
     m_peekTicks = 0;
@@ -4013,7 +4036,11 @@ void MainWindow::showListLooks(bool rail)
 
 void MainWindow::placeSidebar()
 {
-    const QRect pane(m_sidebarHost->mapTo(m_chatPage, QPoint(0, 0)), m_sidebarHost->size());
+    QRect pane(m_sidebarHost->mapTo(m_chatPage, QPoint(0, 0)), m_sidebarHost->size());
+    // The folders first, then the chats: in the same pane, so the splitter knows one width.
+    m_folderStrip->setGeometry(pane.x() + m_stripShown - FolderStrip::kWidth, pane.y(), FolderStrip::kWidth, pane.height());
+    m_folderStrip->setVisible(m_stripShown > 0);
+    pane.setLeft(pane.left() + m_stripShown);
     m_sidebarCol->setGeometry(pane.x(), pane.y(), qMax(pane.width(), m_openWidth), pane.height());
     const bool over = m_openWidth > pane.width() && m_openShown > 0;
     if (over && m_openShown < m_openWidth) m_sidebarCol->setMask(QRegion(0, 0, m_openShown, pane.height()));
@@ -4027,6 +4054,39 @@ void MainWindow::placeSidebar()
     }
 }
 
+bool MainWindow::folderStripWanted() const
+{
+    return m_sidebar && m_folders && m_sidebar->groupMode() == SidebarPainter::GroupFolders
+        && !m_folders->state().folders.isEmpty();
+}
+
+int MainWindow::railWidth() const
+{
+    return talq::topicview::kRailWidth + (folderStripWanted() ? FolderStrip::kWidth : 0);
+}
+
+void MainWindow::refreshFolderStrip()
+{
+    if (!m_folderStrip || !m_sidebarHost || !m_splitter) return;
+    if (m_sidebarSqueezed && folderStripWanted() != (m_stripShown > 0) && !m_glide) {
+        showSidebarSqueezed(true);      // the folders came or went
+        applyTopicView();
+    }
+    if (!folderStripWanted()) return;
+    const talq::FolderState &s = m_folders->state();
+    QVector<FolderStrip::Item> items;
+    items.append({ QString::fromLatin1(SidebarPainter::kAllChats), tr("All"), QStringLiteral("\uE8F2"), m_sidebar->allRollup() });
+    for (int i = 0; i < s.folders.size(); ++i)
+        items.append({ s.folders[i].id, s.folders[i].name,
+                       talq::foldericons::glyph(talq::foldericons::iconOf(m_settings, s.folders[i].id, s.folders[i].name)),
+                       m_sidebar->stripRollup(i) });
+    if (m_sidebar->stripRollup(talq::kFolderOther).count > 0 || m_sidebar->shownFolder().isEmpty())
+        items.append({ QString(), tr("Other"), QStringLiteral("\uE712"), m_sidebar->stripRollup(talq::kFolderOther) });
+    const QString in = s.assign.value(m_activeConvToken);
+    m_folderStrip->setItems(items, m_sidebar->shownFolder(),
+                            m_activeConvToken.isEmpty() ? QStringLiteral("-") : talq::folderIndexOf(s, in) >= 0 ? in : QString());
+}
+
 // Every row keeps its place and the list is drawn at its full width from the start: only more or less of
 // it shows, and the names fade in. Nothing beside it moves.
 void MainWindow::openList(bool open)
@@ -4034,7 +4094,8 @@ void MainWindow::openList(bool open)
     if (m_listOpen == open) return;
     const int rail = talq::topicview::kRailWidth;
     m_listSearch = false;
-    if (open) m_openWidth = qMax(fullSidebarWidth(), rail + 1);
+    // Over the topics it covers exactly them: a slice of cut words and a second set of buttons is no help.
+    if (open) m_openWidth = qMax(fullSidebarWidth(), rail + 1 + (m_topicColumn->isVisible() ? m_topicColumn->width() : 0));
     else if (m_searchField->hasFocus() && m_composer) m_composer->setFocus();   // the field goes away
     talq::ListFade *fade = nullptr;
     if (m_openAnim) {               // turned back half way
@@ -4107,7 +4168,7 @@ void MainWindow::endListPeek()
 void MainWindow::checkListPeek()
 {
     const QPoint at = m_sidebarCol->mapFromGlobal(QCursor::pos());
-    const bool on = m_sidebarCol->isVisible() && QRect(0, 0, m_listOpen ? m_openWidth : m_sidebarHost->width(),
+    const bool on = m_sidebarCol->isVisible() && QRect(0, 0, m_listOpen ? m_openWidth : m_sidebarCol->width(),
                                                        m_sidebarCol->height()).contains(at);
     if (!m_listOpen) {
         if (!on) {
@@ -4144,6 +4205,7 @@ void MainWindow::glideTo(bool rail, bool column, int list, int topics)
     const int topicsFrom = columnNow ? from.value(1) : 0;
     const int listFrom = !exchange ? from.value(0) : columnNow ? qMin(from.value(0), both) : both;
 
+    const int stripFrom = m_stripShown;
     talq::ListFade *fade = nullptr;
     if (rail != m_sidebarSqueezed && m_listOpen) {
         // Open under the mouse, and now to stay: it is as it will be, only its pane grows under it.
@@ -4162,8 +4224,12 @@ void MainWindow::glideTo(bool rail, bool column, int list, int topics)
     m_topicColumn->setMinimumWidth(1);
     m_topicColumn->setVisible(column || columnNow);
 
+    const int stripTo = m_stripShown;
+    m_stripShown = stripFrom;
+
     m_glideEnd = [=, this]() {
         delete fade;
+        m_stripShown = stripTo;
         m_sidebarHost->setMinimumWidth(listMin);
         m_sidebarHost->setMaximumWidth(listMax);
         m_topicColumn->setMinimumWidth(talq::topicview::kColumnMin);
@@ -4175,7 +4241,9 @@ void MainWindow::glideTo(bool rail, bool column, int list, int topics)
     const auto step = [=, this](qreal t) {
         const int l = qRound(listFrom + (list - listFrom) * t);
         const int k = exchange ? both - l : qRound(topicsFrom + (topics - topicsFrom) * t);
+        m_stripShown = qRound(stripFrom + (stripTo - stripFrom) * t);
         m_splitter->setSizes({ l, k, qMax(1, total - l - k) });
+        if (stripFrom != stripTo) placeSidebar();
         if (fade) fade->setProgress(t);
     };
     m_glideColumn = column;
@@ -4236,13 +4304,13 @@ void MainWindow::applyTopicView()
         wanted = columnNow && m_threads->isLoading();
 
     const int total = m_splitter->width();
-    const Layout now = layoutFor(total, fullSidebarWidth(), listMode(m_settings), m_listByHand, wanted);
+    const Layout now = layoutFor(total, fullSidebarWidth(), listMode(m_settings), m_listByHand, wanted, railWidth());
     if (m_glide) {
         if (now.rail == m_sidebarSqueezed && now.column == m_glideColumn && total == m_glideTotal)
             return;      // on its way there; opening a chat asks several times
         endGlide();      // somewhere else: from where it was going
     }
-    const int list = now.rail ? kRailWidth : fullSidebarWidth();
+    const int list = now.rail ? railWidth() : fullSidebarWidth();
     const int topics = !now.column ? 0 : columnWidth(total, list,
         m_settings.value(QStringLiteral("Topics/columnWidth"), kColumnDefault).toInt());
     const bool dragged = m_splitter->sizes().value(0) == 0;
@@ -4468,6 +4536,7 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
 
     if (token != m_activeConvToken) m_listByHand.reset();   // what was done by hand was for that chat
     m_activeConvToken = token;
+    m_stripRefresh.start();     // which folder it is in
     // Transcribe: no control in a federated room (the file is on another server),
     // and the server's offer is checked at most once every 10 minutes from here.
     {
@@ -5754,10 +5823,9 @@ void MainWindow::restyleChrome()
     if (m_searchField) {
         m_searchField->setStyleSheet(talq::searchclear::sidebarPillStyleSheet(t));
         talq::searchclear::retint(m_searchField, t);   // the clear "x"
-        // The magnifier, and the round button it is while there is no room for the field: the field's own ground.
+        // The round button the magnifier is while there is no room for the field: the field's own ground.
         const QString glyph = QStringLiteral("color:%1;font-size:13px;"
             "font-family:'Segoe Fluent Icons','Segoe MDL2 Assets','Segoe UI Symbol';").arg(hx(t.textSecondary));
-        m_searchGlyph->setStyleSheet(glyph + QStringLiteral("background:transparent;border:none;"));
         m_railSearchBtn->setStyleSheet(QStringLiteral(
             "QPushButton{background:%1;border:1px solid %2;border-radius:16px;%3}"
             "QPushButton:hover{background:%4;}").arg(hx(t.bgSecondary), hx(t.divider), glyph, hx(t.bgHover)));
@@ -5824,6 +5892,11 @@ void MainWindow::restyleChrome()
             .arg(hx(t.textPrimary)));
 
     if (m_sidebarCol) {
+        // One ground from top to bottom, so the strip of folders beside it reads as another column at the top too.
+        QPalette ground = palette();
+        ground.setColor(QPalette::Window, t.bgSidebar);
+        m_sidebarCol->setPalette(ground);
+        m_statusDot->setRingColor(t.bgSidebar);
         if (auto *av = m_sidebarCol->findChild<QLabel*>(QStringLiteral("sbAvatar")))
             av->setStyleSheet(QString("border-radius:18px;background:%1;")
                                   .arg(hx(t.accentText)));
@@ -6352,6 +6425,7 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     m_header->setTheme(t);
     m_chatPainter->setTheme(t);
     m_topicColumn->setTheme(t);
+    m_folderStrip->setTheme(t);
     m_topicPopup->setTheme(t);
     if (m_callWindow) m_callWindow->setTheme(t);
     if (m_topicTabBar) m_topicTabBar->setTheme(t);   // bug 10
@@ -8623,6 +8697,7 @@ void MainWindow::pushFoldersToSidebar()
         return;
     const talq::FolderState &s = m_folders->state();
     m_sidebar->setFolders(s.folders, s.otherCollapsed, s.assign);
+    refreshFolderStrip();
 }
 
 bool MainWindow::tagGroupingAvailable() const
@@ -8686,6 +8761,7 @@ void MainWindow::applyGroupMode(int mode, bool persist)
         mode = talq::kSidebarGroupNone;
     if (m_sidebar)
         m_sidebar->setGroupMode(static_cast<SidebarPainter::GroupMode>(mode));
+    refreshFolderStrip();
     if (persist) {
         m_settings.beginGroup("Sidebar");
         m_settings.setValue("groupMode", mode);
@@ -8934,6 +9010,22 @@ void MainWindow::populateFolderAssignMenu(QMenu *parent, const QString &token)
     }
 }
 
+// A glyph of the Windows icon font as a menu's icon.
+static QIcon glyphIcon(const QString &glyph, const QColor &ink)
+{
+    QPixmap px(40, 40);
+    px.setDevicePixelRatio(2);
+    px.fill(Qt::transparent);
+    QPainter p(&px);
+    QFont f;
+    f.setFamilies({ QStringLiteral("Segoe Fluent Icons"), QStringLiteral("Segoe MDL2 Assets") });
+    f.setPixelSize(16);
+    p.setFont(f);
+    p.setPen(ink);
+    p.drawText(QRect(0, 0, 20, 20), Qt::AlignCenter, glyph);
+    return QIcon(px);
+}
+
 void MainWindow::showFolderHeaderMenu(const QString &folderId, qreal globalX, qreal globalY)
 {
     if (!m_folders || !m_folders->isAttached())
@@ -8950,6 +9042,19 @@ void MainWindow::showFolderHeaderMenu(const QString &folderId, qreal globalX, qr
     auto *menu = new QMenu(this);
     menu->setAttribute(Qt::WA_DeleteOnClose);
     QAction *rename = menu->addAction(tr("Rename…"));
+    QMenu *icons = menu->addMenu(tr("Icon"));
+    const QString icon = talq::foldericons::iconOf(m_settings, folderId, st.folders[idx].name);
+    for (const talq::foldericons::Icon &i : talq::foldericons::all()) {
+        const QString id = QString::fromLatin1(i.id);
+        QAction *a = icons->addAction(glyphIcon(talq::foldericons::glyph(id), PainterTheme(m_themeId).textPrimary), tr(i.name));
+        QFont f = a->font();
+        f.setBold(id == icon);
+        a->setFont(f);
+        connect(a, &QAction::triggered, this, [this, folderId, id]() {
+            m_settings.setValue(talq::foldericons::key(folderId), id);
+            refreshFolderStrip();
+        });
+    }
     QAction *up     = menu->addAction(tr("Move up"));
     QAction *down   = menu->addAction(tr("Move down"));
     up->setEnabled(idx > 0);        // the one that cannot move is greyed out

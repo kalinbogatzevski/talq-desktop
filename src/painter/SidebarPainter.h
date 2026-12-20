@@ -190,6 +190,20 @@ public:
     // the user just clicked, which it reports through folderToggled().
     void setFolders(const QVector<talq::Folder> &folders, bool otherCollapsed,
                     const QHash<QString, QString> &tokenToFolderId);
+    // With a strip of the folders beside the list (ui/FolderStrip.h) it shows one folder's chats, or all, and
+    // no headers. The roll-ups are there for the strip all the same; folderCountsChanged() says when to look.
+    static constexpr char kConversationMime[] = "application/x-talq-conversation-token";
+    static constexpr char kAllChats[] = "*";
+    void setFolderStrip(bool on);
+    void setShownFolder(const QString &folderId);       // kAllChats, a folder's id, or empty: in no folder
+    QString shownFolder() const;                        // kAllChats when that folder is gone
+    // What the strip shows: every chat that is not archived, whatever is searched or filtered in the list.
+    const talq::FolderRollup &allRollup() const { return m_allRollup; }
+    talq::FolderRollup stripRollup(int section) const
+    {
+        return section == talq::kFolderOther ? m_stripOther : m_stripRollups.value(section);
+    }
+
     // Make the row for `token` visible: open its folder if that folder is
     // closed (reported through folderToggled(), so the store persists it), then
     // scroll so the row is fully on screen. A no-op when the token is unknown,
@@ -225,6 +239,9 @@ signals:
     // (PUT /tags/{id}/collapsed), so the painter reports the intent and lets
     // MainWindow own the round-trip rather than reaching for ApiClient itself.
     void tagSectionToggled(const QString &tagId, bool collapsed);
+
+    void folderCountsChanged();
+    void shownFolderChanged();       // by the list itself: a chat of another folder was opened
 
     // A FOLDER header was clicked (or revealToken opened one). Deliberately a
     // different signal from tagSectionToggled: that one makes MainWindow PUT
@@ -279,6 +296,7 @@ private:
 
     // ── Painting helpers ──
     void paintRowNormal(QPainter *p, const ConversationLayout &cl, int visibleIdx);
+    void paintRowGround(QPainter *p, qreal rowTop, bool selected, bool hovered);
     void paintRowSqueezed(QPainter *p, const ConversationLayout &cl, int visibleIdx);
     void paintAvatarMarked(QPainter *p, const ConversationLayout &cl, const QRectF &avatarRect);
     void paintSectionHeader(QPainter *p, const talq::SidebarRow &row);   // TAG header
@@ -317,6 +335,9 @@ private:
     int sectionOfToken(const QString &token) const;
     QString folderIdOfSection(int section) const;   // empty for kFolderOther / out of range
     bool sectionIsValid(int section) const;         // kFolderOther, or a real folder index
+    void countForStrip();
+    void followSelected();        // the strip goes to the open chat's folder
+    int folderIndexOfId(const QString &id) const;         // -1 when there is none
     int layoutIndexOfToken(const QString &token) const;   // -1 when unknown
     // Open/closed flip of one folder section (kFolderOther = the Other section).
     // Mutates the in-memory flag, reports it through folderToggled(), rebuilds.
@@ -358,6 +379,10 @@ private:
     int m_selectedIndex = -1;
     QString m_selectedToken;
     bool m_squeezed = false;
+    bool m_folderStrip = false;
+    QString m_shownFolder = QLatin1String(kAllChats);
+    talq::FolderRollup m_allRollup, m_stripOther;
+    QVector<talq::FolderRollup> m_stripRollups;
     QString m_filterText;
     int m_sortMode = SortRecent;
     int m_filterMode = FilterAll;

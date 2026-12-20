@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.11.2 LANGUAGES CXX)
+project(talq VERSION 1.11.3 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -250,6 +250,9 @@ qt_add_executable(talq
     src/ui/TopicMenu.h
     src/ui/ElidedLabel.h
     src/ui/ListFade.h
+    src/ui/FolderStrip.h
+    src/ui/FolderStrip.cpp
+    src/core/FolderIcons.h
     src/ui/TopicMarks.h
     src/core/TopicTitle.h
     src/core/TopicOrder.h

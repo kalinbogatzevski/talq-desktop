@@ -82,9 +82,10 @@ inline ListMode listMode(const QSettings &s)
 // bar)? `wantsColumn`: the chat has topics and its choice is the column. `byHand`: what the user did
 // with the list since this chat was opened (Ctrl+Shift+L, the arrow), if anything.
 struct Layout { bool rail; bool column; };
-inline Layout layoutFor(int total, int fullListWidth, ListMode mode, std::optional<bool> byHand, bool wantsColumn)
+inline Layout layoutFor(int total, int fullListWidth, ListMode mode, std::optional<bool> byHand, bool wantsColumn,
+                        int railWidth = kRailWidth)
 {
-    const auto fits = [&](bool rail) { return columnFits(total, rail ? kRailWidth : fullListWidth); };
+    const auto fits = [&](bool rail) { return columnFits(total, rail ? railWidth : fullListWidth); };
     if (mode == ListMode::WithTopics && !byHand) {
         const bool column = wantsColumn && fits(true);
         return { column, column };

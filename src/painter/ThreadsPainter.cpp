@@ -344,7 +344,7 @@ void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
     const bool mentionsOnly = tl.notificationLevel == 2;
     const bool loud = tl.unreadCount > 0 && !silenced;
 
-    if (selected)                  p->fillRect(QRectF(0, top, w, RowHeight), m_theme.bgSelected);
+    if (selected)                  p->fillRect(QRectF(0, top, w, RowHeight), m_theme.accentSoft);
     else if (row == m_hoveredRow)  p->fillRect(QRectF(0, top, w, RowHeight), mid(m_theme.bgSecondary, m_theme.bgSelected));
     if (marked) {
         p->setBrush(Qt::NoBrush);
@@ -353,26 +353,25 @@ void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
                            PainterTheme::radiusControl, PainterTheme::radiusControl);
     }
 
-    // The icon: the title's own emoji on a quiet tile, or a tile in the topic's colour.
+    // The mark: the title's own emoji, or a "#" in the topic's colour. Never on a tile: that is a chat's picture.
     const QRectF tile(PainterTheme::spacingNormal, top + (RowHeight - IconSize) / 2.0, IconSize, IconSize);
-    const QColor fill = !tl.icon.isEmpty() ? (selected ? m_theme.bgSecondary : m_theme.bgSelected)
-                      : tl.isAllMessages   ? m_theme.accent
-                                           : PainterTheme::topicColor(tl.iconColor);
-    p->setPen(Qt::NoPen);
-    p->setBrush(fill);
-    p->drawRoundedRect(tile, PainterTheme::radiusControl, PainterTheme::radiusControl);
     QFont iconFont = font();
     if (!tl.icon.isEmpty()) {
-        iconFont.setPixelSize(15);
+        iconFont.setPixelSize(16);
         p->setFont(iconFont);
         p->setPen(m_theme.textPrimary);
         p->drawText(tile, Qt::AlignCenter, tl.icon);
     } else {
-        iconFont.setPixelSize(14);
-        iconFont.setWeight(QFont::DemiBold);
+        if (tl.isAllMessages)
+            iconFont.setFamilies({ QStringLiteral("Segoe Fluent Icons"), QStringLiteral("Segoe MDL2 Assets") });
+        else
+            iconFont.setWeight(QFont::DemiBold);
+        iconFont.setPixelSize(16);
         p->setFont(iconFont);
-        p->setPen(m_theme.inkOn(fill));
-        p->drawText(tile, Qt::AlignCenter, tl.isAllMessages ? QStringLiteral("\u2605") : QStringLiteral("#"));
+        p->setPen(tl.isAllMessages ? m_theme.textSecondary
+                                   : PainterTheme::readableOn(PainterTheme::topicColor(tl.iconColor),
+                                                              selected ? m_theme.accentSoft : m_theme.bgSecondary));
+        p->drawText(tile, Qt::AlignCenter, tl.isAllMessages ? QStringLiteral("\uE8F2") : QStringLiteral("#"));
     }
 
     if (w < 130) return;   // sliding in or out: no room for words yet
@@ -386,7 +385,7 @@ void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
     timeFont.setPixelSize(m_theme.fontSizeTiny);
     const qreal timeW = QFontMetrics(timeFont).horizontalAdvance(tl.timeString);
     p->setFont(timeFont);
-    p->setPen(loud ? m_theme.accentText : m_theme.textTime);
+    p->setPen(loud || selected ? m_theme.textSecondary : m_theme.textTime);
     p->drawText(QRectF(right - timeW, line1, timeW, h1), Qt::AlignRight | Qt::AlignVCenter, tl.timeString);
 
     QFont nameFont = font();
@@ -399,7 +398,7 @@ void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
     tl.nameRect = QRectF(left, line1, nameMax, h1);
     tl.nameElided = shown != tl.name;
     p->setFont(nameFont);
-    p->setPen(selected ? m_theme.accentText : silenced ? m_theme.textSecondary : m_theme.textPrimary);
+    p->setPen(silenced && !selected ? m_theme.textSecondary : m_theme.textPrimary);
     p->drawText(tl.nameRect, Qt::AlignLeft | Qt::AlignVCenter, shown);
     if (marks) {
         const QRectF at(left + nameFm.horizontalAdvance(shown) + 5, line1 + 3, 14, 14);

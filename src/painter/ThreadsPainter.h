@@ -77,7 +77,7 @@ protected:
     bool event(QEvent *event) override;
 
 private:
-    static constexpr int IconSize = 28;
+    static constexpr int IconSize = 20;      // well under a chat's picture: a topic is no chat
 
     void rebuildLayouts();
     void clampScroll();
