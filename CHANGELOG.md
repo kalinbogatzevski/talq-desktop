@@ -3,9 +3,10 @@
 ## v1.9.5 "Koleda" — BETA (2026-12-19)
 
 ### Improved
-* **TalQ starts much faster.** It remembered what it knows about its sound and video parts in a place Windows may clean
-  and other programs may overwrite, and then checked every part again, often 10 seconds and more. It now keeps that in
-  a folder of its own, so only the first start and the first one after an update take longer.
+* **TalQ starts faster.** It remembered what it knows about its sound and video parts in a place Windows may clean and
+  other programs may overwrite, and then had to check every part again: about 2 seconds, and 7 to 8 on a slowed-down
+  computer. It now keeps that in a folder of its own, so only the first start and the first one after an update take
+  longer.
 * **The welcome picture comes first**, so a longer start no longer looks as if nothing happens.
 * **"TalQ for your phone" opens Google Play.** The QR code in Settings used to lead to the download page on GitHub.
 

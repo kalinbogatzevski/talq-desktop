@@ -64,8 +64,12 @@ eventually you rebuild the part that's between you and the work.
   reactions, read receipts, date separators, in-conversation search.
 - **Files** — share from disk or Nextcloud, image previews, and a
   per-conversation "shared files" view. A run of photos from one person is
-  drawn as one **album**; videos show a still with a play mark. **Forward**
+  drawn as one **album**; videos show a still with a play mark, and in the 1.9
+  beta they play right in the message, without downloading first. **Forward**
   always delivers the file, even one somebody else sent you.
+- **Polls** — ask a question from the button beside the message box, vote, and
+  see the result as bars with the votes and percentages. In the 1.9 beta the
+  card in the chat shows how the poll stands.
 - **Voice messages** — a card with the message's own waveform (click or drag
   to jump), its length, a speed button that keeps the voice's pitch, and a dot
   on the ones you have not played. Where your server offers speech-to-text,
@@ -74,9 +78,11 @@ eventually you rebuild the part that's between you and the work.
 - **Live updates** — long-poll for new messages; native notifications and
   a tray that stays out of the way. If the server drops off the network, a
   quiet "Connecting…" strip says so while you keep reading and scrolling
-  your cached conversations — nothing locks up.
+  your cached conversations — nothing locks up. Where your server offers it, a
+  topic you read on one device counts as read on your others.
 - **Calls** — one-to-one and group audio/video over WebRTC, screen
-  sharing with live thumbnail picker, optional noise suppression.
+  sharing with live thumbnail picker, optional noise suppression. **Raise your
+  hand** with a button or R, and Windows does not lock by itself during a call.
   **Simulcast publishing** sends three layers (180p / 360p / 720p) so a
   receiver on a weak network can drop down without dragging everyone
   with them; a **manual Quality chip** on the call screen lets you
@@ -95,6 +101,10 @@ eventually you rebuild the part that's between you and the work.
   going to reply. **Every other row on that card is defined by your own
   server**, so a job title, a team or a desk extension appears without
   anyone shipping a new TalQ build. See *Cards from your own systems*.
+- **Report a message** *(1.9 beta)* — right-click somebody's message, pick a
+  reason, and TalQ prepares an e-mail to its developer in your own mail program.
+  Nothing is sent until you send it. The [content rules](CONTENT-RULES.md) say
+  what is not allowed.
 - **Four themes** — Ember, Warm, Vivid, Paper. Calm, warm, fast.
 - **Your size, your sounds** — Ctrl+= / Ctrl+- zoom the whole window from 80 %
   to 200 %. Direct messages, groups and any single chat can each have a sound
@@ -124,7 +134,9 @@ eventually you rebuild the part that's between you and the work.
 [issues](https://github.com/kalinbogatzevski/talq-android/issues).
 
 Grab the `TalQ-v<version>-Setup.exe` asset from the latest release and run it,
-then point TalQ at your Nextcloud server. The same installer performs in-place
+then point TalQ at your Nextcloud server. That link is the stable line; the newest
+betas are on the [releases page](https://github.com/kalinbogatzevski/talq-desktop/releases),
+marked *Pre-release*. The same installer performs in-place
 upgrades (it reuses your existing install location and shortcuts).
 
 ### Code signing
