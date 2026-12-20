@@ -33,6 +33,7 @@
 #include <QtMath>
 #include <QDateTime>
 #include <algorithm>
+#include <optional>
 
 namespace {
 
@@ -159,10 +160,22 @@ void SidebarPainter::setSelectedIndex(int idx)
 void SidebarPainter::setSqueezed(bool sq)
 {
     if (m_squeezed == sq) return;
+    // The open chat keeps its place on the screen: this happens as it is clicked, and the list must not
+    // slide away from under the pointer more than it has to.
+    const auto topOfSelected = [this]() -> std::optional<qreal> {
+        for (const talq::SidebarRow &r : std::as_const(m_rows))
+            if (!r.isHeader() && r.layoutIndex == m_selectedIndex) return r.y;
+        return std::nullopt;
+    };
+    const std::optional<qreal> before = topOfSelected();
+    const qreal onScreen = before ? *before - m_scrollY : 0;
+    const bool seen = before && onScreen >= 0 && onScreen < height();
     m_squeezed = sq;
-    m_scrollY = 0;
     // The rows have another height there, and no folder or tag headers.
     rebuildLayouts();
+    const std::optional<qreal> after = topOfSelected();
+    m_scrollY = seen && after ? *after - onScreen : 0;
+    clampScroll();
     update();
 }
 
@@ -1614,7 +1627,8 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
     }
 
     // Avatar centered
-    qreal avatarX = (w - AvatarSizeSqueezed) / 2.0;
+    // In the strip's own middle, also while the list is still gliding to that width.
+    qreal avatarX = (qMin<qreal>(w, 60) - AvatarSizeSqueezed) / 2.0;
     qreal avatarY = rowTop + (rowH - AvatarSizeSqueezed) / 2.0;
     QRectF avatarRect(avatarX, avatarY, AvatarSizeSqueezed, AvatarSizeSqueezed);
     paintAvatar(p, cl, avatarRect);

@@ -1,14 +1,13 @@
 #pragma once
 
 #include <QDialog>
-#include <QTabWidget>
 #include <QComboBox>
 #include <QCheckBox>
-#include <QRadioButton>
 #include <QLabel>
 #include <QPointer>
 #include <QPushButton>
 #include <QSettings>
+#include <QVector>
 
 #include "ui/CloseBehavior.h"
 
@@ -16,6 +15,8 @@ class QLineEdit;
 class QListWidget;
 class QSlider;
 class QTimer;
+
+namespace talq::settingsui { class Row; class Section; class NavButton; class ThemeCards; }
 
 class MediaDeviceManager;
 class NotificationManager;
@@ -37,12 +38,10 @@ public:
 
     // Reload device combos and notification state from managers
     void refresh();
-    // 0.40.15 — opens directly on the Audio & Video tab. Used by the
-    // in-call BACKGROUND dropdown's "Open background settings…" entry.
-    void selectAudioVideoTab();
-    // By label, not index: the tab order has changed before and a
-    // hardcoded index fails silently by opening the wrong page.
-    void selectPhoneTab();
+    // Opens on one section: the camera's, for the in-call menu's "Open background settings…", and the
+    // desk phone's, for the home board's pairing prompt.
+    void selectBackground();
+    void selectPhone();
     // 0.52.14 — MainWindow drives the manual "Update now" button's status text
     // (e.g. "Update found — installing…", "You're up to date"); auto-reverts.
     void setUpdateNowStatus(const QString &text);
@@ -124,6 +123,8 @@ protected:
     // paint, so the blocking wasapi2src/mfvideosrc init never starves the paint
     // (doing it in showEvent left the dialog blank-white until the device opened).
     void paintEvent(QPaintEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
     bool m_deferredDeviceStart = false;
     // Opens the mic-test / preview devices exactly once, after the dialog is on
     // screen. Called from paintEvent (primary) and a showEvent fallback timer.
@@ -142,7 +143,7 @@ signals:
     void linkPreviewsChanged(bool enabled);
     // Both already stored (core/TopicView.h).
     void topicViewChanged();
-    void chatListIconsOnlyChanged(bool on);
+    void chatListModeChanged();
     void themeIdChanged(int themeId);   // PainterTheme::Theme as int
     // Interface size picked (a step of talq::zoom::kSteps); already stored.
     void interfaceScaleChanged(double scale);
@@ -186,13 +187,31 @@ private:
     // value is no reason to open the camera).
     void reloadBackgroundControls();
 
-    QWidget *buildAudioVideoTab();
-    QWidget *buildBackgroundTab();
-    QWidget *buildNotificationsTab();
-    QWidget *buildGeneralTab();
-    QWidget *buildAccountTab();
-    QWidget *buildUpdatesTab();
-    QWidget *buildPhoneTab();
+    // The window: sections on the left, the open one on the right (SettingsParts.h has the pieces).
+    enum class Page { Appearance, Notifications, Sound, Camera, Sharing, Phone, StartClose, Sync, Updates, Account, Help };
+    struct PageEntry { Page page; talq::settingsui::Section *section; talq::settingsui::NavButton *button; };
+    void buildWindow();
+    talq::settingsui::Section *page(Page p) const;
+    void openPage(Page p);
+    void search(const QString &text);
+    void showPages();     // the open section, or what matches the search
+    void syncDevices();   // microphone and camera follow what is on screen
+    void loadBackgroundPictures();
+    void restyle();
+    void layoutNav();     // names, or icons in a narrow window
+    void buildAppearance();
+    void buildNotifications();
+    void buildSound();
+    void buildCamera();
+    void buildBackground();
+    void buildSharing();
+    void buildPhone();
+    void buildStartClose();
+    void buildSync();
+    void buildUpdates();
+    void buildAccount();
+    void buildHelp();
+    QPushButton *makeRefreshButton();
     // Recomputes the Phone tab's status line from LIVE state. buildPhoneTab()
     // runs in the constructor, before setCtiService() hands over the service,
     // so anything it decided about connectedness was answered with a null
@@ -216,7 +235,15 @@ private:
     AuthManager *m_auth;
 
     QSettings m_settings;
-    QTabWidget *m_tabs = nullptr;
+    QVector<PageEntry> m_pages;
+    Page m_page = Page::Appearance;
+    QWidget *m_nav = nullptr;
+    QLineEdit *m_find = nullptr;
+    QLabel *m_version = nullptr;
+    QLabel *m_nothing = nullptr;      // "no setting with that word"
+    class QScrollArea *m_scroll = nullptr;
+    bool m_micTesting = false;        // the level meter is on screen, so the microphone is open
+    bool m_cameraShown = false;       // the Camera section is on screen, so the preview may run
 
     // Audio & Video tab
     QComboBox *m_micCombo = nullptr;
@@ -240,6 +267,7 @@ private:
     // Talk/Backgrounds/virtualBackground*.
     QComboBox   *m_bgModeCombo          = nullptr;
     QSlider     *m_bgBlurStrengthSlider = nullptr;
+    talq::settingsui::Row *m_blurRow    = nullptr;   // there only for Blur
     QLabel      *m_bgImagePathLabel     = nullptr;
     QListWidget *m_bgImageGrid          = nullptr;
     // Container for the "Background image" section (header + grid +
@@ -273,8 +301,7 @@ private:
     // Notifications tab
     QCheckBox *m_notifEnabled = nullptr;
     QCheckBox *m_countMuted = nullptr;
-    QRadioButton *m_stylePopup = nullptr;
-    QRadioButton *m_styleWindows = nullptr;
+    QComboBox *m_styleCombo = nullptr;
     QComboBox *m_soundCombo = nullptr;   // the Direct sound: None / System default / bundled tones
     QComboBox *m_groupSoundCombo = nullptr; // the Group sound: Same as direct messages / the same list
     QComboBox *m_ringtoneCombo = nullptr; // incoming-call ringtone
@@ -296,12 +323,14 @@ private:
     QCheckBox *m_detailedLogging = nullptr;
     // "Send debug log"; filled only by setDebugLogUi().
     QWidget *m_debugLogRow = nullptr;
+    talq::settingsui::Row *m_debugLogHost = nullptr;
     QPushButton *m_debugLogSend = nullptr;
     QLabel *m_debugLogStatus = nullptr;
     QComboBox *m_themeCombo = nullptr;
+    talq::settingsui::ThemeCards *m_themeCards = nullptr;
     QComboBox *m_interfaceScaleCombo = nullptr;
     QComboBox *m_chatPatternCombo = nullptr;
-    QComboBox *m_chatListCombo = nullptr;    // whole, or icons and counters
+    QComboBox *m_chatListCombo = nullptr;    // whole, icons, or icons while topics are open
     QComboBox *m_topicViewCombo = nullptr;   // bar or column
 
     // Updates tab
@@ -323,12 +352,9 @@ private:
     QPushButton *m_updateNowBtn = nullptr;   // 0.52.14 — manual "Update now" (doubles as status)
 
     // Account tab
-    QLabel *m_displayNameLabel = nullptr;
-    QLabel *m_serverUrlLabel = nullptr;
+    talq::settingsui::Row *m_accountRow = nullptr;
+    talq::settingsui::Row *m_serverRow = nullptr;
     QLabel *m_connectedThroughLabel = nullptr;   // #185: only while on a door
     QWidget *m_entryOffers = nullptr;            // #185: the offers of a way in (refreshEntryOffers)
     QPointer<class EntryController> m_entries;   // not owned
-    QLabel *m_ncVersionLabel = nullptr;
-    QLabel *m_talkVersionLabel = nullptr;
-    QLabel *m_talqVersionLabel = nullptr;
 };

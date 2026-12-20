@@ -163,7 +163,7 @@ void TopicListPanel::restyle()
     const PainterTheme t(m_theme);
     const auto hx = [](const QColor &c) { return c.name(QColor::HexRgb); };
     setStyleSheet(QStringLiteral("QWidget#topicListPanel { background: %1; border: %2; }")
-        .arg(hx(t.bgSidebar), m_mode == Mode::Popup ? QStringLiteral("1px solid ") + hx(t.divider)
+        .arg(hx(t.bgSecondary), m_mode == Mode::Popup ? QStringLiteral("1px solid ") + hx(t.divider)
                                                     : QStringLiteral("none")));
     m_search->setStyleSheet(QStringLiteral(
         "QLineEdit { background: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 0 10px;"
@@ -179,7 +179,7 @@ void TopicListPanel::restyle()
         "QPushButton { background: transparent; color: %1; border: none; border-radius: 8px; font-size: 14px;"
         "  font-family: 'Segoe Fluent Icons','Segoe MDL2 Assets','Segoe UI Symbol'; }"
         "QPushButton:hover { background: %2; color: %3; }")
-        .arg(hx(t.textSecondary), hx(t.bgHover), hx(t.textPrimary));
+        .arg(hx(t.textSecondary), hx(t.bgSelected), hx(t.textPrimary));
     for (QPushButton *b : {m_new, m_pin})
         b->setStyleSheet(m_mode == Mode::Popup ? words : icons);
 }

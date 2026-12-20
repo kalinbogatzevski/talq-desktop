@@ -113,7 +113,11 @@ QLabel[role="success"]   { color:@{accentText}; }
 QLabel[role="eyebrow"]     { color:@{inkMuted}; font-size:11px; font-weight:600; }
 QLabel[role="settingName"] { color:@{ink};  font-size:13px; font-weight:600; }
 QLabel[role="settingDesc"] { color:@{ink2}; font-size:11px; }
-QWidget#settingsHeader     { background:@{bgPrimary}; }
+/* The Settings window (SettingsParts.h). */
+QLabel[role="sectionTitle"] { color:@{ink};  font-size:22px; font-weight:600; }
+QLabel[role="groupTitle"]   { color:@{ink};  font-size:15px; font-weight:600; }
+QLabel[role="rowName"]      { color:@{ink};  font-size:14px; }
+QLabel[role="rowDesc"]      { color:@{ink2}; font-size:12px; }
 
 /* Named component surfaces (single-source, theme-driven — not drift). */
 QWidget#selectionBar { background:@{bgSecondary}; border-top:1px solid @{divider}; }

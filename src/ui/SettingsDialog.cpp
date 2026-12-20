@@ -22,6 +22,7 @@
 #include "BgPreviewSource.h"
 #include "OrganisationDialog.h"
 #include "PhoneAppDialog.h"
+#include "SettingsParts.h"
 #include "core/org/OrgLogin.h"
 #include <QPainter>
 
@@ -32,8 +33,6 @@
 #include <QScreen>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QGroupBox>
-#include <QButtonGroup>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFile>
@@ -45,7 +44,6 @@
 #include <QPushButton>
 #include "ui/InterfaceZoom.h"
 #include <QDesktopServices>
-#include <QFrame>
 #include <QFont>
 #include <QListWidget>
 #include <QMenu>
@@ -55,9 +53,18 @@
 #include <QSlider>
 #include <QStandardPaths>
 #include <QTimer>
+#include "SearchFieldClear.h"
+#include <QImageReader>
+#include <QShortcut>
 #include <QElapsedTimer>
 #include <memory>
 #include <QPaintEvent>
+#include <QScreen>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <dwmapi.h>
+#endif
 
 #include "CodenameBlurb.h"   // codenameBlurb() — shared with MainWindow's codename pill
 
@@ -109,112 +116,6 @@ private:
     double m_level = 0.0;
     double m_peak  = 0.0;
 };
-
-// Group eyebrow: a calm uppercase caption that names a group of setting
-// rows. Colour is theme-driven (AppStyle role="eyebrow"); only the
-// letter-spacing (not a colour) is set in code, which the anti-drift
-// rule permits.
-static QLabel *makeSectionHeader(const QString &text)
-{
-    auto *label = new QLabel(text.toUpper());
-    // #14 — Mission Control idiom: monospace, gentle tracking. Matches
-    // the call screen's telemetry panel headers (CallStage::paintTelemetry)
-    // so Settings reads as the same data surface as the call screen.
-    QFont f("Cascadia Mono", -1);
-    if (!QFontInfo(f).fixedPitch())
-        f = QFont("Consolas");
-    f.setPixelSize(11);
-    f.setWeight(QFont::Medium);
-    f.setLetterSpacing(QFont::AbsoluteSpacing, 1.4);
-    label->setFont(f);
-    label->setProperty("role", "eyebrow");   // AppStyle, theme-driven
-    return label;
-}
-
-// One setting = one row: name (+ optional one-line description) on the
-// left, the control aligned to a fixed right-hand column so every
-// control in the dialog shares one vertical edge. The calm-surface /
-// confident-control idiom from DESIGN.md; no cards, grouping by rhythm.
-static constexpr int kControlCol = 200;   // right-hand control column width
-
-static QWidget *makeSettingRow(const QString &name,
-                               const QString &desc,
-                               QWidget *control)
-{
-    // Row structure: a top HBox that contains the NAME and the CONTROL on
-    // the SAME line, with the optional DESC hanging below the name only.
-    // Pinning name+control to one line keeps a checkbox indicator and its
-    // label on the same baseline regardless of how tall the control is
-    // intrinsically (combo box ~ 24 px, checkbox indicator ~ 17 px).
-    auto *row = new QWidget;
-    auto *outer = new QVBoxLayout(row);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(2);
-
-    auto *topLine = new QHBoxLayout;
-    topLine->setContentsMargins(0, 0, 0, 0);
-    topLine->setSpacing(16);
-
-    auto *nameLbl = new QLabel(name);
-    nameLbl->setProperty("role", "settingName");
-    // AlignVCenter so a tall control on the same line still has the name
-    // centered against it; a short label on a tall row stays centered.
-    topLine->addWidget(nameLbl, 1, Qt::AlignVCenter);
-
-    if (control) {
-        // QCheckBox / QRadioButton are intrinsically narrow (just the
-        // indicator + an empty label area, since the name is in the left
-        // column). setMinimumWidth on them stretches the widget but the
-        // indicator stays LEFT-aligned, so the indicator would float far
-        // left of where combo-box edges line up. Wrap them in a row with
-        // a leading stretch so the indicator sits flush against the same
-        // right-hand edge as combos / line edits.
-        const bool isToggle = qobject_cast<QCheckBox *>(control)
-                           || qobject_cast<QRadioButton *>(control);
-        if (isToggle) {
-            auto *rightAlign = new QHBoxLayout;
-            rightAlign->setContentsMargins(0, 0, 0, 0);
-            rightAlign->addStretch();
-            rightAlign->addWidget(control);
-            auto *holder = new QWidget;
-            holder->setLayout(rightAlign);
-            holder->setMinimumWidth(kControlCol);
-            topLine->addWidget(holder, 0, Qt::AlignVCenter);
-        } else {
-            control->setMinimumWidth(kControlCol);
-            topLine->addWidget(control, 0, Qt::AlignVCenter);
-        }
-    }
-    outer->addLayout(topLine);
-
-    if (!desc.isEmpty()) {
-        auto *descLbl = new QLabel(desc);
-        descLbl->setProperty("role", "settingDesc");
-        descLbl->setWordWrap(true);
-        outer->addWidget(descLbl);
-    }
-    return row;
-}
-
-// Vertical rhythm: one gap between rows in a group, a larger gap before
-// the next group's eyebrow. Was a local 14/26 pair with a comment claiming
-// "DESIGN.md spacing scale (8 / 20)" -- neither number is in DESIGN.md's
-// actual scale (tiny/sm/md/lg/xl = 4/8/12/16/24) nor matched the comment's
-// own claimed values. Now the real tokens: spacingNormal for the tight
-// in-group gap, spacingXLarge for the group break.
-static constexpr int kRowGap   = PainterTheme::spacingNormal;
-static constexpr int kGroupGap = PainterTheme::spacingXLarge;
-
-// Helper: horizontal divider line
-static QFrame *makeDivider()
-{
-    auto *line = new QFrame;
-    line->setFrameShape(QFrame::HLine);
-    line->setFrameShadow(QFrame::Plain);
-    line->setFixedHeight(1);
-    // Line colour from AppStyle QFrame[frameShape] (theme-driven).
-    return line;
-}
 
 // A small piece of the chat's ground with the pattern on it, for the Chat
 // background picker. Drawn stronger than in a chat so it shows at this size.
@@ -296,6 +197,13 @@ static void styleBackgroundChrome(QLabel *previewLabel, QListWidget *imageGrid)
     }
 }
 
+using talq::settingsui::Combo;
+using talq::settingsui::NavButton;
+using talq::settingsui::Row;
+using talq::settingsui::Section;
+using talq::settingsui::Switch;
+using talq::settingsui::ThemeCards;
+
 SettingsDialog::SettingsDialog(
     MediaDeviceManager *deviceManager,
     NotificationManager *notifications,
@@ -309,125 +217,8 @@ SettingsDialog::SettingsDialog(
     , m_auth(auth)
     , m_settings("TalQ", "TalQ")
 {
-    setWindowTitle("Settings");
-    setMinimumSize(520, 460);
-    // Clamp the initial height to fit a small laptop (1366×768 minus
-    // task-bar and window chrome leaves ~700 px usable). The
-    // per-tab scroll-area below handles overflow inside each tab so
-    // long content (background grid, notification list) is reachable
-    // even when the dialog is short.
-    int targetH = 580;
-    if (auto *scr = QGuiApplication::primaryScreen()) {
-        const int avail = scr->availableGeometry().height();
-        targetH = qMin(targetH, qMax(460, avail - 80));
-    }
-    resize(560, targetH);
-
-    auto *mainLayout = new QVBoxLayout(this);
-    mainLayout->setContentsMargins(0, 0, 0, 0);
-    mainLayout->setSpacing(0);
-
-    // Header: identity on the left, a Mission Control status strip on the
-    // right that mirrors CallStage::paintTelemetry — same mono font, same
-    // pulse dot, same data-density treatment. Both surfaces read as one
-    // diagnostic system. Grounded on bg-primary, hairline divider beneath.
-    auto *header = new QWidget(this);
-    header->setObjectName("settingsHeader");
-    auto *hlRoot = new QHBoxLayout(header);
-    hlRoot->setContentsMargins(24, 18, 24, 14);
-    hlRoot->setSpacing(16);
-
-    auto *hl = new QVBoxLayout;
-    hl->setContentsMargins(0, 0, 0, 0);
-    hl->setSpacing(2);
-    auto *hTitle = new QLabel(tr("Settings"), header);
-    hTitle->setProperty("role", "title");
-    auto *hSub = new QLabel(tr("Devices, notifications, updates and your account"),
-                            header);
-    hSub->setProperty("role", "secondary");
-    { QFont f = hSub->font(); f.setPixelSize(11); hSub->setFont(f); }
-    hl->addWidget(hTitle);
-    hl->addWidget(hSub);
-    hlRoot->addLayout(hl, 1);
-
-    // #14 Mission Control mini-panel — version + build + channel chip
-    // rendered in monospace, with a pulsing connection-health dot. Live
-    // values, theme-driven colours, no hardcoded palette.
-    auto *mcPanel = new QWidget(header);
-    mcPanel->setObjectName("settingsMissionControl");
-    auto *mcLayout = new QVBoxLayout(mcPanel);
-    mcLayout->setContentsMargins(0, 2, 0, 0);
-    mcLayout->setSpacing(3);
-
-    QFont mono("Cascadia Mono", -1);
-    if (!QFontInfo(mono).fixedPitch())
-        mono = QFont("Consolas");
-
-    auto monoLabel = [&](const QString &text, int px, const char *role) {
-        auto *l = new QLabel(text, mcPanel);
-        QFont f = mono;
-        f.setPixelSize(px);
-        f.setLetterSpacing(QFont::AbsoluteSpacing, 1.2);
-        l->setFont(f);
-        l->setProperty("role", role);
-        l->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        return l;
-    };
-
-    mcLayout->addWidget(monoLabel(QStringLiteral("MISSION CONTROL"), 10, "eyebrow"));
-    // Build identifier — version + codename + build timestamp baked in by CMake.
-    const QString verLine = QStringLiteral("v%1 · %2 · %3").arg(QString::fromLatin1(talq::appVersion()),
-        QString::fromLatin1(talq::codename()), QString::fromLatin1(talq::buildStamp()));
-    {
-        auto *verLbl = monoLabel(verLine, 11, "settingDesc");
-        // 0.53.0 — hover the codename to read what it means (also shown in full as
-        // the About-tab credit). Same source so the two never drift.
-        const QString cb = codenameBlurb(QString::fromLatin1(talq::codename()));
-        if (!cb.isEmpty()) verLbl->setToolTip(cb);
-        mcLayout->addWidget(verLbl);
-    }
-
-    // Channel chip — beta vs stable, matches the call-stage codec pill idiom.
-#ifdef TALQ_PRERELEASE
-    const QString chan = QStringLiteral("● BETA");
-#else
-    const QString chan = QStringLiteral("● STABLE");
-#endif
-    mcLayout->addWidget(monoLabel(chan, 11, "eyebrow"));
-
-    hlRoot->addWidget(mcPanel, 0, Qt::AlignTop);
-    mainLayout->addWidget(header);
-    mainLayout->addWidget(makeDivider());
-
-    // Each tab content can outgrow a small-screen laptop (the Audio &
-    // Video tab in particular, with mic / speaker / camera / quality /
-    // 8-tile background grid). Wrap each in a vertical-scroll
-    // QScrollArea so the dialog stays at its compact default size and
-    // the user can scroll within the active tab. Horizontal scrollbar
-    // off; widgetResizable=true so the inner widget tracks the
-    // viewport's width and only vertical content overflows.
-    auto wrapInScroll = [this](QWidget *page) -> QWidget * {
-        auto *scroll = new QScrollArea(this);
-        scroll->setWidget(page);
-        scroll->setWidgetResizable(true);
-        scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        return scroll;
-    };
-
-    m_tabs = new QTabWidget(this);
-    m_tabs->addTab(wrapInScroll(buildAudioVideoTab()),    tr("Audio && Video"));
-    m_tabs->addTab(wrapInScroll(buildBackgroundTab()),    tr("Background"));
-    m_tabs->addTab(wrapInScroll(buildNotificationsTab()), tr("Notifications"));
-    m_tabs->addTab(wrapInScroll(buildPhoneTab()),         tr("Phone"));
-    m_tabs->addTab(wrapInScroll(buildUpdatesTab()),       tr("Updates"));
-    m_tabs->addTab(wrapInScroll(buildGeneralTab()),       tr("General"));
-    m_tabs->addTab(wrapInScroll(buildAccountTab()),       tr("Account"));
-    mainLayout->addWidget(m_tabs);
-
-    // Tab bar inherits the app-wide AppStyle sheet (theme-driven, all 4
-    // themes — no hardcoded dark palette here any more).
+    setWindowTitle(tr("Settings"));
+    buildWindow();
 
     // Connect device manager signals to refresh combos
     connect(m_deviceManager, &MediaDeviceManager::devicesChanged, this, &SettingsDialog::populateDeviceCombos);
@@ -443,21 +234,230 @@ SettingsDialog::SettingsDialog(
         combo->installEventFilter(this);
 }
 
-void SettingsDialog::selectAudioVideoTab()
+// The sections on the left, all of them, always; the open one on the right, in one scrolling column. A
+// search shows the settings that match from every section, under the sections' names.
+void SettingsDialog::buildWindow()
 {
-    if (m_tabs) m_tabs->setCurrentIndex(0);
+    setMinimumSize(560, 460);
+
+    auto *root = new QHBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    m_nav = new QWidget(this);
+    m_nav->setObjectName(QStringLiteral("settingsNav"));
+    m_nav->setAttribute(Qt::WA_StyledBackground);
+    auto *nav = new QVBoxLayout(m_nav);
+    nav->setContentsMargins(8, 12, 8, 10);
+    nav->setSpacing(2);
+    m_find = new QLineEdit(m_nav);
+    m_find->setPlaceholderText(tr("Search settings"));
+    m_find->setAccessibleName(tr("Search settings"));
+    m_find->setFixedHeight(34);
+    talq::searchclear::attach(m_find, activeTheme());
+    m_find->installEventFilter(this);
+    connect(m_find, &QLineEdit::textChanged, this, &SettingsDialog::search);
+    nav->addWidget(m_find);
+    nav->addSpacing(8);
+
+    auto *column = new QWidget;
+    auto *columnLayout = new QVBoxLayout(column);
+    columnLayout->setContentsMargins(32, 24, 32, 24);
+    columnLayout->setSpacing(0);
+
+    const auto section = [&](Page page, const QString &glyph, const QString &title, const QString &about) {
+        auto *s = new Section(title, about);
+        s->setMaximumWidth(660);
+        auto *b = new NavButton(glyph, title, m_nav);
+        connect(b, &QPushButton::clicked, this, [this, page]() { openPage(page); });
+        nav->addWidget(b);
+        columnLayout->addWidget(s);
+        m_pages.append({ page, s, b });
+    };
+    section(Page::Appearance,    QStringLiteral("\uE790"), tr("Appearance"),      tr("How TalQ looks."));
+    section(Page::Notifications, QStringLiteral("\uEA8F"), tr("Notifications"),   tr("When TalQ calls for your attention."));
+    section(Page::Sound,         QStringLiteral("\uE720"), tr("Sound"),           tr("Microphone and speaker for calls."));
+    section(Page::Camera,        QStringLiteral("\uE714"), tr("Camera"),          tr("Your picture in calls, and what is behind you."));
+    section(Page::Sharing,       QStringLiteral("\uE7F4"), tr("Screen sharing"),  tr("What others see when you share your screen."));
+    section(Page::Phone,         QStringLiteral("\uE717"), tr("Desk phone"),      tr("Who is calling your office phone."));
+    section(Page::StartClose,    QStringLiteral("\uE7E8"), tr("Start and close"), tr("What happens when TalQ opens and closes."));
+    section(Page::Sync,          QStringLiteral("\uE895"), tr("Sync"),            tr("The same TalQ on all your devices, through your own Nextcloud server."));
+    section(Page::Updates,       QStringLiteral("\uE896"), tr("Updates"),         tr("New versions of TalQ."));
+    section(Page::Account,       QStringLiteral("\uE77B"), tr("Account"),         tr("Where you are signed in."));
+    section(Page::Help,          QStringLiteral("\uE897"), tr("Help"),            tr("When something does not work."));
+
+    m_nothing = new QLabel(tr("No setting with that word. Try another one, for example \"sound\"."));
+    m_nothing->setProperty("role", "rowDesc");
+    m_nothing->hide();
+    columnLayout->addWidget(m_nothing);
+    columnLayout->addStretch(1);
+
+    nav->addStretch(1);
+    m_version = new QLabel(m_nav);
+    m_version->setProperty("role", "rowDesc");
+    m_version->setContentsMargins(12, 0, 0, 0);
+#ifdef TALQ_PRERELEASE
+    m_version->setText(tr("TalQ %1 beta").arg(QString::fromLatin1(talq::appVersion())));
+#else
+    m_version->setText(tr("TalQ %1").arg(QString::fromLatin1(talq::appVersion())));
+#endif
+    nav->addWidget(m_version);
+
+    buildAppearance();
+    buildNotifications();
+    buildSound();
+    buildCamera();
+    buildBackground();
+    buildSharing();
+    buildPhone();
+    buildStartClose();
+    buildSync();
+    buildUpdates();
+    buildAccount();
+    buildHelp();
+
+    m_scroll = new QScrollArea(this);
+    m_scroll->setWidget(column);
+    m_scroll->setWidgetResizable(true);
+    m_scroll->setFrameShape(QFrame::NoFrame);
+    m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    root->addWidget(m_nav);
+    root->addWidget(m_scroll, 1);
+    restyle();
+
+    auto *find = new QShortcut(QKeySequence::Find, this);
+    connect(find, &QShortcut::activated, this, [this]() { m_find->show(); m_find->setFocus(); m_find->selectAll(); });
+
+    // The size it was left at, never larger than the screen it opens on.
+    QSize size = m_settings.value(QStringLiteral("WindowGeometry/settingsSize"), QSize(880, 660)).toSize();
+    if (const QScreen *screen = parentWidget() ? parentWidget()->screen() : QGuiApplication::primaryScreen())
+        size = size.boundedTo(screen->availableGeometry().size() - QSize(40, 80));
+    resize(size.expandedTo(minimumSize()));
+    openPage(Page::Appearance);
 }
 
-void SettingsDialog::selectPhoneTab()
+Section *SettingsDialog::page(Page p) const
 {
-    if (!m_tabs) return;
-    for (int i = 0; i < m_tabs->count(); ++i) {
-        if (m_tabs->tabText(i) == tr("Phone")) {
-            m_tabs->setCurrentIndex(i);
-            return;
-        }
+    for (const PageEntry &e : m_pages)
+        if (e.page == p) return e.section;
+    return nullptr;
+}
+
+void SettingsDialog::openPage(Page p)
+{
+    m_page = p;
+    if (!m_find->text().isEmpty()) m_find->clear();   // shows the sections by itself (search)
+    else                           showPages();
+    m_scroll->verticalScrollBar()->setValue(0);
+}
+
+void SettingsDialog::search(const QString &) { showPages(); }
+
+void SettingsDialog::showPages()
+{
+    const QString query = m_find->text().trimmed();
+    int total = 0;
+    for (const PageEntry &e : std::as_const(m_pages)) {
+        const int hits = query.isEmpty() ? 0 : e.section->hits(query);
+        total += hits;
+        e.section->setQuery(query);
+        e.section->setVisible(query.isEmpty() ? e.page == m_page : hits > 0);
+        e.button->setHits(query.isEmpty() ? -1 : hits);
+        e.button->setChecked(e.page == m_page);
+    }
+    m_nothing->setVisible(!query.isEmpty() && total == 0);
+    layoutNav();
+    syncDevices();
+}
+
+// The microphone and the camera are open only in their own section, and never for a search: its first
+// letter matches half the settings, and the camera's light would go on for somebody looking for the theme.
+void SettingsDialog::syncDevices()
+{
+    if (!isVisible() || m_deferredDeviceStart) return;   // startDeferredDevices() comes back here
+    const bool searching = !m_find->text().trimmed().isEmpty();
+    if (m_micTester && m_micLevel) {
+        const bool wanted = !searching && m_page == Page::Sound;
+        if (wanted && !m_micTesting)      m_micTester->start(m_deviceManager->selectedInputDeviceId());
+        else if (!wanted && m_micTesting) m_micTester->stop();
+        m_micTesting = wanted;
+    }
+    const bool camera = !searching && m_page == Page::Camera;
+    if (camera != m_cameraShown) {
+        m_cameraShown = camera;
+        if (camera) loadBackgroundPictures();
+        syncBgPreview();
     }
 }
+
+// The bundled pictures are large photographs: read small, and not before the section that shows them is
+// opened, so that Settings itself opens at once.
+void SettingsDialog::loadBackgroundPictures()
+{
+    for (int i = 0; i < m_bgImageGrid->count(); ++i) {
+        QListWidgetItem *item = m_bgImageGrid->item(i);
+        const QString path = item->data(Qt::UserRole).toString();
+        if (!path.startsWith(QLatin1String(":/")) || !item->icon().isNull()) continue;
+        QImageReader reader(path);
+        reader.setScaledSize(reader.size().scaled(QSize(240, 136), Qt::KeepAspectRatioByExpanding));
+        const QImage img = reader.read();
+        if (img.isNull())
+            qWarning() << "SettingsDialog: bundled background failed to load:" << path << reader.errorString();
+        else
+            item->setIcon(QIcon(QPixmap::fromImage(img)));
+    }
+}
+
+void SettingsDialog::restyle()
+{
+    const PainterTheme t = activeTheme();
+    const auto hx = [](const QColor &c) { return c.name(QColor::HexRgb); };
+    m_nav->setStyleSheet(QStringLiteral(
+        "QWidget#settingsNav { background: %1; border-right: 1px solid %2; }").arg(hx(t.bgSidebar), hx(t.divider)));
+    m_find->setStyleSheet(QStringLiteral(
+        "QLineEdit { background: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 0 10px;"
+        "  font-size: 13px; }"
+        "QLineEdit:focus { border-color: %4; }")
+        .arg(hx(t.bgSurface), hx(t.textPrimary), hx(t.divider), hx(t.accent)));
+    talq::searchclear::retint(m_find, t);
+    m_bgBlurStrengthSlider->setStyleSheet(QStringLiteral(
+        "QSlider { min-height: 24px; }"
+        "QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: %1; }"
+        "QSlider::sub-page:horizontal { height: 4px; border-radius: 2px; background: %2; }"
+        "QSlider::handle:horizontal { width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; background: %2; }")
+        .arg(hx(t.divider), hx(t.accent)));
+#ifdef Q_OS_WIN
+    // The title bar in the theme's colours: Windows 11 takes the colour, Windows 10 dark or light.
+    const HWND hwnd = reinterpret_cast<HWND>(winId());
+    const BOOL dark = t.theme != PainterTheme::Theme::Paper;
+    DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+    const COLORREF ground = RGB(t.bgSidebar.red(), t.bgSidebar.green(), t.bgSidebar.blue());
+    const COLORREF ink = RGB(t.textPrimary.red(), t.textPrimary.green(), t.textPrimary.blue());
+    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &ground, sizeof(ground));
+    DwmSetWindowAttribute(hwnd, 36 /*DWMWA_TEXT_COLOR*/, &ink, sizeof(ink));
+#endif
+}
+
+void SettingsDialog::resizeEvent(QResizeEvent *event)
+{
+    QDialog::resizeEvent(event);
+    layoutNav();
+}
+
+void SettingsDialog::layoutNav()
+{
+    if (!m_nav || !m_version) return;   // the first size comes while the window is being built
+    // In a narrow window the sections are icons, so the settings keep their room. Except while
+    // searching: the field needs the width, and the sections say where the matches are.
+    const bool compact = width() < 720 && !m_find->hasFocus() && m_find->text().isEmpty();
+    m_nav->setFixedWidth(compact ? 56 : 226);
+    m_find->setVisible(!compact);
+    m_version->setVisible(!compact);
+    for (const PageEntry &e : std::as_const(m_pages)) e.button->setCompact(compact);
+}
+
+void SettingsDialog::selectBackground() { openPage(Page::Camera); }
+void SettingsDialog::selectPhone() { openPage(Page::Phone); }
 
 void SettingsDialog::setUpdateNowStatus(const QString &text)
 {
@@ -491,17 +491,9 @@ void SettingsDialog::refresh()
 
     // Account tab
     if (m_auth) {
-        m_displayNameLabel->setText(m_auth->displayName());
-        QString url = m_auth->serverUrl();
-        QString shortUrl = url;
-        shortUrl.remove(QRegularExpression("^https?://"));
-        m_serverUrlLabel->setText(shortUrl);
-        m_ncVersionLabel->setText("Nextcloud: " + m_auth->nextcloudVersion());
-        m_talkVersionLabel->setText("Talk: " + m_auth->talkVersion());
-        m_talqVersionLabel->setText("TalQ " + QApplication::applicationVersion());
-        // Update the full URL display inside the server frame
-        auto *srvLabel = findChild<QLabel *>("serverUrlDisplay");
-        if (srvLabel) srvLabel->setText(url);
+        m_accountRow->setDesc(m_auth->displayName());
+        m_serverRow->setDesc(tr("%1, Nextcloud %2, Talk %3")
+                                 .arg(m_auth->serverUrl(), m_auth->nextcloudVersion(), m_auth->talkVersion()));
     }
     refreshConnectedThrough();
     refreshEntryOffers();
@@ -574,45 +566,39 @@ void SettingsDialog::refreshEntryOffers()
     m_entryOffers->setVisible(!doors.isEmpty());
 }
 
-// ============================================================
-// Tab 1: Audio & Video
-// ============================================================
-
-QWidget *SettingsDialog::buildAudioVideoTab()
+void SettingsDialog::buildSound()
 {
-    auto *page = new QWidget;
-    auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(24, 22, 24, 22);
-    layout->setSpacing(kRowGap);
+    Section *sound = page(Page::Sound);
 
-    // ── Audio ──
-    layout->addWidget(makeSectionHeader("Audio"));
-
-    m_micCombo = new QComboBox;
+    m_micCombo = new Combo;
     connect(m_micCombo, QOverload<int>::of(&QComboBox::activated),
             this, [this](int idx) {
         m_deviceManager->setSelectedAudioInput(idx);
         // Re-point the live test at the newly chosen device.
-        if (m_micTester && isVisible())
+        if (m_micTester && m_micTesting)
             m_micTester->start(m_deviceManager->selectedInputDeviceId());
     });
-    layout->addWidget(makeSettingRow(tr("Microphone"), QString(), m_micCombo));
+    sound->add(tr("Microphone"), QString(), m_micCombo, tr("mic input headset"));
 
     // Live mic test: a level meter that moves when you speak, so you can
     // confirm the selected device actually captures (the lowest-friction
     // "is my mic working?" check). Fed by a MicTester capture pipeline on the
     // selected device; started/stopped with the dialog (showEvent/hideEvent).
     m_micLevel = new MicLevelBar;
-    layout->addWidget(makeSettingRow(
-        tr("Mic test"),
-        tr("Speak — the bar moves if the selected microphone is working."),
-        m_micLevel));
+    sound->add(tr("Try it"), tr("Speak: the bar moves when the microphone works."), m_micLevel, tr("test level"));
     m_micTester = new MicTester(this);
     connect(m_micTester, &MicTester::level, this, [this](double v) {
         if (m_micLevel) m_micLevel->setLevel(v);
     });
 
-    m_noiseSuppression = new QCheckBox;
+    m_speakerCombo = new Combo;
+    connect(m_speakerCombo, QOverload<int>::of(&QComboBox::activated),
+            this, [this](int idx) { m_deviceManager->setSelectedAudioOutput(idx); });
+    sound->add(tr("Speaker"), QString(), m_speakerCombo, tr("output headphones"));
+
+    sound->heading(tr("Clear speech"));
+
+    m_noiseSuppression = new Switch;
     m_noiseSuppression->setToolTip(
         tr("Filter background noise from your microphone during calls "
            "(applies to the next call)."));
@@ -625,12 +611,9 @@ QWidget *SettingsDialog::buildAudioVideoTab()
         m_settings.setValue("noiseSuppression", checked);
         m_settings.endGroup();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Noise suppression"),
-        tr("Filter background noise during calls. Applies to the next call."),
-        m_noiseSuppression));
+    sound->add(tr("Noise suppression"), tr("Filters fans, keyboards and traffic out of your voice. From the next call on."), m_noiseSuppression);
 
-    m_autoGainControl = new QCheckBox;
+    m_autoGainControl = new Switch;
     m_autoGainControl->setToolTip(
         tr("Automatically level your microphone volume so you stay at a "
            "consistent loudness (applies to the next call)."));
@@ -643,13 +626,9 @@ QWidget *SettingsDialog::buildAudioVideoTab()
         m_settings.setValue("audioAutoGainControl", checked);
         m_settings.endGroup();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Automatic gain control"),
-        tr("Keep your mic at a steady level so quiet speech is boosted. "
-           "Applies to the next call."),
-        m_autoGainControl));
+    sound->add(tr("Automatic volume"), tr("Keeps your voice at a steady level, so quiet speech is heard. From the next call on."), m_autoGainControl, tr("gain loudness"));
 
-    m_echoCancellation = new QCheckBox;
+    m_echoCancellation = new Switch;
     m_echoCancellation->setToolTip(
         tr("Stop the people you call from hearing their own voice echoed back "
            "when you use speakers instead of a headset (applies to the next call)."));
@@ -694,58 +673,78 @@ QWidget *SettingsDialog::buildAudioVideoTab()
         m_settings.setValue("echoCancellation", checked);
         m_settings.endGroup();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Echo cancellation"),
-        tr("Remove your speaker output from your microphone so callers don't "
-           "hear themselves. Best with speakers. Applies to the next call."),
-        m_echoCancellation));
+    sound->add(tr("Echo cancellation"), tr("Keeps the people you call from hearing themselves. From the next call on."), m_echoCancellation, tr("speakers"));
 
-    m_speakerCombo = new QComboBox;
-    connect(m_speakerCombo, QOverload<int>::of(&QComboBox::activated),
-            this, [this](int idx) { m_deviceManager->setSelectedAudioOutput(idx); });
-    layout->addWidget(makeSettingRow(tr("Speaker"), QString(), m_speakerCombo));
+    sound->add(tr("Something missing?"), tr("Looks for microphones, speakers and cameras again."),
+               makeRefreshButton(), tr("refresh devices"));
+}
 
-    layout->addSpacing(kGroupGap - kRowGap);
+QPushButton *SettingsDialog::makeRefreshButton()
+{
+    auto *b = new QPushButton(tr("Look again"));
+    b->setProperty("variant", "default");
+    connect(b, &QPushButton::clicked, m_deviceManager, &MediaDeviceManager::refreshAsync);
+    return b;
+}
 
-    // ── Camera ──
-    layout->addWidget(makeSectionHeader("Camera"));
+void SettingsDialog::buildCamera()
+{
+    Section *camera = page(Page::Camera);
 
-    m_cameraCombo = new QComboBox;
+    m_cameraCombo = new Combo;
     connect(m_cameraCombo, QOverload<int>::of(&QComboBox::activated),
             this, [this](int idx) {
                 m_deviceManager->setSelectedVideoInput(idx);
                 populateCameraQualityCombo();  // capabilities are per-camera
             });
-    layout->addWidget(makeSettingRow(tr("Camera"), QString(), m_cameraCombo));
+    camera->add(tr("Camera"), QString(), m_cameraCombo, tr("webcam"));
 
     // Real per-camera capability list (resolution × fps × format), not
     // fixed 1080p/720p presets. "Auto" = the absolute best mode the
     // device advertises (#126).
-    m_cameraQualityCombo = new QComboBox;
+    m_cameraQualityCombo = new Combo;
     connect(m_cameraQualityCombo, QOverload<int>::of(&QComboBox::activated),
             this, [this](int) {
                 m_deviceManager->setCameraQualityChoice(
                     m_cameraQualityCombo->currentData().toString());
             });
-    layout->addWidget(makeSettingRow(
-        tr("Camera quality"),
-        tr("Auto picks the best mode your camera supports."),
-        m_cameraQualityCombo));
+    camera->add(tr("Quality"), tr("Automatic picks the best your camera can do."), m_cameraQualityCombo, tr("resolution frame rate"));
 
     // Turns the camera's own "auto-exposure priority" off while it is on in a
     // call (CameraExposurePriority.h): with it on, a webcam in a dim room
     // lengthens its exposure and drops its frame rate (measured: ~8 fps against
     // ~19 fps with it off). Kept per camera; filled in populateCameraQualityCombo.
     // Applies to a running call at once (CallManager listens).
-    m_keepFullFpsCheck = new QCheckBox(this);
+    m_keepFullFpsCheck = new Switch;
     connect(m_keepFullFpsCheck, &QCheckBox::toggled, this, [this](bool on) {
         m_deviceManager->setKeepFullFpsInDimLight(on);
     });
-    layout->addWidget(makeSettingRow(
-        tr("Keep full frame rate in dim light"),
-        tr("Stops the camera slowing down to brighten a dark room during calls. "
-           "The picture may be darker."),
-        m_keepFullFpsCheck));
+    camera->add(tr("Smooth picture in dim light"), tr("The camera does not slow down to brighten a dark room. The picture may be darker."), m_keepFullFpsCheck, tr("fps frame rate"));
+
+}
+
+void SettingsDialog::buildSharing()
+{
+    Section *share = page(Page::Sharing);
+
+    // #72 — screen-share monitor border toggle. The thin frame around a
+    // full-screen share is on by default as a "you are sharing" signal;
+    // users who find it distracting (the loud-green-frame complaint) switch
+    // it off here. Window/app shares never draw a frame regardless.
+    m_ssBorderCheck = new Switch;
+    m_ssBorderCheck->setToolTip(
+        tr("Draw a thin border around the screen you are sharing. Only applies "
+           "to full-screen shares; sharing a single window never shows a "
+           "border."));
+    {
+        QSettings vs("TalQ", "TalQ");
+        m_ssBorderCheck->setChecked(
+            vs.value("Video/screenShareBorder", true).toBool());
+    }
+    connect(m_ssBorderCheck, &QCheckBox::toggled, this, [](bool checked) {
+        QSettings("TalQ", "TalQ").setValue("Video/screenShareBorder", checked);
+    });
+    share->add(tr("Border around the shared screen"), tr("So you always see what is shared. A single window never gets one."), m_ssBorderCheck, tr("frame"));
 
     // 0.41.4-beta — Presentation mode + Maximum send resolution. The
     // 0.41.0 combo exposed 720p/1080p/1440p/2160p unconditionally; a
@@ -758,17 +757,17 @@ QWidget *SettingsDialog::buildAudioVideoTab()
     // would render a SECOND (wide) caption inside the narrow control column
     // that overflows left and collides with the row name — the "checkboxes
     // overlapping" report.
-    auto *presentationCheck = new QCheckBox(this);
-    auto *resCombo = new QComboBox(this);
+    auto *presentationCheck = new Switch;
+    auto *resCombo = new Combo;
 
     auto repopulateRes = [resCombo](bool presentationMode, int currentSaved) {
         resCombo->blockSignals(true);
         resCombo->clear();
-        resCombo->addItem(tr("720p HD — recommended (fits most connections)"),  720);
-        resCombo->addItem(tr("1080p Full HD — Ultra (needs a strong upload)"),  1080);
+        resCombo->addItem(tr("720p, for most connections"),  720);
+        resCombo->addItem(tr("1080p, needs a fast upload"),  1080);
         if (presentationMode) {
-            resCombo->addItem(tr("1440p 2K (presentation only)"),    1440);
-            resCombo->addItem(tr("2160p 4K (presentation only)"),    2160);
+            resCombo->addItem(tr("1440p (2K)"),    1440);
+            resCombo->addItem(tr("2160p (4K)"),    2160);
         }
         // If the saved value is no longer in the list (e.g. user just
         // turned presentation OFF while max was 2160), fall back to 1080.
@@ -814,21 +813,15 @@ QWidget *SettingsDialog::buildAudioVideoTab()
                              resCombo->currentData().toInt());
                 vs.endGroup();
             });
-    layout->addWidget(makeSettingRow(
-        tr("Presentation mode"),
-        tr("Unlocks 2K and 4K send resolutions for screen-share and "
-           "high-bandwidth demos. Casual video calls should keep this off."),
-        presentationCheck));
-    layout->addWidget(makeSettingRow(
-        tr("Maximum send resolution"),
-        tr("Takes effect on the next call. Higher resolutions need both a "
-           "capable camera and a healthy link — TalQ adapts down to fit."),
-        resCombo));
+    share->add(tr("Presentation mode"), tr("Allows 2K and 4K, for slides and small text. Leave it off for ordinary calls."), presentationCheck, tr("2K 4K resolution"));
+    share->add(tr("Largest size to send"), tr("For your camera and your screen, from the next call on. TalQ sends less when the connection is slow."), resCombo, tr("resolution 720p 1080p maximum"));
+
+    share->startMore();
 
     // 0.61.0 — weak-tier HD opt-in. Only affects machines classified below
     // Capable (they send ONE stream: 360p normally, 480p when this is on).
     // Greyed on a Capable machine (its resolution is governed by the combo above).
-    auto *weakHdCheck = new QCheckBox(this);
+    auto *weakHdCheck = new Switch;
     {
         QSettings vs("TalQ", "TalQ");
         vs.beginGroup("Video");
@@ -849,11 +842,7 @@ QWidget *SettingsDialog::buildAudioVideoTab()
         vs.setValue("weakHdEnable", on);
         vs.endGroup();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Send HD (480p) on this device"),
-        tr("Weak devices normally send 360p as their single video stream; this "
-           "switches them to 480p. Has no effect on capable machines."),
-        weakHdCheck));
+    share->add(tr("Better picture from a weak computer"), tr("Sends 480p instead of 360p. Changes nothing on a computer that already sends full quality."), weakHdCheck, tr("HD 480p"));
 
     // GPU performance override. The device-capability caps (camera 480p + capped
     // screen share on weak iGPUs, to stop the screen-share overload freeze)
@@ -862,10 +851,10 @@ QWidget *SettingsDialog::buildAudioVideoTab()
     // screen share + uncapped camera) on a capable GPU TalQ didn't recognise;
     // "Always protected" forces the caps. Stored at Video/gpuClassOverride
     // (0 Auto / 1 AlwaysFull / 2 AlwaysProtected), read in CallManager at startup.
-    auto *gpuPerfCombo = new QComboBox(this);
-    gpuPerfCombo->addItem(tr("Auto (recommended)"),           0);
+    auto *gpuPerfCombo = new Combo;
+    gpuPerfCombo->addItem(tr("Automatic"),           0);
     gpuPerfCombo->addItem(tr("Always full quality"),          1);
-    gpuPerfCombo->addItem(tr("Always protected (cap video)"), 2);
+    gpuPerfCombo->addItem(tr("Always save power"), 2);
     {
         QSettings vs("TalQ", "TalQ");
         vs.beginGroup("Video");
@@ -881,104 +870,18 @@ QWidget *SettingsDialog::buildAudioVideoTab()
                 vs.setValue("gpuClassOverride", gpuPerfCombo->currentData().toInt());
                 vs.endGroup();
             });
-    layout->addWidget(makeSettingRow(
-        tr("GPU performance"),
-        tr("TalQ caps video quality on weak integrated GPUs to stop screen "
-           "sharing from overloading them. Auto detects your GPU; choose "
-           "“Always full quality” to lift the caps (takes effect next call)."),
-        gpuPerfCombo));
+    share->add(tr("Graphics performance"), tr("On weak graphics TalQ lowers the video quality so that sharing stays smooth. Change it if TalQ guesses wrong."), gpuPerfCombo, tr("GPU"));
 
-    // Verbose call diagnostics — gates the per-second [MEDIA]/[LEAK] heartbeats
-    // CallManager logs during a call (call-health trajectory + cross-thread
-    // frame-flow gauges) for tracking down freezes / memory growth in the
-    // field. OFF by default (they qInfo every second and force a disk sync).
-    // Write-only here; CallManager reads Debug/mediaDiagnostics at the start of
-    // each call (and the TALQ_MEDIA_DIAG env var overrides it on dev builds).
-    auto *diagCheck = new QCheckBox();
-    diagCheck->setToolTip(
-        tr("Logs detailed per-second call diagnostics to the debug log to help "
-           "track down call freezes or memory issues. Leave off for normal "
-           "use; turn it on only when reproducing a problem."));
-    {
-        QSettings ds("TalQ", "TalQ");
-        diagCheck->setChecked(ds.value("Debug/mediaDiagnostics", false).toBool());
-    }
-    connect(diagCheck, &QCheckBox::toggled, this, [](bool checked) {
-        QSettings ds("TalQ", "TalQ");
-        ds.setValue("Debug/mediaDiagnostics", checked);
-    });
-    layout->addWidget(makeSettingRow(
-        tr("Verbose call diagnostics"),
-        tr("Logs detailed call diagnostics for troubleshooting freezes or "
-           "memory issues. Off by default; takes effect on the next call."),
-        diagCheck));
-
-    // #72 — screen-share monitor border toggle. The thin frame around a
-    // full-screen share is on by default as a "you are sharing" signal;
-    // users who find it distracting (the loud-green-frame complaint) switch
-    // it off here. Window/app shares never draw a frame regardless.
-    m_ssBorderCheck = new QCheckBox;
-    m_ssBorderCheck->setToolTip(
-        tr("Draw a thin border around the screen you are sharing. Only applies "
-           "to full-screen shares; sharing a single window never shows a "
-           "border."));
-    {
-        QSettings vs("TalQ", "TalQ");
-        m_ssBorderCheck->setChecked(
-            vs.value("Video/screenShareBorder", true).toBool());
-    }
-    connect(m_ssBorderCheck, &QCheckBox::toggled, this, [](bool checked) {
-        QSettings("TalQ", "TalQ").setValue("Video/screenShareBorder", checked);
-    });
-    layout->addWidget(makeSettingRow(
-        tr("Show border around shared screen"),
-        tr("A thin frame marks the screen you're sharing. Applies to the next "
-           "share. Sharing a single window never shows a border."),
-        m_ssBorderCheck));
-
-    // 0.41.3-beta — playback-gain control removed. Mainstream call
-    // apps do not surface a "playback volume" setting; their receive-
-    // side AudioProcessing AGC handles it automatically. TalQ now
-    // does the same with audiodynamic + rglimiter on the receive
-    // chain (PeerPipeline / SubscribePipeline). The 1.8× constant in
-    // QSettings("TalQ","TalQ")/Audio/playbackGain is the only knob,
-    // and it stays at default unless a power user edits it directly.
-
-    layout->addStretch();
-
-    auto *refreshBtn = new QPushButton(tr("Refresh devices"));
-    refreshBtn->setProperty("variant", "default");
-    connect(refreshBtn, &QPushButton::clicked, m_deviceManager,
-            &MediaDeviceManager::refreshAsync);
-    auto *btnRow = new QHBoxLayout;
-    btnRow->setContentsMargins(0, 0, 0, 0);
-    btnRow->addStretch();
-    btnRow->addWidget(refreshBtn);
-    layout->addLayout(btnRow);
-
-    return page;
 }
 
-// ============================================================
-// Tab: Background (selfie blur / image replacement, #20)
-// ============================================================
-// Split out of the Audio & Video tab (0.41.x): the background controls —
-// live preview, blur slider, the 8-tile image grid and the file picker —
-// are the single biggest block in Settings and made the combined tab a
-// long, dense scroll. On their own page they have room to breathe and the
-// Audio & Video tab is back to a short, scannable device list.
-
-QWidget *SettingsDialog::buildBackgroundTab()
+// Off, blur or a picture behind you (#20): part of the Camera section.
+void SettingsDialog::buildBackground()
 {
-    auto *page = new QWidget;
-    auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(24, 22, 24, 22);
-    layout->setSpacing(kRowGap);
+    Section *camera = page(Page::Camera);
 
     // ── Background (#20) ──
     // Settings keys mirror upstream Talk (spreed v23.0.4) so a hypothetical
     // cross-config import would round-trip: Talk/Backgrounds/virtualBackground{Enabled,Type,BlurStrength,Url}.
-    layout->addWidget(makeSectionHeader("Background"));
 
     m_settings.beginGroup("Talk/Backgrounds");
     const bool    bgEnabled   = m_settings.value("virtualBackgroundEnabled", false).toBool();
@@ -996,10 +899,10 @@ QWidget *SettingsDialog::buildBackgroundTab()
     connect(m_bgSettingsDebounce, &QTimer::timeout, this,
             &SettingsDialog::backgroundSettingsChanged);
 
-    m_bgModeCombo = new QComboBox;
+    m_bgModeCombo = new Combo;
     m_bgModeCombo->addItem(tr("Off"),   QStringLiteral("off"));
     m_bgModeCombo->addItem(tr("Blur"),  QStringLiteral("blur"));
-    m_bgModeCombo->addItem(tr("Image"), QStringLiteral("image"));
+    m_bgModeCombo->addItem(tr("Picture"), QStringLiteral("image"));
     // Disable mouse-wheel scroll on this combo. Default Qt behaviour
     // changes the current item on wheel hover, but our save handler is
     // wired to activated() (click only), so a wheel scroll desyncs the
@@ -1035,10 +938,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
         // Live preview reflects the new mode immediately too.
         syncBgPreview();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Camera background"),
-        tr("Off, Blur, or replace with an image. Applies live during calls."),
-        m_bgModeCombo));
+    Row *background = camera->add(tr("Background"), tr("Works during a call too."), m_bgModeCombo, tr("virtual blur picture image"));
 
     // Live preview - shows the user's selected background applied to
     // their own camera in real time, so they can dial in Blur strength
@@ -1056,11 +956,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
     m_bgPreviewLabel->setWordWrap(true);
     m_bgPreviewLabel->hide();
     {
-        auto *previewRow = new QHBoxLayout;
-        previewRow->addStretch(1);
-        previewRow->addWidget(m_bgPreviewLabel);
-        previewRow->addStretch(1);
-        layout->addLayout(previewRow);
+        background->below(m_bgPreviewLabel, Qt::AlignLeft);
     }
 
     m_bgBlurStrengthSlider = new QSlider(Qt::Horizontal);
@@ -1083,10 +979,8 @@ QWidget *SettingsDialog::buildBackgroundTab()
             m_bgPreviewEngine->setBlurStrength(v);
         }
     });
-    layout->addWidget(makeSettingRow(
-        tr("Blur strength"),
-        tr("Higher = stronger blur on the background plate."),
-        m_bgBlurStrengthSlider));
+    m_blurRow = camera->add(tr("Blur strength"), QString(), m_bgBlurStrengthSlider);
+    m_blurRow->setAvailable(bgEnabled && bgType == QLatin1String("blur"));
 
     // Image picker — 8 bundled thumbnails (from qrc :/bg/backgrounds/) in
     // an IconMode grid + a separate "Choose…" button for user-supplied
@@ -1102,7 +996,6 @@ QWidget *SettingsDialog::buildBackgroundTab()
     auto *imageSectionLayout = new QVBoxLayout(m_bgImageSection);
     imageSectionLayout->setContentsMargins(0, 0, 0, 0);
     imageSectionLayout->setSpacing(8);
-    imageSectionLayout->addWidget(makeSectionHeader(tr("Background image")));
 
     m_bgImageGrid = new QListWidget;
     m_bgImageGrid->setViewMode(QListView::IconMode);
@@ -1114,7 +1007,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
     m_bgImageGrid->setUniformItemSizes(true);
     m_bgImageGrid->setWrapping(true);
     m_bgImageGrid->setSpacing(8);
-    m_bgImageGrid->setMinimumHeight(200);
+    m_bgImageGrid->setMinimumHeight(312);   // three rows: the page scrolls, not the grid in it
     m_bgImageGrid->setFrameShape(QFrame::NoFrame);
     // Make the currently-selected thumbnail visible at a glance: an accent
     // tint + accent-coloured border for the selected item; hovered items
@@ -1142,29 +1035,6 @@ QWidget *SettingsDialog::buildBackgroundTab()
         { QT_TR_NOOP("Space Station"), ":/bg/backgrounds/8_space_station.jpg" },
     };
 
-    // Decoded icons cached for the process lifetime — Settings is
-    // reconstructed on every open in this codebase, so without the cache
-    // the 8 ~1 MB JPGs would re-decode + re-scale (~150–300 ms) on
-    // every Settings click. One-shot, ~2 MB of RGBA32 thumbnails resident.
-    static const QList<QIcon> kIcons = []() {
-        QList<QIcon> v;
-        for (const Bundled &b : kBundled) {
-            QImage img(QString::fromLatin1(b.qrc));
-            if (img.isNull()) {
-                qWarning() << "SettingsDialog: bundled background failed "
-                              "to load from qrc:" << b.qrc
-                           << "— tile suppressed";
-                v.append(QIcon());   // empty, used as a "skip" sentinel below
-                continue;
-            }
-            v.append(QIcon(QPixmap::fromImage(img.scaled(
-                QSize(240, 136),
-                Qt::KeepAspectRatioByExpanding,
-                Qt::SmoothTransformation))));
-        }
-        return v;
-    }();
-
     QListWidgetItem *initial = nullptr;
 
     // Lead with a (None) tile so users can clear an image-mode background
@@ -1179,8 +1049,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
 
     for (int i = 0; i < int(sizeof(kBundled) / sizeof(kBundled[0])); ++i) {
         const Bundled &b = kBundled[i];
-        if (kIcons[i].isNull()) continue;   // skip silently-failed tiles
-        auto *item = new QListWidgetItem(kIcons[i], tr(b.label), m_bgImageGrid);
+        auto *item = new QListWidgetItem(tr(b.label), m_bgImageGrid);   // its picture: loadBackgroundPictures()
         item->setData(Qt::UserRole, QString::fromLatin1(b.qrc));
         if (bgUrl == QString::fromLatin1(b.qrc)) initial = item;
     }
@@ -1213,7 +1082,7 @@ QWidget *SettingsDialog::buildBackgroundTab()
     m_bgImagePathLabel = new QLabel(bgUrl.isEmpty() || bgUrl.startsWith(QStringLiteral(":/"))
         ? tr("(none — pick a bundled background above, or browse for your own)")
         : QFileInfo(bgUrl).fileName());
-    m_bgImagePathLabel->setProperty("role", "settingDesc");
+    m_bgImagePathLabel->setProperty("role", "rowDesc");
     auto *browseBtn = new QPushButton(tr("Choose your own…"));
     browseBtn->setProperty("variant", "default");
     // Restore previously chosen custom images so they survive a TalQ
@@ -1320,12 +1189,10 @@ QWidget *SettingsDialog::buildBackgroundTab()
 
     // Add the whole image-picker block to the outer tab layout. It's
     // shown/hidden by syncBgPreview based on the current BG mode.
-    layout->addWidget(m_bgImageSection);
+    background->below(m_bgImageSection);
     m_bgImageSection->setVisible(bgEnabled
                                   && bgType == QLatin1String("image"));
 
-    layout->addStretch();
-    return page;
 }
 
 bool SettingsDialog::eventFilter(QObject *obj, QEvent *event)
@@ -1336,7 +1203,10 @@ bool SettingsDialog::eventFilter(QObject *obj, QEvent *event)
     // once per palette change. ApplicationPaletteChange (NOT PaletteChange)
     // — the latter recurses via setStyleSheet.
     if (obj == this && event->type() == QEvent::ApplicationPaletteChange)
-        styleBackgroundChrome(m_bgPreviewLabel, m_bgImageGrid);
+        styleBackgroundChrome(m_bgPreviewLabel, m_bgImageGrid), restyle(), showPages();
+    // The narrow list of sections opens for the search and closes after it.
+    if (obj == m_find && (event->type() == QEvent::FocusIn || event->type() == QEvent::FocusOut))
+        QTimer::singleShot(0, this, &SettingsDialog::layoutNav);
     // Block wheel-scroll on ANY combo box in the dialog. Wheel-while-
     // hovering used to change a combo's selection without firing
     // activated(), so handlers that save on activated only (most of
@@ -1344,6 +1214,27 @@ bool SettingsDialog::eventFilter(QObject *obj, QEvent *event)
     if (event->type() == QEvent::Wheel && qobject_cast<QComboBox *>(obj))
         return true;
     return QDialog::eventFilter(obj, event);
+}
+
+// Enter belongs to the control that has the keyboard. Left to the dialog it would press its first button:
+// the Appearance entry, in the middle of a search.
+void SettingsDialog::keyPressEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        event->accept();
+        return;
+    }
+    // Typing with no field to type in is a search.
+    const QString text = event->text();
+    if (!text.isEmpty() && text.at(0).isLetterOrNumber()
+        && !(event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) {
+        m_find->show();
+        m_find->setFocus();
+        m_find->insert(text);
+        event->accept();
+        return;
+    }
+    QDialog::keyPressEvent(event);
 }
 
 void SettingsDialog::hideEvent(QHideEvent *event)
@@ -1354,11 +1245,17 @@ void SettingsDialog::hideEvent(QHideEvent *event)
     if (m_bgPreviewSource) m_bgPreviewSource->stop();
     // Stop the mic test so it doesn't hold the capture device open.
     if (m_micTester) m_micTester->stop();
+    m_micTesting = false;
+    m_cameraShown = false;
+    m_find->clear();   // the next opening shows a section, not an old search
+    m_settings.setValue(QStringLiteral("WindowGeometry/settingsSize"), size());
 }
 
 void SettingsDialog::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
+    restyle();   // Windows forgets the title bar's colours between two openings
+    if (m_find->isHidden()) m_scroll->setFocus();   // icons only: no frame around the first of them
     // The mic-test capture pipeline and (with a virtual background on) the camera
     // preview each open a hardware device — wasapi2src/mfvideosrc init blocks the
     // calling thread for ~100-200 ms. showEvent() runs BEFORE the dialog's first
@@ -1390,24 +1287,12 @@ void SettingsDialog::startDeferredDevices()
     QTimer::singleShot(0, this, [this]() {
         if (!isVisible()) return;                  // closed again before we ran
         QElapsedTimer t; t.start();
-        // Mirror the persisted state into the preview (re-shows Blur/Image if the
-        // user left it active). Only opens the camera when a background is on.
-        // NOTE: frame processing for the preview runs on the GStreamer
-        // streaming thread (BgPreviewSource::onNewSample), NOT here — so this
-        // must stay cheap. Split timing below so a residual UI-thread stall can
-        // be attributed to the preview-open vs the mic-test-open.
-        syncBgPreview();
-        const qint64 bgMs = t.elapsed();
-        // Start the live mic test on the currently-selected input device.
-        if (m_micTester)
-            m_micTester->start(m_deviceManager->selectedInputDeviceId());
-        const qint64 totalMs = t.elapsed();
+        // The camera and the microphone, when the open section is the one that shows them.
+        syncDevices();
         // Always log (one line per Settings-open, negligible) so the
         // Off-path revert can be positively confirmed as fast in the field,
         // not just inferred from the absence of a slow-path warning.
-        qInfo() << "SettingsDialog: deferred device open took" << totalMs
-                << "ms (syncBgPreview" << bgMs << "ms, micTest"
-                << (totalMs - bgMs) << "ms)";
+        qInfo() << "SettingsDialog: deferred device open took" << t.elapsed() << "ms";
     });
 }
 
@@ -1465,6 +1350,8 @@ void SettingsDialog::syncBgPreview()
     // clutter on the most common path.
     if (m_bgImageSection)
         m_bgImageSection->setVisible(enabled && type == QLatin1String("image"));
+    if (m_blurRow)
+        m_blurRow->setAvailable(enabled && type == QLatin1String("blur"));
 
     // Off mode (or feature disabled) — tear down the preview and show the
     // placeholder text. CRITICAL for a snappy dialog: do NOT construct the
@@ -1518,6 +1405,11 @@ void SettingsDialog::syncBgPreview()
     // is active we do NOT open the camera for the preview. The chosen background
     // still applies live to the call via backgroundSettingsChanged(); only this
     // settings-side preview pauses.
+    if (!m_cameraShown) {
+        if (m_bgPreviewSource)
+            m_bgPreviewSource->stop();   // another section is open
+        return;
+    }
     if (m_callActive) {
         if (m_bgPreviewSource)
             m_bgPreviewSource->stop();
@@ -1554,73 +1446,47 @@ void SettingsDialog::syncBgPreview()
     }
 }
 
-// ============================================================
-// Tab 2: Notifications
-// ============================================================
-
-QWidget *SettingsDialog::buildNotificationsTab()
+void SettingsDialog::buildNotifications()
 {
-    auto *page = new QWidget;
-    auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(24, 22, 24, 22);
-    layout->setSpacing(kRowGap);
+    Section *notif = page(Page::Notifications);
 
-    layout->addWidget(makeSectionHeader("Notifications"));
-
-    m_notifEnabled = new QCheckBox;
+    m_notifEnabled = new Switch;
     connect(m_notifEnabled, &QCheckBox::toggled, this, [this](bool checked) {
         m_notifications->setNotificationsEnabled(checked);  // also persists (its only writer)
     });
-    layout->addWidget(makeSettingRow(
-        tr("Desktop notifications"),
-        tr("Show a notification when a new message arrives."),
-        m_notifEnabled));
+    notif->add(tr("Desktop notifications"), tr("A pop-up when a new message arrives. To silence one chat, right-click it in the list."), m_notifEnabled, tr("popup toast mute"));
 
     // Off by default: a chat set to Never (right-click it > Notifications) adds nothing
     // to the unread numbers -- its own badge, a folder's total, the tray and taskbar
     // count. Switch it on to keep counting them. The model recounts at once.
-    m_countMuted = new QCheckBox;
+    m_countMuted = new Switch;
     connect(m_countMuted, &QCheckBox::toggled, this, [this](bool checked) {
         m_notifications->setCountMutedChats(checked);  // also persists (its only writer)
     });
-    layout->addWidget(makeSettingRow(
-        tr("Count muted chats and topics"),
-        tr("Show the unread number of a chat or a topic you muted. Off, a muted chat "
-           "adds nothing to its own badge, folders, or the tray and taskbar, and a "
-           "silenced topic shows no number on its tab."),
-        m_countMuted));
+    
 
-    // Style — radios stacked in the row's control column.
-    m_stylePopup = new QRadioButton(tr("In-app popup"));
-    m_styleWindows = new QRadioButton(tr("Windows toast"));
-    auto *styleGroup = new QButtonGroup(this);
-    styleGroup->addButton(m_stylePopup, 0);
-    styleGroup->addButton(m_styleWindows, 1);
-    auto *styleCtl = new QWidget;
-    {
-        auto *v = new QVBoxLayout(styleCtl);
-        v->setContentsMargins(0, 0, 0, 0);
-        v->setSpacing(6);
-        v->addWidget(m_stylePopup);
-        v->addWidget(m_styleWindows);
-    }
-    connect(styleGroup, &QButtonGroup::idClicked, this, [this](int id) {
-        QString style = (id == 0) ? "popup" : "windows";
+    m_styleCombo = new Combo;
+    m_styleCombo->addItem(tr("TalQ's own pop-ups"), QStringLiteral("popup"));
+    m_styleCombo->addItem(tr("Windows notifications"), QStringLiteral("windows"));
+    connect(m_styleCombo, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        const QString style = m_styleCombo->currentData().toString();
         m_notifications->setNotifStyle(style);
         m_settings.beginGroup("Notifications");
         m_settings.setValue("style", style);
         m_settings.endGroup();
     });
-    layout->addWidget(makeSettingRow(tr("Style"), QString(), styleCtl));
+    notif->add(tr("Look of the pop-ups"), QString(), m_styleCombo, tr("style toast"));
+    notif->add(tr("Count muted chats and topics"),
+               tr("Adds their unread messages to every number. Off, a muted chat shows none and a muted topic a grey one."),
+               m_countMuted, tr("unread badge"));
 
-    layout->addSpacing(kGroupGap - kRowGap);
-    layout->addWidget(makeSectionHeader("Sounds"));
+    notif->heading(tr("Sounds"));
 
     // The Direct sound (the message sound that existed before #187) — one combo
     // for None / System default / each bundled tone. Roster comes from
     // NotificationManager::bundledTones() so the Settings list and the tray
     // submenu can never drift apart. Picking a real tone auditions it once.
-    m_soundCombo = new QComboBox;
+    m_soundCombo = new Combo;
     m_soundCombo->addItem(tr("None"),           QStringLiteral("none"));
     m_soundCombo->addItem(tr("System default"), QStringLiteral("system"));
     for (const auto &t : NotificationManager::bundledTones())
@@ -1635,14 +1501,11 @@ QWidget *SettingsDialog::buildNotificationsTab()
         if (id != "none" && id != "system")
             m_notifications->playCurrentSound();  // audition
     });
-    layout->addWidget(makeSettingRow(
-        tr("Direct messages and mentions"),
-        tr("One-to-one chats and mentions."),
-        m_soundCombo));
+    notif->add(tr("Direct messages and mentions"), QString(), m_soundCombo, tr("sound tone"));
 
     // The Group sound (#187). Its first item is what an unset sound means, so nothing changes for
     // anyone until they pick here. The combo is its only writer.
-    m_groupSoundCombo = new QComboBox;
+    m_groupSoundCombo = new Combo;
     m_groupSoundCombo->addItem(tr("Same as direct messages"),
                                QString::fromLatin1(talq::chatsound::kGroupSoundSame));
     m_groupSoundCombo->addItem(tr("None"),           QStringLiteral("none"));
@@ -1655,14 +1518,11 @@ QWidget *SettingsDialog::buildNotificationsTab()
         m_notifications->setGroupSoundId(id);
         m_notifications->playSound(id);   // audition: a tone only, quiet for the rest
     });
-    layout->addWidget(makeSettingRow(
-        tr("Group messages"),
-        tr("Other group messages."),
-        m_groupSoundCombo));
+    notif->add(tr("Group messages"), QString(), m_groupSoundCombo, tr("sound tone"));
 
     // Incoming-call ringtone — loops while a call is ringing. Roster from
     // CallManager::ringtones(); picking a tone auditions it once.
-    m_ringtoneCombo = new QComboBox;
+    m_ringtoneCombo = new Combo;
     for (const auto &r : CallManager::ringtones())
         m_ringtoneCombo->addItem(r.second, r.first);
     connect(m_ringtoneCombo, QOverload<int>::of(&QComboBox::activated),
@@ -1675,15 +1535,12 @@ QWidget *SettingsDialog::buildNotificationsTab()
         if (id != "none")
             CallManager::auditionRingtone(id);  // brief one-shot preview
     });
-    layout->addWidget(makeSettingRow(
-        tr("Call ringtone"),
-        tr("Plays when someone calls you."),
-        m_ringtoneCombo));
+    notif->add(tr("Call ringtone"), tr("When someone calls you."), m_ringtoneCombo, tr("sound ring"));
 
     // Outgoing-call (calling…) tone — separate from the incoming ringtone, since
     // some of the bundled tones suit the calling side better. "Ringback tone"
     // (default) is the classic brrr-brrr; the rest mirror the ringtone roster.
-    m_outgoingRingtoneCombo = new QComboBox;
+    m_outgoingRingtoneCombo = new Combo;
     m_outgoingRingtoneCombo->addItem(tr("Ringback tone"), QStringLiteral("ringback"));
     for (const auto &r : CallManager::ringtones())
         m_outgoingRingtoneCombo->addItem(r.second, r.first);
@@ -1696,44 +1553,16 @@ QWidget *SettingsDialog::buildNotificationsTab()
         if (id != "none")
             CallManager::auditionRingtone(id);  // brief one-shot preview
     });
-    layout->addWidget(makeSettingRow(
-        tr("Outgoing call sound"),
-        tr("Plays while you're calling someone."),
-        m_outgoingRingtoneCombo));
+    notif->add(tr("Outgoing call sound"), tr("While you are calling someone."), m_outgoingRingtoneCombo, tr("ringback tone"));
 
-    layout->addSpacing(kGroupGap - kRowGap);
-
-    // Calm callout (AppStyle role="hint" — full tint, no side-stripe).
-    auto *hintFrame = new QFrame;
-    hintFrame->setProperty("role", "hint");
-    auto *hintLayout = new QVBoxLayout(hintFrame);
-    hintLayout->setContentsMargins(14, 12, 12, 12);
-    auto *hintLabel = new QLabel(
-        tr("To mute individual conversations, right-click them in the sidebar."));
-    hintLabel->setWordWrap(true);
-    hintLabel->setProperty("role", "secondary");
-    { QFont f = hintLabel->font(); f.setPixelSize(11); hintLabel->setFont(f); }
-    hintLayout->addWidget(hintLabel);
-    layout->addWidget(hintFrame);
-
-    layout->addStretch();
-    return page;
 }
 
-// ============================================================
-// Tab 3: General
-// ============================================================
-
-QWidget *SettingsDialog::buildGeneralTab()
+void SettingsDialog::buildAppearance()
 {
-    auto *page = new QWidget;
-    auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(24, 22, 24, 22);
-    layout->setSpacing(kRowGap);
+    Section *look = page(Page::Appearance);
 
-    layout->addWidget(makeSectionHeader("Appearance"));
-
-    m_themeCombo = new QComboBox();
+    m_themeCombo = new QComboBox(this);
+    m_themeCombo->hide();   // the cards stand in for it
     const PainterTheme::Theme kThemes[] = {
         PainterTheme::Theme::Ember, PainterTheme::Theme::Warm,
         PainterTheme::Theme::Vivid, PainterTheme::Theme::Paper
@@ -1762,15 +1591,14 @@ QWidget *SettingsDialog::buildGeneralTab()
             }
         }
     });
-    layout->addWidget(makeSettingRow(
-        tr("Theme"),
-        tr("Or cycle with Ctrl+D or the sidebar swatch."),
-        m_themeCombo));
+    m_themeCards = new ThemeCards(m_themeCombo);
+    look->add(tr("Theme"), tr("Ctrl+D switches to the next one."), nullptr, tr("dark light colours Ember Warm Vivid Paper"))
+        ->below(m_themeCards);
 
     // Interface size: the whole window, its text, icons and cards together,
     // applied at once (talq::zoom). Ctrl+= and Ctrl+- move through the same steps.
     {
-        m_interfaceScaleCombo = new QComboBox();
+        m_interfaceScaleCombo = new Combo();
         for (double z : talq::zoom::kSteps)
             m_interfaceScaleCombo->addItem(QStringLiteral("%1 %").arg(qRound(z * 100)), z);
         m_interfaceScaleCombo->setCurrentIndex(talq::zoom::nearestStep(talq::zoom::stored()));
@@ -1779,15 +1607,12 @@ QWidget *SettingsDialog::buildGeneralTab()
             talq::zoom::store(z);
             emit interfaceScaleChanged(z);
         });
-        layout->addWidget(makeSettingRow(
-            tr("Interface size"),
-            tr("The whole window: text, icons and cards. Or Ctrl+= and Ctrl+-, and Ctrl+0 for 100 %."),
-            m_interfaceScaleCombo));
+        look->add(tr("Interface size"), tr("Text, icons and cards together. Ctrl+= and Ctrl+-, and Ctrl+0 for 100 %."), m_interfaceScaleCombo, tr("zoom font larger smaller"));
     }
 
     // Chat background: the faint pattern behind the messages. Saved here and
     // announced; MainWindow hands it to the chat view.
-    m_chatPatternCombo = new QComboBox();
+    m_chatPatternCombo = new Combo();
     m_chatPatternCombo->setIconSize(QSize(42, 30));
     {
         const PainterTheme th = activeTheme();
@@ -1807,59 +1632,61 @@ QWidget *SettingsDialog::buildGeneralTab()
         m_settings.setValue(ChatPattern::settingsKey(), id);
         emit chatPatternChanged(id);
     });
-    layout->addWidget(makeSettingRow(
-        tr("Chat background"),
-        tr("A faint pattern behind the messages in a conversation."),
-        m_chatPatternCombo));
+    look->add(tr("Chat background"), tr("A faint pattern behind the messages."), m_chatPatternCombo, tr("wallpaper pattern"));
 
-    m_chatListCombo = new QComboBox;
-    m_chatListCombo->addItem(tr("Names and last messages"), false);
-    m_chatListCombo->addItem(tr("Icons and counters only"), true);
+    m_chatListCombo = new Combo;
+    using talq::topicview::ListMode;
+    m_chatListCombo->addItem(tr("Names and last messages"), talq::topicview::id(ListMode::Full));
+    m_chatListCombo->addItem(tr("Icons when topics are open"), talq::topicview::id(ListMode::WithTopics));
+    m_chatListCombo->addItem(tr("Icons and counters only"), talq::topicview::id(ListMode::Icons));
     connect(m_chatListCombo, &QComboBox::currentIndexChanged, this, [this](int) {
-        const bool on = m_chatListCombo->currentData().toBool();
-        emit chatListIconsOnlyChanged(on);   // the window stores it: it has its own button and Ctrl+Shift+L
+        m_settings.setValue(talq::topicview::listModeKey(), m_chatListCombo->currentData().toString());
+        emit chatListModeChanged();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Chat list"), tr("Ctrl+Shift+L switches it too."), m_chatListCombo));
+    look->add(tr("Chat list"), tr("Icons leave more room for the messages. Ctrl+Shift+L switches by hand."), m_chatListCombo, tr("sidebar narrow"));
 
-    m_topicViewCombo = new QComboBox;
+    m_topicViewCombo = new Combo;
+    m_topicViewCombo->addItem(tr("Beside the chat list"), talq::topicview::id(talq::topicview::View::Column));
     m_topicViewCombo->addItem(tr("In a bar above the messages"), talq::topicview::id(talq::topicview::View::Bar));
-    m_topicViewCombo->addItem(tr("In a column beside them"), talq::topicview::id(talq::topicview::View::Column));
     connect(m_topicViewCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         m_settings.setValue(talq::topicview::defaultKey(), m_topicViewCombo->currentData().toString());
         emit topicViewChanged();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Topics of a chat"),
-        tr("A chat can have its own choice: \"Keep open\" in its list of topics (Ctrl+T)."),
-        m_topicViewCombo));
+    look->add(tr("Topics of a chat"), tr("The pin above the topics changes it for one chat. In a narrow window they are always in the bar."), m_topicViewCombo, tr("threads"));
 
-    layout->addSpacing(kGroupGap - kRowGap);
-    layout->addWidget(makeSectionHeader("Startup"));
+    m_linkPreviews = new Switch;
+    connect(m_linkPreviews, &QCheckBox::toggled, this, [this](bool checked) {
+        m_settings.beginGroup("General");
+        m_settings.setValue("linkPreviews", checked);
+        m_settings.endGroup();
+        emit linkPreviewsChanged(checked);
+    });
+    look->add(tr("Link previews"), tr("A title and a picture under a link someone posts. Your own server fetches them, "
+              "so the site never sees your address."), m_linkPreviews, tr("url website"));
+}
 
-    m_autoStart = new QCheckBox;
+void SettingsDialog::buildStartClose()
+{
+    Section *start = page(Page::StartClose);
+
+    m_autoStart = new Switch;
     connect(m_autoStart, &QCheckBox::toggled, this, [this](bool checked) {
         m_appSettings->setAutoStart(checked);
         m_settings.beginGroup("General");
         m_settings.setValue("autoStart", checked);
         m_settings.endGroup();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Start with Windows"), QString(), m_autoStart));
+    start->add(tr("Start with Windows"), QString(), m_autoStart, tr("autostart startup boot"));
 
-    m_startMinimized = new QCheckBox;
+    m_startMinimized = new Switch;
     connect(m_startMinimized, &QCheckBox::toggled, this, [this](bool checked) {
         m_settings.beginGroup("General");
         m_settings.setValue("startMinimized", checked);
         m_settings.endGroup();
     });
-    layout->addWidget(makeSettingRow(
-        tr("Start minimized to tray"), QString(), m_startMinimized));
+    start->add(tr("Start minimized to the tray"), QString(), m_startMinimized, tr("hidden"));
 
-    layout->addSpacing(kGroupGap - kRowGap);
-    layout->addWidget(makeSectionHeader("Behavior"));
-
-    m_closeBehaviorCombo = new QComboBox;
+    m_closeBehaviorCombo = new Combo;
     {
         using CloseBehavior::Mode;
         const struct { Mode mode; QString label, tip; } choices[] = {
@@ -1883,42 +1710,29 @@ QWidget *SettingsDialog::buildGeneralTab()
         m_settings.endGroup();
         emit closeBehaviorChanged(CloseBehavior::fromStored(id));
     });
-    layout->addWidget(makeSettingRow(
-        tr("When closing the window"),
-        tr("What clicking X does. In the tray, TalQ keeps running and "
-           "notifying you."),
-        m_closeBehaviorCombo));
+    start->add(tr("When closing the window"), tr("What the X does. In the tray, TalQ keeps running and notifying you."), m_closeBehaviorCombo, tr("exit quit minimize tray"));
+}
 
-    m_linkPreviews = new QCheckBox;
-    connect(m_linkPreviews, &QCheckBox::toggled, this, [this](bool checked) {
-        m_settings.beginGroup("General");
-        m_settings.setValue("linkPreviews", checked);
-        m_settings.endGroup();
-        emit linkPreviewsChanged(checked);
-    });
-    layout->addWidget(makeSettingRow(
-        tr("Link previews"),
-        tr("Show a title, description and picture under a link someone posts. "
-           "Your Nextcloud server fetches the page, so the site never sees your "
-           "address. Turn off to see links as plain text."),
-        m_linkPreviews));
+
+void SettingsDialog::buildSync()
+{
+    Section *sync = page(Page::Sync);
 
     // Folder sync (spec D24). The row only REPORTS the switch: nothing here reads
     // or writes QSettings and the dialog has no pointer to the sync controller.
     // MainWindow pushes what to show through setFolderSyncUi() on every open and on
     // every state change, and answers folderSyncToggled / folderSyncNowRequested.
-    layout->addSpacing(kGroupGap - kRowGap);
-    layout->addWidget(makeSectionHeader(tr("Sync")));
 
     // The control has no text of its own (makeSettingRow() puts the name in a label
     // beside it), so the accessible name is set here or a screen reader would
     // announce an unnamed check box.
-    m_folderSync = new QCheckBox;
+    m_folderSync = new Switch;
     m_folderSync->setAccessibleName(tr("Keep my folders in sync"));
     connect(m_folderSync, &QCheckBox::toggled, this, &SettingsDialog::folderSyncToggled);
-    layout->addWidget(makeSettingRow(
-        tr("Keep my folders in sync"),
-        tr("Keep your folders the same on every computer you turn this on for, "
+    Row *folders = sync->add(tr("Keep my folders in sync"),
+        tr("The same folders on every device you turn this on for. They are kept in one small file in your own Nextcloud."),
+        m_folderSync, tr("synchronise"));
+    folders->details(tr("What exactly is saved?"), tr("Keep your folders the same on every computer you turn this on for, "
            "on this account: their names, order, which chats are in them (by "
            "room code; no chat names or messages) and whether they are open. "
            "They are saved in one small hidden file, .talq-folders.json, in "
@@ -1927,25 +1741,24 @@ QWidget *SettingsDialog::buildGeneralTab()
            "deletes it right away). While this is off, nothing leaves this computer. Turning it "
            "off stops syncing and leaves the file in place; after turning sync "
            "off on every computer, you can delete it in Files. A folder deleted "
-           "on one computer is deleted on the others."),
-        m_folderSync));
+           "on one computer is deleted on the others."));
 
     // Under the row, as separate widgets (makeSettingRow() has no slot for them).
     // Same look as the description above it: role "settingDesc" is the theme's
     // small secondary text, so no colour is set here.
     m_folderSyncStatus = new QLabel;
-    m_folderSyncStatus->setProperty("role", "settingDesc");
+    m_folderSyncStatus->setProperty("role", "rowDesc");
     m_folderSyncStatus->setWordWrap(true);
     // Plain text, always: the line is produced elsewhere (MainWindow, from the sync
     // controller's facts), so it is never given the chance to be read as markup.
     m_folderSyncStatus->setTextFormat(Qt::PlainText);
-    layout->addWidget(m_folderSyncStatus);
+    folders->below(m_folderSyncStatus);
 
     m_folderSyncNow = new QPushButton(tr("Sync now"));
     m_folderSyncNow->setProperty("variant", "default");
     m_folderSyncNow->setCursor(Qt::PointingHandCursor);
     connect(m_folderSyncNow, &QPushButton::clicked, this, &SettingsDialog::folderSyncNowRequested);
-    layout->addWidget(m_folderSyncNow, 0, Qt::AlignLeft);
+    folders->below(m_folderSyncNow, Qt::AlignLeft);
 
     // Until MainWindow pushes the real state: switch off and disabled, no status,
     // no button. Nothing can be turned on from a row nobody is listening to.
@@ -1953,54 +1766,33 @@ QWidget *SettingsDialog::buildGeneralTab()
 
     // Settings sync (#67), directly under the folder row and on the same terms: the row only REPORTS
     // the switch; MainWindow writes the key, drives the controller and pushes what to show.
-    m_settingsSync = new QCheckBox;
+    m_settingsSync = new Switch;
     m_settingsSync->setAccessibleName(tr("Keep my settings in sync"));
     connect(m_settingsSync, &QCheckBox::toggled, this, &SettingsDialog::settingsSyncToggled);
-    layout->addWidget(makeSettingRow(
-        tr("Keep my settings in sync"),
-        tr("Theme, chat background, list order and filter, message sound, ringtone and call background, "
-           "on all your devices."),
-        m_settingsSync));
+    Row *settings = sync->add(tr("Keep my settings in sync"),
+        tr("Theme, chat background, chat list, topics, sounds and call background, the same on all your devices."),
+        m_settingsSync, tr("synchronise"));
 
     m_settingsSyncStatus = new QLabel;
-    m_settingsSyncStatus->setProperty("role", "settingDesc");
+    m_settingsSyncStatus->setProperty("role", "rowDesc");
     m_settingsSyncStatus->setWordWrap(true);
     m_settingsSyncStatus->setTextFormat(Qt::PlainText);   // produced elsewhere: never read as markup
-    layout->addWidget(m_settingsSyncStatus);
+    settings->below(m_settingsSyncStatus);
 
     m_settingsSyncNow = new QPushButton(tr("Sync now"));
     m_settingsSyncNow->setProperty("variant", "default");
     m_settingsSyncNow->setCursor(Qt::PointingHandCursor);
     connect(m_settingsSyncNow, &QPushButton::clicked, this, &SettingsDialog::settingsSyncNowRequested);
-    layout->addWidget(m_settingsSyncNow, 0, Qt::AlignLeft);
+    settings->below(m_settingsSyncNow, Qt::AlignLeft);
 
     // Until MainWindow pushes the real state: off, disabled, no status, no button.
     setSettingsSyncUi(SettingsSyncUi{});
 
-    layout->addSpacing(kGroupGap - kRowGap);
-    layout->addWidget(makeSectionHeader("Diagnostics"));
+}
 
-    // Detailed debug logging. Always-on by default — a comms app dying
-    // mid-call without a log is the recurring "no evidence" failure. Users
-    // who want a smaller log can opt out here; effect on next launch (the
-    // flag is read once in main.cpp before Qt is up).
-    m_detailedLogging = new QCheckBox;
-    m_settings.beginGroup("Diagnostics");
-    m_detailedLogging->setChecked(m_settings.value("detailedLogging", true).toBool());
-    m_settings.endGroup();
-    connect(m_detailedLogging, &QCheckBox::toggled, this, [this](bool on) {
-        m_settings.beginGroup("Diagnostics");
-        m_settings.setValue("detailedLogging", on);
-        m_settings.endGroup();
-        // Live-apply for app qDebug. GST_DEBUG level is captured by GStreamer
-        // at gst_init time → only a restart flips the GST trace floor.
-        TalqLog::g_verbose = on;
-    });
-    layout->addWidget(makeSettingRow(
-        tr("Detailed debug logging"),
-        tr("Capture app diagnostics in talq_debug.log "
-           "(recommended — helps debug call issues). Disable for a smaller log."),
-        m_detailedLogging));
+void SettingsDialog::buildHelp()
+{
+    Section *help = page(Page::Help);
 
     // Log access — make it easy to send the log when reporting a call/video
     // issue, without hunting through AppData. "Save a copy…" writes the live
@@ -2054,11 +1846,7 @@ QWidget *SettingsDialog::buildGeneralTab()
         logRowLayout->addStretch();
         logRowLayout->addWidget(saveBtn);
         logRowLayout->addWidget(openBtn);
-        layout->addWidget(makeSettingRow(
-            tr("Diagnostic log"),
-            tr("Save a copy to send when reporting a call or video problem, "
-               "or open the folder it lives in."),
-            logRow));
+        help->add(tr("Log"), tr("To attach to a report about a call or anything else."), logRow, tr("debug diagnostic file"));
 
         // "Send debug log" (#193), under the log buttons: one status line beside it, empty
         // until there is something to say. Shown only by setDebugLogUi().
@@ -2067,7 +1855,7 @@ QWidget *SettingsDialog::buildGeneralTab()
         sendRowLayout->setContentsMargins(0, 0, 0, 0);
         sendRowLayout->setSpacing(8);
         m_debugLogStatus = new QLabel;
-        m_debugLogStatus->setProperty("role", "settingDesc");
+        m_debugLogStatus->setProperty("role", "rowDesc");
         m_debugLogStatus->setTextFormat(Qt::PlainText);   // produced elsewhere: never read as markup
         m_debugLogStatus->setWordWrap(true);
         m_debugLogStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -2080,7 +1868,7 @@ QWidget *SettingsDialog::buildGeneralTab()
             emit sendDebugLogRequested();
         });
         sendRowLayout->addWidget(m_debugLogSend);
-        layout->addWidget(m_debugLogRow);
+        m_debugLogHost = help->add(tr("Send the log"), tr("To the people who run TalQ for you."), m_debugLogRow, tr("debug report"));
         setDebugLogUi(DebugLogUi{});
     }
 
@@ -2089,7 +1877,7 @@ QWidget *SettingsDialog::buildGeneralTab()
     // This is what answers "what GPU / Windows build / plugins do they have?"
     // in one shot instead of a remote-debugging back-and-forth.
     {
-        auto *diagBtn = new QPushButton(tr("Collect diagnostics…"));
+        auto *diagBtn = new QPushButton(tr("Collect…"));
         diagBtn->setProperty("variant", "default");
         connect(diagBtn, &QPushButton::clicked, this, [this]() {
             QString text =
@@ -2144,84 +1932,114 @@ QWidget *SettingsDialog::buildGeneralTab()
         diagRowLayout->setContentsMargins(0, 0, 0, 0);
         diagRowLayout->addStretch();
         diagRowLayout->addWidget(diagBtn);
-        layout->addWidget(makeSettingRow(
-            tr("Debug info"),
-            tr("Collect your system info (OS, graphics, devices, plugins) and "
-               "recent log into one text file to share with the developers."),
-            diagRow));
+        help->add(tr("Computer details"), tr("System, graphics, devices, plugins and the newest log, in one text file for the developers."), diagRow, tr("diagnostics GPU"));
     }
 
-    layout->addStretch();
-    return page;
+    help->startMore();
+    // Detailed debug logging. Always-on by default — a comms app dying
+    // mid-call without a log is the recurring "no evidence" failure. Users
+    // who want a smaller log can opt out here; effect on next launch (the
+    // flag is read once in main.cpp before Qt is up).
+    m_detailedLogging = new Switch;
+    m_settings.beginGroup("Diagnostics");
+    m_detailedLogging->setChecked(m_settings.value("detailedLogging", true).toBool());
+    m_settings.endGroup();
+    connect(m_detailedLogging, &QCheckBox::toggled, this, [this](bool on) {
+        m_settings.beginGroup("Diagnostics");
+        m_settings.setValue("detailedLogging", on);
+        m_settings.endGroup();
+        // Live-apply for app qDebug. GST_DEBUG level is captured by GStreamer
+        // at gst_init time → only a restart flips the GST trace floor.
+        TalqLog::g_verbose = on;
+    });
+    help->add(tr("Detailed log"), tr("Writes more into the log. Best left on: it is what finds the cause of a problem."), m_detailedLogging, tr("debug diagnostics"));
+
+    // Verbose call diagnostics — gates the per-second [MEDIA]/[LEAK] heartbeats
+    // CallManager logs during a call (call-health trajectory + cross-thread
+    // frame-flow gauges) for tracking down freezes / memory growth in the
+    // field. OFF by default (they qInfo every second and force a disk sync).
+    // Write-only here; CallManager reads Debug/mediaDiagnostics at the start of
+    // each call (and the TALQ_MEDIA_DIAG env var overrides it on dev builds).
+    auto *diagCheck = new Switch;
+    diagCheck->setChecked(m_settings.value("Debug/mediaDiagnostics", false).toBool());
+    connect(diagCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_settings.setValue("Debug/mediaDiagnostics", checked);
+    });
+    help->add(tr("Detailed call log"), tr("Every second of a call, to find out why a picture froze. Off unless asked for, from the next call on."),
+              diagCheck, tr("verbose diagnostics"));
 }
 
-// ============================================================
-// Tab 4: Updates
-// ============================================================
-
-QWidget *SettingsDialog::buildUpdatesTab()
+void SettingsDialog::buildUpdates()
 {
-    auto *w = new QWidget(this);
-    auto *lay = new QVBoxLayout(w);
-    lay->setContentsMargins(24, 22, 24, 22);
-    lay->setSpacing(kRowGap);
+    Section *updates = page(Page::Updates);
 
-    lay->addWidget(makeSectionHeader("Updates"));
+    // Check and install now, instead of waiting for the next look. It does not wait for you to be
+    // idle, but never restarts during a call (MainWindow sees to that). The button is its own status
+    // line; MainWindow drives the result through setUpdateNowStatus().
+    m_updateNowBtn = new QPushButton(tr("Update now"));
+    m_updateNowBtn->setCursor(Qt::PointingHandCursor);
+    m_updateNowBtn->setProperty("variant", "default");
+    connect(m_updateNowBtn, &QPushButton::clicked, this, [this]() {
+        m_updateNowBtn->setEnabled(false);
+        m_updateNowBtn->setText(tr("Checking for updates…"));
+        emit updateNowRequested();
+    });
+    // Only looks: an update it finds is announced by the banner above the chats, and installed when you say.
+    auto *check = new QPushButton(tr("Check"));
+    check->setProperty("variant", "default");
+    check->setCursor(Qt::PointingHandCursor);
+    auto *checked = new QLabel;
+    checked->setProperty("role", "rowDesc");
+    checked->setWordWrap(true);
+    checked->hide();
+    connect(check, &QPushButton::clicked, this, [this, check, checked]() {
+        check->setEnabled(false);
+        checked->setText(tr("Checking…"));
+        checked->show();
+        emit checkForUpdatesRequested();
+        // UpdateChecker has no "finished" signal; the banner shows whatever it finds.
+        QTimer::singleShot(3500, this, [check, checked]() {
+            check->setEnabled(true);
+            checked->setText(tr("Checked just now. Without a banner above your chats, you have the newest version."));
+        });
+    });
+    auto *versionButtons = new QWidget;
+    auto *versionLayout = new QHBoxLayout(versionButtons);
+    versionLayout->setContentsMargins(0, 0, 0, 0);
+    versionLayout->setSpacing(8);
+    versionLayout->addWidget(check);
+    versionLayout->addWidget(m_updateNowBtn);
+    Row *version = updates->add(QStringLiteral("TalQ %1 \u201C%2\u201D").arg(QString::fromLatin1(talq::appVersion()),
+                                                                       QString::fromLatin1(talq::codename())),
+                                tr("\"Update now\" also installs what it finds. Build %1.").arg(QString::fromLatin1(talq::buildStamp())),
+                                versionButtons, tr("version check codename"));
+    version->below(checked);
+    const QString story = codenameBlurb(QString::fromLatin1(talq::codename()));
+    if (!story.isEmpty())
+        version->details(tr("About the name"), story);
 
-    m_updatesAutoCheck = new QCheckBox(w);
+    m_updatesAutoCheck = new Switch;
     m_updatesAutoCheck->setChecked(
         QSettings().value(QStringLiteral("updates/autoCheck"), true).toBool());
     connect(m_updatesAutoCheck, &QCheckBox::toggled, this, [](bool checked) {
         QSettings().setValue(QStringLiteral("updates/autoCheck"), checked);
     });
-    lay->addWidget(makeSettingRow(
-        tr("Automatic updates"),
-        tr("Check at startup and every 5 minutes. A banner appears when a "
-           "new version is ready."),
-        m_updatesAutoCheck));
-
-    // #116 — opt-in pre-release channel. Persist the flag and trigger a
-    // re-check (mirrors autoCheck's decoupling). UpdateChecker reads
-    // updates/betaChannel on its next check and falls back to stable when
-    // no beta build / manifest is available.
-    m_updatesBeta = new QCheckBox(w);
-    m_updatesBeta->setChecked(
-        QSettings().value(QStringLiteral("updates/betaChannel"), false).toBool());
-    connect(m_updatesBeta, &QCheckBox::toggled, this, [this](bool checked) {
-        QSettings().setValue(QStringLiteral("updates/betaChannel"), checked);
-        emit checkForUpdatesRequested();
-    });
-    lay->addWidget(makeSettingRow(
-        tr("Pre-release updates"),
-        tr("Get beta builds before general release. Falls back to stable "
-           "automatically if no beta is available."),
-        m_updatesBeta));
+    updates->add(tr("Automatic updates"), tr("Looks at the start and every 5 minutes. A banner says when a new version is ready."), m_updatesAutoCheck, tr("check"));
 
     // 0.40.2 —opt-in auto-install with an idle gate. Defaults: ON, 5 min
     // (matches the auto-away threshold). Hard gates checked at install
     // time: never auto-install during a call, with unsent composer text,
     // or mid-upload — those checks live in MainWindow.
-    m_updatesAutoInstall = new QCheckBox(w);
+    m_updatesAutoInstall = new Switch;
     m_updatesAutoInstall->setChecked(
         QSettings().value(QStringLiteral("updates/autoInstall"), true).toBool());
     connect(m_updatesAutoInstall, &QCheckBox::toggled, this, [](bool checked) {
         QSettings().setValue(QStringLiteral("updates/autoInstall"), checked);
     });
-    lay->addWidget(makeSettingRow(
-        tr("Install updates when I'm idle"),
-        tr("After a new version is downloaded, TalQ restarts itself when "
-           "you've been idle for a while. Cancelled if you touch the "
-           "keyboard or mouse, start a call, or have unsent text."),
-        m_updatesAutoInstall));
+    updates->add(tr("Install while I am away"), tr("TalQ restarts itself when nobody uses the computer: never in a call or with unsent text."), m_updatesAutoInstall, tr("idle restart"));
 
     {
-        auto *waitRow = new QWidget(w);
-        auto *waitLay = new QHBoxLayout(waitRow);
-        waitLay->setContentsMargins(0, 0, 0, 0);
-        waitLay->setSpacing(8);
-        auto *waitLbl = new QLabel(tr("Wait time before auto-install:"), waitRow);
-        waitLbl->setProperty("role", "secondary");
-        m_updatesIdleWait = new QComboBox(waitRow);
+        m_updatesIdleWait = new Combo;
         m_updatesIdleWait->addItem(tr("1 minute"),  1);
         m_updatesIdleWait->addItem(tr("5 minutes"), 5);
         m_updatesIdleWait->addItem(tr("15 minutes"), 15);
@@ -2235,218 +2053,68 @@ QWidget *SettingsDialog::buildUpdatesTab()
             QSettings().setValue(QStringLiteral("updates/autoInstallIdleMinutes"),
                                  m_updatesIdleWait->currentData().toInt());
         });
-        waitLay->addWidget(waitLbl);
-        waitLay->addWidget(m_updatesIdleWait);
-        waitLay->addStretch();
-        lay->addWidget(waitRow);
+        updates->add(tr("Away means"), tr("No key and no mouse for this long."), m_updatesIdleWait, tr("idle minutes wait"));
     }
 
-    // 0.52.14 — manual "Update now": check + install on demand instead of waiting
-    // for the periodic poll. Bypasses the idle wait, but the no-restart-during-a-
-    // call gate still applies (enforced in MainWindow). The button doubles as its
-    // own status line; MainWindow drives the result via setUpdateNowStatus().
-    {
-        auto *row = new QWidget(w);
-        auto *rl = new QHBoxLayout(row);
-        rl->setContentsMargins(0, 0, 0, 0);
-        rl->setSpacing(8);
-        m_updateNowBtn = new QPushButton(tr("Update now"), row);
-        m_updateNowBtn->setCursor(Qt::PointingHandCursor);
-        // Standalone secondary action -- exactly AppStyle.cpp's own
-        // variant="default" instruction ("Cancel / Done / Refresh / Edit"),
-        // but was shipping with no variant, so it fell through to the base
-        // QPushButton rule and read as plain text at rest.
-        m_updateNowBtn->setProperty("variant", "default");
-        connect(m_updateNowBtn, &QPushButton::clicked, this, [this]() {
-            m_updateNowBtn->setEnabled(false);
-            m_updateNowBtn->setText(tr("Checking for updates…"));
-            emit updateNowRequested();
-        });
-        rl->addWidget(m_updateNowBtn);
-        rl->addStretch();
-        lay->addWidget(row);
-    }
-
-    lay->addSpacing(kGroupGap - kRowGap);
-
-    auto *checkBtn = new QPushButton(tr("Check for updates now"), w);
-    checkBtn->setProperty("variant", "default");
-    auto *checkStatus = new QLabel(w);
-    checkStatus->setProperty("role", "secondary");
-    checkStatus->setWordWrap(true);   // long "Checked just now…" text was clipped
-    { QFont f = checkStatus->font(); f.setPixelSize(11); checkStatus->setFont(f); }
-    auto *btnRow = new QHBoxLayout;
-    btnRow->setContentsMargins(0, 0, 0, 0);
-    btnRow->setSpacing(12);
-    btnRow->addWidget(checkBtn);
-    btnRow->addWidget(checkStatus, 1);
-    lay->addLayout(btnRow);
-
-    connect(checkBtn, &QPushButton::clicked, this, [this, checkBtn, checkStatus]() {
-        checkBtn->setEnabled(false);
-        checkStatus->setText(tr("Checking…"));
+    // #116 — opt-in pre-release channel. Persist the flag and trigger a
+    // re-check (mirrors autoCheck's decoupling). UpdateChecker reads
+    // updates/betaChannel on its next check and falls back to stable when
+    // no beta build / manifest is available.
+    m_updatesBeta = new Switch;
+    m_updatesBeta->setChecked(
+        QSettings().value(QStringLiteral("updates/betaChannel"), false).toBool());
+    connect(m_updatesBeta, &QCheckBox::toggled, this, [this](bool checked) {
+        QSettings().setValue(QStringLiteral("updates/betaChannel"), checked);
         emit checkForUpdatesRequested();
-        // No checkFinished signal on UpdateChecker — re-enable + show a
-        // neutral status after a delay. If an update IS found, the banner
-        // mechanism shows it at the top of the chat regardless.
-        QTimer::singleShot(3500, this, [checkBtn, checkStatus]() {
-            checkBtn->setEnabled(true);
-            checkStatus->setText(tr("Checked just now. If no banner appeared, "
-                                    "you're on the latest version."));
-        });
     });
-
-    lay->addStretch();
-    return w;
+    updates->add(tr("Beta versions"), tr("New things earlier, now and then with a rough edge."), m_updatesBeta, tr("pre-release channel"));
 }
 
-// ============================================================
-// Tab 5: Account
-// ============================================================
-
-QWidget *SettingsDialog::buildAccountTab()
+void SettingsDialog::buildAccount()
 {
-    auto *page = new QWidget;
-    auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(24, 22, 24, 22);
-    layout->setSpacing(10);
+    Section *account = page(Page::Account);
 
-    // Profile
-    m_displayNameLabel = new QLabel;
-    QFont nameFont = m_displayNameLabel->font();
-    nameFont.setPixelSize(14);
-    nameFont.setWeight(QFont::Medium);
-    m_displayNameLabel->setFont(nameFont);
-    layout->addWidget(m_displayNameLabel);
+    auto *logout = new QPushButton(tr("Log out"));
+    logout->setProperty("variant", "danger");
+    connect(logout, &QPushButton::clicked, this, [this]() {
+        m_auth->logout();
+        accept();   // close the dialog
+    });
+    m_accountRow = account->add(tr("Signed in"), QString(), logout, tr("log out sign out user name"));
 
-    m_serverUrlLabel = new QLabel;
-    QFont urlFont = m_serverUrlLabel->font();
-    urlFont.setPixelSize(12);
-    m_serverUrlLabel->setFont(urlFont);
-    m_serverUrlLabel->setProperty("role", "secondary");
-    layout->addWidget(m_serverUrlLabel);
-
-    layout->addSpacing(4);
-    layout->addWidget(makeDivider());
-    layout->addSpacing(4);
-
-    // Server info
-    layout->addWidget(makeSectionHeader("SERVER"));
-
-    auto *serverFrame = new QFrame;
-    serverFrame->setProperty("role", "card");
-
-    auto *serverLayout = new QVBoxLayout(serverFrame);
-    serverLayout->setContentsMargins(8, 8, 8, 8);
-    auto *serverUrlDisplay = new QLabel;
-    serverUrlDisplay->setFont(urlFont);
-    serverUrlDisplay->setProperty("role", "secondary");
-    serverLayout->addWidget(serverUrlDisplay);
-    // A second, muted line under the server (#185): "Connected through <host>" while
-    // the app reaches the server through one of the organisation's other ways in.
-    // Hidden otherwise (refreshConnectedThrough); a switch itself makes no other sign.
+    m_serverRow = account->add(tr("Server"), QString(), nullptr, tr("address Nextcloud Talk version"));
+    // Under the server (#185): "via <host>" while the app reaches it through one of the organisation's
+    // other ways in. Hidden otherwise (refreshConnectedThrough); a switch itself makes no other sign.
     m_connectedThroughLabel = new QLabel;
-    QFont throughFont = urlFont;
-    throughFont.setPixelSize(11);
-    m_connectedThroughLabel->setFont(throughFont);
     m_connectedThroughLabel->setTextFormat(Qt::PlainText);
-    m_connectedThroughLabel->setProperty("role", "muted");
+    m_connectedThroughLabel->setProperty("role", "rowDesc");
     m_connectedThroughLabel->setVisible(false);
-    serverLayout->addWidget(m_connectedThroughLabel);
-    // Below it, one quiet line with a Use button per way in the organisation added that
-    // the user has not accepted yet (#185, refreshEntryOffers). Hidden when there is none.
+    m_serverRow->below(m_connectedThroughLabel);
+    // One quiet line with a Use button per way in the organisation added that the user has not accepted
+    // yet (#185, refreshEntryOffers). Hidden when there is none.
     m_entryOffers = new QWidget;
     auto *offersLayout = new QVBoxLayout(m_entryOffers);
     offersLayout->setContentsMargins(0, 4, 0, 0);
     offersLayout->setSpacing(4);
     m_entryOffers->setVisible(false);
-    serverLayout->addWidget(m_entryOffers);
+    m_serverRow->below(m_entryOffers);
     if (Organisation *org = Organisation::instance())
         connect(org, &Organisation::changed, this, &SettingsDialog::refreshEntryOffers);
-    layout->addWidget(serverFrame);
 
-    // Updated from refresh() via findChild("serverUrlDisplay")
-    serverUrlDisplay->setObjectName("serverUrlDisplay");
-
-    layout->addSpacing(4);
-    layout->addWidget(makeSectionHeader("NEXTCLOUD"));
-
-    auto *infoRow = new QHBoxLayout;
-    infoRow->setSpacing(20);
-    m_ncVersionLabel = new QLabel;
-    QFont infoFont = m_ncVersionLabel->font();
-    infoFont.setPixelSize(11);
-    m_ncVersionLabel->setFont(infoFont);
-    m_ncVersionLabel->setProperty("role", "secondary");
-    m_talkVersionLabel = new QLabel;
-    m_talkVersionLabel->setFont(infoFont);
-    m_talkVersionLabel->setProperty("role", "secondary");
-    infoRow->addWidget(m_ncVersionLabel);
-    infoRow->addWidget(m_talkVersionLabel);
-    infoRow->addStretch();
-    layout->addLayout(infoRow);
-
-    layout->addStretch();
-
-    // Bottom: divider + version + logout
-    layout->addWidget(makeDivider());
-    auto *bottomRow = new QHBoxLayout;
-    m_talqVersionLabel = new QLabel;
-    m_talqVersionLabel->setFont(infoFont);
-    m_talqVersionLabel->setProperty("role", "secondary");
-    bottomRow->addWidget(m_talqVersionLabel);
-
-    // "TalQ for your phone…": the about line's one link out, next to the version and
-    // away from Log out. Not shown when this build has no phone-app link.
+    // Not shown when this build has no phone-app link.
     if (!PhoneAppDialog::link().isEmpty()) {
-        auto *phoneBtn = new QPushButton(tr("TalQ for your phone…"));
-        phoneBtn->setProperty("variant", "ghost");
-        phoneBtn->setCursor(Qt::PointingHandCursor);
-        phoneBtn->setToolTip(tr("Install TalQ on your Android phone by scanning a code"));
-        connect(phoneBtn, &QPushButton::clicked, this, [this]() {
+        auto *phone = new QPushButton(tr("Show the code"));
+        phone->setProperty("variant", "default");
+        phone->setCursor(Qt::PointingHandCursor);
+        connect(phone, &QPushButton::clicked, this, [this]() {
             // Parented to Settings, which runs modal: a dialog parented to the main
             // window would open behind it, blocked.
             PhoneAppDialog dlg(this);
             dlg.exec();
         });
-        bottomRow->addSpacing(PainterTheme::spacingNormal);
-        bottomRow->addWidget(phoneBtn);
+        account->add(tr("TalQ for your phone"), tr("Scan a code with your Android phone to install it."), phone,
+                     tr("Android mobile Play QR"));
     }
-    bottomRow->addStretch();
-
-    auto *logoutBtn = new QPushButton(tr("Log out"));
-    logoutBtn->setProperty("variant", "danger");
-    connect(logoutBtn, &QPushButton::clicked, this, [this]() {
-        m_auth->logout();
-        accept(); // close the dialog
-    });
-    bottomRow->addWidget(logoutBtn);
-    layout->addLayout(bottomRow);
-
-    // Release codename credit. 0.39.x betas carry "Aprilsko Vastanie"
-    // (Aprilsko vastanie / Априлско въстание — the April Uprising of
-    // 1876), marking the 150th anniversary in 2026 of the revolt that
-    // led to Bulgaria's liberation. Shown only when a codename is set
-    // for the release (TALQ_VERSION_NAME baked in by CMake).
-    const QString verName = QString::fromLatin1(talq::codename());
-    if (!verName.isEmpty()) {
-        layout->addSpacing(6);
-        // Blurb chosen PER codename so it always matches TALQ_VERSION_NAME.
-        // A previous version special-cased only "Deep Thought" and lumped
-        // every other codename into the April-Uprising blurb, which then
-        // mis-described the Hitchhiker's-Guide names (Magrathea,
-        // Slartibartfast) and the Bulgarian-holiday names (Botev = Heroes'
-        // Day, Margaritka = Children's Day). Unknown/future codenames now
-        // fall back to a neutral label rather than a wrong story.
-        const QString creditText = codenameBlurb(verName);
-        auto *credit = new QLabel(creditText);
-        credit->setFont(infoFont);
-        credit->setProperty("role", "secondary");
-        credit->setWordWrap(true);
-        layout->addWidget(credit);
-    }
-
-    return page;
 }
 
 // ============================================================
@@ -2542,12 +2210,10 @@ void SettingsDialog::loadNotificationSettings()
     m_countMuted->setChecked(m_notifications->countMutedChats());
     m_countMuted->blockSignals(false);
 
-    m_stylePopup->blockSignals(true);
-    m_styleWindows->blockSignals(true);
-    if (style == "windows") m_styleWindows->setChecked(true);
-    else m_stylePopup->setChecked(true);
-    m_stylePopup->blockSignals(false);
-    m_styleWindows->blockSignals(false);
+    {
+        const QSignalBlocker quiet(m_styleCombo);
+        m_styleCombo->setCurrentIndex(qMax(0, m_styleCombo->findData(style)));
+    }
 
     m_soundCombo->blockSignals(true);
     int idx = m_soundCombo->findData(soundId);
@@ -2619,13 +2285,15 @@ void SettingsDialog::loadGeneralSettings()
         m_themeCombo->blockSignals(true);
         m_themeCombo->setCurrentIndex(idx < 0 ? 2 : idx);
         m_themeCombo->blockSignals(false);
+        if (m_themeCards) m_themeCards->update();
     }
 
     if (m_chatListCombo && m_topicViewCombo) {
         const QSignalBlocker quietList(m_chatListCombo), quietTopics(m_topicViewCombo);
-        m_chatListCombo->setCurrentIndex(m_settings.value(talq::topicview::railKey(), false).toBool() ? 1 : 0);
-        m_topicViewCombo->setCurrentIndex(
-            talq::topicview::defaultView(m_settings) == talq::topicview::View::Column ? 1 : 0);
+        m_chatListCombo->setCurrentIndex(qMax(0, m_chatListCombo->findData(
+            talq::topicview::id(talq::topicview::listMode(m_settings)))));
+        m_topicViewCombo->setCurrentIndex(qMax(0, m_topicViewCombo->findData(
+            talq::topicview::id(talq::topicview::defaultView(m_settings)))));
     }
 
     if (m_chatPatternCombo) {
@@ -2691,9 +2359,9 @@ void SettingsDialog::setSettingsSyncUi(const SettingsSyncUi &ui)
 
 void SettingsDialog::setDebugLogUi(const DebugLogUi &ui)
 {
-    if (!m_debugLogRow || !m_debugLogSend || !m_debugLogStatus)
+    if (!m_debugLogHost || !m_debugLogSend || !m_debugLogStatus)
         return;
-    m_debugLogRow->setVisible(ui.visible);
+    m_debugLogHost->setAvailable(ui.visible);
     m_debugLogSend->setEnabled(ui.visible && !ui.busy);
     m_debugLogStatus->setText(ui.status);
     // The label cannot take focus; the button carries the same words for a screen reader.
@@ -2741,6 +2409,8 @@ void SettingsDialog::reloadBackgroundControls()
     }
     if (m_bgImageSection)
         m_bgImageSection->setVisible(enabled && type == QLatin1String("image"));
+    if (m_blurRow)
+        m_blurRow->setAvailable(enabled && type == QLatin1String("blur"));
     if (m_bgPreviewSource && m_bgPreviewSource->isRunning())
         syncBgPreview();   // retargets the running preview, or stops it for Off
 }
@@ -2839,16 +2509,11 @@ void SettingsDialog::refreshCtiStatusLabel()
     m_ctiStatus->setStyleSheet(QStringLiteral("color: %1;").arg(th.textSecondary.name()));
 }
 
-QWidget *SettingsDialog::buildPhoneTab()
+void SettingsDialog::buildPhone()
 {
-    auto *w = new QWidget(this);
-    auto *lay = new QVBoxLayout(w);
-    lay->setContentsMargins(24, 22, 24, 22);
-    lay->setSpacing(kRowGap);
+    Section *phone = page(Page::Phone);
 
-    lay->addWidget(makeSectionHeader("Incoming calls"));
-
-    m_ctiEnabled = new QCheckBox(w);
+    m_ctiEnabled = new Switch;
     m_ctiEnabled->setChecked(CtiService::enabledSetting());
     connect(m_ctiEnabled, &QCheckBox::toggled, this, [this](bool checked) {
         CtiService::setEnabledSetting(checked);
@@ -2857,40 +2522,10 @@ QWidget *SettingsDialog::buildPhoneTab()
             else         m_cti->stop();
         }
     });
-    lay->addWidget(makeSettingRow(
-        tr("Show who is calling"),
-        tr("When your desk phone rings, a card appears with the caller's "
-           "details and a link to open them."),
-        m_ctiEnabled));
+    phone->add(tr("Show who is calling"), tr("A card with the caller's details when your desk phone rings."), m_ctiEnabled, tr("caller card PBX extension"));
 
-    m_ctiServerUrl = new QLineEdit(w);
-    m_ctiServerUrl->setPlaceholderText(QStringLiteral("wss://pbx.example.com:8790"));
-    // The EFFECTIVE value, so an organisation's install shows its own address already
-    // filled in rather than an empty box the user is expected to guess at.
-    m_ctiServerUrl->setText(CtiService::serverUrl().toString());
-    m_ctiServerUrl->setMinimumWidth(260);
-    connect(m_ctiServerUrl, &QLineEdit::editingFinished, this, [this]() {
-        CtiService::setServerUrl(QUrl(m_ctiServerUrl->text().trimmed()));
-        if (m_cti) m_cti->start();
-    });
-    lay->addWidget(makeSettingRow(
-        tr("Call service address"),
-        tr("Supplied by whoever runs your phone system."),
-        m_ctiServerUrl));
-
-    m_ctiErpUrl = new QLineEdit(w);
-    m_ctiErpUrl->setPlaceholderText(QStringLiteral("https://erp.example.com"));
-    m_ctiErpUrl->setText(CtiService::erpBaseUrl().toString());
-    m_ctiErpUrl->setMinimumWidth(260);
-    connect(m_ctiErpUrl, &QLineEdit::editingFinished, this, [this]() {
-        CtiService::setErpBaseUrl(QUrl(m_ctiErpUrl->text().trimmed()));
-    });
-    lay->addWidget(makeSettingRow(
-        tr("Customer system address"),
-        tr("Where caller details are looked up."),
-        m_ctiErpUrl));
-
-    m_ctiPairBtn = new QPushButton(tr("Pair this device"), w);
+    m_ctiPairBtn = new QPushButton(tr("Pair"));
+    m_ctiPairBtn->setProperty("variant", "default");
     connect(m_ctiPairBtn, &QPushButton::clicked, this, [this]() {
         if (!m_cti) return;
         // Save whatever is typed first: pairing needs the customer-system
@@ -2904,18 +2539,14 @@ QWidget *SettingsDialog::buildPhoneTab()
         if (m_ctiStatus) m_ctiStatus->setText(tr("Starting…"));
         m_cti->beginPairing();
     });
-    lay->addWidget(makeSettingRow(
-        tr("Authorise this computer"),
-        tr("Opens your browser, where you are already signed in, and asks you "
-           "to approve. Your password is never typed here."),
-        m_ctiPairBtn));
+    
 
     // Unpairing had no control at all: CtiService::clearToken() existed and
     // nothing ever called it, so a device could be paired but never un-paired
     // without editing the registry. It matters for a shared or reassigned
     // desk, where the token belongs to whoever approved it.
-    m_ctiUnpairBtn = new QPushButton(tr("Unpair this device"), w);
-    m_ctiUnpairBtn->setVisible(!CtiService::token().isEmpty());
+    m_ctiUnpairBtn = new QPushButton(tr("Unpair"));
+    m_ctiUnpairBtn->setProperty("variant", "default");
     connect(m_ctiUnpairBtn, &QPushButton::clicked, this, [this]() {
         if (QMessageBox::question(
                 this, tr("Unpair this device"),
@@ -2927,25 +2558,43 @@ QWidget *SettingsDialog::buildPhoneTab()
         if (m_ctiUnpairBtn) m_ctiUnpairBtn->setVisible(false);
         refreshCtiStatusLabel();
     });
-    lay->addWidget(makeSettingRow(
-        tr("Forget this pairing"),
-        // Says what re-pairing can and cannot change, because the natural
-        // assumption -- that pairing chooses the extension -- is wrong, and
-        // acting on it wastes real time. The extension follows the ACCOUNT.
-        tr("Removes the key stored on this computer. Your extension comes from "
-           "your account, not from this device, so pair again as a different "
-           "person to watch a different phone."),
-        m_ctiUnpairBtn));
+    auto *buttons = new QWidget;
+    auto *buttonsLayout = new QHBoxLayout(buttons);
+    buttonsLayout->setContentsMargins(0, 0, 0, 0);
+    buttonsLayout->setSpacing(8);
+    buttonsLayout->addWidget(m_ctiUnpairBtn);
+    buttonsLayout->addWidget(m_ctiPairBtn);
+    Row *pairing = phone->add(tr("This computer"),
+        tr("Pairing opens your browser and asks you to approve. Your extension comes from your account, not from this "
+           "computer."), buttons, tr("pair unpair authorise device"));
 
-    m_ctiStatus = new QLabel(w);
+    m_ctiStatus = new QLabel;
     m_ctiStatus->setWordWrap(true);
     // Filled in by refreshCtiStatusLabel(), which is also called again from
     // setCtiService() once the live service exists -- see the note there.
     refreshCtiStatusLabel();
-    lay->addWidget(m_ctiStatus);
+    pairing->below(m_ctiStatus);
 
-    lay->addStretch(1);
-    return w;
+    phone->startMore();
+    m_ctiServerUrl = new QLineEdit;
+    m_ctiServerUrl->setPlaceholderText(QStringLiteral("wss://pbx.example.com:8790"));
+    // The EFFECTIVE value, so an organisation's install shows its own address already
+    // filled in rather than an empty box the user is expected to guess at.
+    m_ctiServerUrl->setText(CtiService::serverUrl().toString());
+    connect(m_ctiServerUrl, &QLineEdit::editingFinished, this, [this]() {
+        CtiService::setServerUrl(QUrl(m_ctiServerUrl->text().trimmed()));
+        if (m_cti) m_cti->start();
+    });
+    phone->add(tr("Call service address"), tr("Given by whoever runs your phone system."), m_ctiServerUrl, tr("PBX server"));
+
+    m_ctiErpUrl = new QLineEdit;
+    m_ctiErpUrl->setPlaceholderText(QStringLiteral("https://erp.example.com"));
+    m_ctiErpUrl->setText(CtiService::erpBaseUrl().toString());
+    connect(m_ctiErpUrl, &QLineEdit::editingFinished, this, [this]() {
+        CtiService::setErpBaseUrl(QUrl(m_ctiErpUrl->text().trimmed()));
+    });
+    phone->add(tr("Customer system address"), tr("Where the caller's details come from."), m_ctiErpUrl, tr("ERP CRM"));
+
 }
 
 void SettingsDialog::showInterfaceScale(double scale)

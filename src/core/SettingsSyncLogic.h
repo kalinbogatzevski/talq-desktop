@@ -7,9 +7,9 @@
 // Spec: docs/superpowers/specs/2026-12-07-settings-sync-design.md (the interop contract with TalQ
 // for Android: the file and the merge must come out the same in both apps, byte for byte).
 //
-// WHAT IS SYNCED. Eight settings ("The keys"): theme, chat_background, list_sort, list_filter,
-// message_sound, ringtone, count_muted and (since #225) call_background, the call background in
-// calls. One hidden file in the user's OWN Nextcloud Files,
+// WHAT IS SYNCED. Ten settings ("The keys"): theme, chat_background, list_sort, list_filter,
+// message_sound, ringtone, count_muted, (since #225) call_background, the call background in
+// calls, and (since 1.11.1) chat_list and topic_view. One hidden file in the user's OWN Nextcloud Files,
 // /.talq-settings.json, next to the folders file and independent of it.
 //
 // THE MODEL. Each key is a scalar with its value, the wall-clock time of the change ("t", ms since
@@ -136,15 +136,16 @@ using LocalMap = QMap<QString, SettingValue>;     // key -> native wire value; a
 inline const QStringList &knownKeys()
 {
     static const QStringList keys{
-        QStringLiteral("call_background"), QStringLiteral("chat_background"), QStringLiteral("count_muted"),
-        QStringLiteral("list_filter"),     QStringLiteral("list_sort"),       QStringLiteral("message_sound"),
-        QStringLiteral("ringtone"),        QStringLiteral("theme")};
+        QStringLiteral("call_background"), QStringLiteral("chat_background"), QStringLiteral("chat_list"),
+        QStringLiteral("count_muted"),     QStringLiteral("list_filter"),     QStringLiteral("list_sort"),
+        QStringLiteral("message_sound"),   QStringLiteral("ringtone"),        QStringLiteral("theme"),
+        QStringLiteral("topic_view")};
     return keys;
 }
 
 inline bool isKnownKey(const QString &key) { return knownKeys().contains(key); }
 
-// count_muted is the one boolean key; the other seven are token strings.
+// count_muted is the one boolean key; the others are token strings.
 inline bool isBoolKey(const QString &key) { return key == QLatin1String("count_muted"); }
 
 // The wire vocabulary of a known token key (empty for count_muted and unknown keys). Desktop's
@@ -157,6 +158,13 @@ inline QStringList vocabulary(const QString &key)
     if (key == QLatin1String("chat_background"))
         return {QStringLiteral("festive"), QStringLiteral("doodles"), QStringLiteral("nature"),
                 QStringLiteral("shapes"), QStringLiteral("plain")};
+    // The chat list whole, as icons and counters, or icons only beside open topics; the topics of a chat in a bar or in a column
+    // (core/TopicView.h; a chat's own choice is not synced). On a phone "icons" has no meaning: it
+    // keeps the value for the others, as with any value it cannot show.
+    if (key == QLatin1String("chat_list"))
+        return {QStringLiteral("full"), QStringLiteral("topics"), QStringLiteral("icons")};
+    if (key == QLatin1String("topic_view"))
+        return {QStringLiteral("bar"), QStringLiteral("column")};
     if (key == QLatin1String("list_sort"))
         return {QStringLiteral("recent"), QStringLiteral("unread"), QStringLiteral("name")};
     if (key == QLatin1String("list_filter"))
@@ -180,7 +188,7 @@ inline QStringList vocabulary(const QString &key)
 }
 
 // The keys this app has a setting for (it never writes a key it has none for, S6). Desktop owns
-// all eight.
+// all of them.
 inline QStringList desktopOwnedKeys() { return knownKeys(); }
 
 // Whether desktop can show a value of one of its keys: everything in the key's vocabulary but

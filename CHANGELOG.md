@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.11.1 "Koleda" — BETA (2026-12-20)
+
+### New
+* **A new Settings window.** All sections are in a list on the left, always in sight, instead of tabs behind small arrows.
+  The long pages are split up: Sound, Camera and Screen sharing; Appearance, Start and close, Sync and Help. Themes show
+  as small pictures, and settings that are rarely needed wait under "More". The window can be resized and remembers it.
+* **Search in Settings.** Type a word and only the settings that match are shown, from every section. Ctrl+F goes there.
+* **Chat list and topics in the settings sync.** With "Keep my settings in sync" on, the choice between names and icons and
+  between a bar and a column for topics is the same on all your computers. A chat's own choice stays on the computer.
+
+### Changed
+* **Topics are beside the chat list** unless you choose the bar above the messages (Settings > Appearance, or the pin above
+  the topics for one chat). In a narrow window they are in the bar, as before.
+* **The chat list makes room for them**: open a chat with topics and it shrinks to icons and counters, open one without
+  and it is whole again. The two lists slide past each other and the messages stay still (at once, if you have animations
+  off in Windows). Ctrl+Shift+L or the arrow changes it for the open chat, Settings > Appearance for good.
+* **The topics have a background of their own**, so the two lists are easy to tell apart.
+
+### Improved
+* **The microphone and the camera are used only while you look at their settings.** Opening Settings used to start both.
+* **Settings opens faster.**
+
 ## v1.11.0 "Koleda" — BETA (2026-12-20)
 
 ### New

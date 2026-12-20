@@ -47,7 +47,9 @@
 #include "painter/HeaderPainter.h"
 #include "core/TopicTitle.h"
 #include "core/TopicView.h"
+#include "ui/ListFade.h"
 #include "ui/TopicListPanel.h"
+#include <QVariantAnimation>
 #include "painter/PainterTheme.h"
 #include "painter/BodyHtml.h"
 #include "core/ApiClient.h"
@@ -2876,21 +2878,22 @@ void MainWindow::buildChatPage()
         }
     }
     // The chat list's own width, kept apart from the splitter's state: that one is as wide as the window
-    // of the moment and counts the topics column in. Taken over once from the state saved before.
-    if (!m_settings.contains(QStringLiteral("Sidebar/width")) && m_splitter->sizes().value(0) >= 200)
-        m_settings.setValue(QStringLiteral("Sidebar/width"), m_splitter->sizes().value(0));
+    // of the moment and counts the topics column in. Taken over from that state once, the first time. A
+    // list that had been dragged to nothing there (it was gone until somebody found the edge again)
+    // becomes icons.
+    if (!m_settings.contains(QStringLiteral("Sidebar/width"))) {
+        const bool saved = m_settings.contains(QStringLiteral("WindowGeometry/splitterState"));
+        const int width = saved ? m_splitter->sizes().value(0) : 280;
+        if (width == 0 && !m_settings.contains(talq::topicview::listModeKey()))
+            m_settings.setValue(talq::topicview::listModeKey(), talq::topicview::id(talq::topicview::ListMode::Icons));
+        m_settings.setValue(QStringLiteral("Sidebar/width"), width >= 200 ? width : 280);
+    }
     m_splitter->setCollapsible(1, false);
     m_splitter->setCollapsible(2, false);
-    // The chat list dragged to nothing used to be gone until somebody found the edge again. Now that
-    // is how it becomes the narrow list; one that was left at nothing comes back as that.
-    m_sidebarSqueezed = m_settings.value(talq::topicview::railKey(), false).toBool()
-                        || (!m_splitter->sizes().isEmpty() && m_splitter->sizes().constFirst() == 0);
-    if (m_sidebarSqueezed) {
-        m_settings.setValue(talq::topicview::railKey(), true);
-        sidebarSqueezedChanged();
-    }
+    if (talq::topicview::listMode(m_settings) == talq::topicview::ListMode::Icons)
+        showSidebarSqueezed(true);
     // Again once the window has its size: until then the splitter is too small to give it.
-    QTimer::singleShot(0, this, &MainWindow::applySidebarWidth);
+    QTimer::singleShot(0, this, &MainWindow::applyTopicView);
     connect(m_splitter, &QSplitter::splitterMoved, this,
             [this](int, int) {
         const QList<int> now = m_splitter->sizes();
@@ -2914,7 +2917,8 @@ void MainWindow::buildChatPage()
                     return;
                 }
                 const QList<int> sizes = m_splitter->sizes();
-                m_settings.setValue("WindowGeometry/splitterState", m_splitter->saveState());
+                if (sizes.value(0) > 0)   // dragged away: that is the icons, not a width
+                    m_settings.setValue("WindowGeometry/splitterState", m_splitter->saveState());
                 if (m_topicColumn->isVisible())
                     m_settings.setValue(QStringLiteral("Topics/columnWidth"), sizes.value(1));
                 if (!m_sidebarSqueezed && sizes.value(0) > 0)
@@ -3903,19 +3907,26 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     return QMainWindow::eventFilter(obj, event);
 }
 
+// Ctrl+Shift+L, the arrow, the filter menu, the edge dragged away. Where the list follows the topics,
+// that holds for the chat that is open; otherwise it is the choice from now on.
 void MainWindow::setSidebarSqueezed(bool on)
 {
-    if (m_sidebarSqueezed == on) return;
-    if (on && m_splitter && m_splitter->sizes().value(0) > 0)
-        m_settings.setValue(QStringLiteral("Sidebar/width"), m_splitter->sizes().value(0));
-    m_sidebarSqueezed = on;
-    m_settings.setValue(talq::topicview::railKey(), on);
-    sidebarSqueezedChanged();
+    using namespace talq::topicview;
+    if (m_sidebarSqueezed == on && m_splitter->sizes().value(0) > 0) return;
+    if (listMode(m_settings) == ListMode::WithTopics) {
+        m_listByHand = on;
+        applyTopicView();
+        return;
+    }
+    m_settings.setValue(listModeKey(), id(on ? ListMode::Icons : ListMode::Full));
+    noteSettingsChange("chat_list");
+    applyTopicView();
 }
 
-void MainWindow::sidebarSqueezedChanged()
+// The list's looks and width; applyTopicView() decides which.
+void MainWindow::showSidebarSqueezed(bool rail)
 {
-    const bool rail = m_sidebarSqueezed;
+    m_sidebarSqueezed = rail;
     // A search has no field there to show it or to clear it.
     if (rail && !m_searchField->text().isEmpty())
         m_searchField->clear();
@@ -3931,16 +3942,73 @@ void MainWindow::sidebarSqueezedChanged()
     m_splitter->setCollapsible(0, !rail);
     m_sidebarCol->setMinimumWidth(rail ? talq::topicview::kRailWidth : 200);
     m_sidebarCol->setMaximumWidth(rail ? talq::topicview::kRailWidth : 500);
-    applySidebarWidth();
 }
 
-void MainWindow::applySidebarWidth()
+// The chat list and the topics change their widths together, so that the messages move once and stay
+// put while the two lists slide past each other. Short, and it never bounces.
+void MainWindow::glideTo(bool rail, bool column, int list, int topics)
 {
-    const int width = m_sidebarSqueezed ? talq::topicview::kRailWidth
-        : qBound(200, m_settings.value(QStringLiteral("Sidebar/width"), 280).toInt(), 500);
-    const int topics = m_topicColumn->isVisibleTo(m_splitter) ? m_splitter->sizes().value(1) : 0;
-    m_splitter->setSizes({ width, topics, qMax(1, m_splitter->width() - width - topics) });
-    applyTopicView();
+    const int total = m_splitter->width();
+    const QList<int> from = m_splitter->sizes();
+    const bool columnNow = m_topicColumn->isVisibleTo(m_splitter);
+    const int both = list + topics;
+    // With the topics coming or going, what one list gives the other takes. Otherwise only the chat list moves.
+    const bool exchange = column != columnNow;
+    const int listFrom = !exchange ? from.value(0) : columnNow ? qMin(from.value(0), both) : both;
+
+    talq::ListFade *fade = nullptr;
+    if (rail != m_sidebarSqueezed) {
+        const QPixmap before = m_sidebarCol->grab();
+        showSidebarSqueezed(rail);
+        fade = new talq::ListFade(before, PainterTheme(m_themeId, 1.0).bgSidebar, m_sidebarCol);
+    }
+    const int listMin = m_sidebarCol->minimumWidth(), listMax = m_sidebarCol->maximumWidth();
+    // 1, not 0: with none set the splitter asks the contents, whose buttons want a hundred pixels.
+    m_sidebarCol->setMinimumWidth(1);
+    m_sidebarCol->setMaximumWidth(QWIDGETSIZE_MAX);
+    m_topicColumn->setMinimumWidth(1);
+    m_topicColumn->setVisible(column || columnNow);
+
+    m_glideEnd = [=, this]() {
+        delete fade;
+        m_sidebarCol->setMinimumWidth(listMin);
+        m_sidebarCol->setMaximumWidth(listMax);
+        m_topicColumn->setMinimumWidth(talq::topicview::kColumnMin);
+        m_topicColumn->setVisible(column);
+        m_splitter->setSizes({ list, topics, qMax(1, m_splitter->width() - list - topics) });
+    };
+    const auto step = [=, this](qreal t) {
+        const int l = qRound(listFrom + (list - listFrom) * t);
+        const int k = exchange ? both - l : topics;
+        m_splitter->setSizes({ l, k, qMax(1, total - l - k) });
+        if (fade) fade->setProgress(t);
+    };
+    m_glideColumn = column;
+    m_glideTotal = total;
+    m_glide = new QVariantAnimation(this);
+    m_glide->setStartValue(0.0);
+    m_glide->setEndValue(1.0);
+    m_glide->setDuration(220);
+    m_glide->setEasingCurve(QEasingCurve::OutCubic);
+    connect(m_glide, &QVariantAnimation::valueChanged, this, [step](const QVariant &v) { step(v.toReal()); });
+    connect(m_glide, &QVariantAnimation::finished, this, &MainWindow::endGlide);
+    step(0);
+    m_glide->start();
+}
+
+void MainWindow::endGlide()
+{
+    if (!m_glide) return;
+    QVariantAnimation *done = std::exchange(m_glide, nullptr);
+    done->disconnect(this);
+    done->stop();
+    done->deleteLater();
+    if (const auto end = std::exchange(m_glideEnd, {})) end();
+}
+
+int MainWindow::fullSidebarWidth() const
+{
+    return qBound(200, m_settings.value(QStringLiteral("Sidebar/width"), 280).toInt(), 500);
 }
 
 void MainWindow::topicPicked(int threadId, const QString &title)
@@ -3964,33 +4032,44 @@ void MainWindow::applyTopicView()
 {
     if (!m_topicColumn || !m_topicTabBar || !m_splitter) return;
     using namespace talq::topicview;
-    const int total = m_splitter->width();
-    const int list = m_splitter->sizes().value(0);
-    bool column = m_showTopics && viewFor(m_settings, m_activeConvToken) == View::Column
-                  && columnFits(total, list);
+    if (m_splitterSaveDebounce && m_splitterSaveDebounce->isActive()) return;   // an edge is being dragged: it calls here
+    const bool columnNow = m_glide ? m_glideColumn : m_topicColumn->isVisibleTo(m_splitter);
+    bool wanted = m_showTopics && viewFor(m_settings, m_activeConvToken) == View::Column;
     // A chat without topics has the bar, with its "+ New topic". Between two chats that have them the
     // column stays where it is while the new one's topics load.
-    if (column && !m_threads->hasTopics())
-        column = m_topicColumn->isVisibleTo(m_splitter) && m_threads->isLoading();
+    if (wanted && !m_threads->hasTopics())
+        wanted = columnNow && m_threads->isLoading();
 
-    m_topicTabBar->setVisible(m_showTopics && !column);
-    if (m_topicColumn->isVisibleTo(m_splitter) == column) {
-        // Still the column. It gives the messages room when the window or the chat list took theirs, and
-        // has its own width back when there is space again. Not while its edge is being dragged.
-        const int room = columnWidth(total, list,
-            m_settings.value(QStringLiteral("Topics/columnWidth"), kColumnDefault).toInt());
-        if (column && room != m_splitter->sizes().value(1)
-            && !(m_splitterSaveDebounce && m_splitterSaveDebounce->isActive()))
-            m_splitter->setSizes({ list, room, total - list - room });
-        return;
+    const int total = m_splitter->width();
+    const Layout now = layoutFor(total, fullSidebarWidth(), listMode(m_settings), m_listByHand, wanted);
+    if (m_glide) {
+        if (now.rail == m_sidebarSqueezed && now.column == m_glideColumn && total == m_glideTotal)
+            return;      // on its way there; opening a chat asks several times
+        endGlide();      // somewhere else: from where it was going
     }
-    if (column && m_topicPopup) m_topicPopup->hide();
-    m_topicColumn->setVisible(column);
-    if (column) {
-        const int w = columnWidth(total, list,
-            m_settings.value(QStringLiteral("Topics/columnWidth"), kColumnDefault).toInt());
-        m_splitter->setSizes({ list, w, total - list - w });
+    const int list = now.rail ? kRailWidth : fullSidebarWidth();
+    const int topics = !now.column ? 0 : columnWidth(total, list,
+        m_settings.value(QStringLiteral("Topics/columnWidth"), kColumnDefault).toInt());
+    const bool dragged = m_splitter->sizes().value(0) == 0;
+    if (now.rail != m_sidebarSqueezed || now.column != columnNow) {
+        const bool glide = m_chatMode && isVisible() && !isMinimized() && total > 0 && !dragged
+            && m_stack->currentWidget() == m_chatPage
+            && !talq::animationsOff(m_settings.value(QStringLiteral("reduceMotion"), false).toBool());
+        m_topicTabBar->setVisible(m_showTopics && !now.column);
+        if (now.column && !columnNow) m_topicPopup->hide();
+        if (glide) {
+            glideTo(now.rail, now.column, list, topics);
+            return;
+        }
     }
+    if (now.rail != m_sidebarSqueezed || dragged)
+        showSidebarSqueezed(now.rail);
+    m_topicTabBar->setVisible(m_showTopics && !now.column);
+    if (now.column != columnNow)
+        m_topicColumn->setVisible(now.column);
+    const QList<int> sizes = m_splitter->sizes();
+    if (sizes.value(0) != list || (now.column && sizes.value(1) != topics))
+        m_splitter->setSizes({ list, topics, qMax(1, total - list - topics) });
 }
 
 void MainWindow::openTopicList()
@@ -4192,6 +4271,7 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
         m_composer->setText(talq::takeDraftOnEnter(m_composerDrafts, token));
     }
 
+    if (token != m_activeConvToken) m_listByHand.reset();   // what was done by hand was for that chat
     m_activeConvToken = token;
     // Transcribe: no control in a federated room (the file is on another server),
     // and the server's offer is checked at most once every 10 minutes from here.
@@ -4432,7 +4512,7 @@ void MainWindow::switchToChat()
     m_chatMode = true;
     m_stack->setCurrentWidget(m_chatPage);
     restoreChatGeometry();
-    QTimer::singleShot(0, this, &MainWindow::applySidebarWidth);   // the window has its size now
+    QTimer::singleShot(0, this, &MainWindow::applyTopicView);   // the window has its size now
     m_conversations->refresh();
 
     // Show the Mission Control home (rebuilds only if a theme change happened
@@ -6061,6 +6141,11 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     }
     m_themeId = t;
     m_darkMode = (t != PainterTheme::Theme::Paper);
+    // Stored first: the palette change below makes Settings read it to paint itself anew.
+    m_settings.beginGroup("Theme");
+    m_settings.setValue("theme", PainterTheme::themeId(t));
+    m_settings.setValue("darkMode", m_darkMode);
+    m_settings.endGroup();
     m_sidebar->setTheme(t);
     m_header->setTheme(t);
     m_chatPainter->setTheme(t);
@@ -6081,10 +6166,6 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     if (m_themeBtn)
         m_themeBtn->setToolTip(tr("Theme: %1 (Ctrl+D to cycle)")
                                    .arg(PainterTheme::themeLabel(t)));
-    m_settings.beginGroup("Theme");
-    m_settings.setValue("theme", PainterTheme::themeId(t));
-    m_settings.setValue("darkMode", m_darkMode);
-    m_settings.endGroup();
     // A theme another device chose is applied quietly (the change itself is the sign); a pick here
     // (Settings, Ctrl+D, the sidebar swatch) is a local change for settings sync.
     if (!fromSync) {
@@ -8254,6 +8335,13 @@ void MainWindow::applySyncedSettings(const talq::settingssync::LocalMap &values)
             QSettings bg(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
             if (ss::storeCallBackground(bg, v.token) && m_callManager)
                 m_callManager->applyBackgroundSettings();
+        } else if (key == QLatin1String("chat_list")) {
+            m_settings.setValue(talq::topicview::listModeKey(), v.token);
+            m_listByHand.reset();
+            applyTopicView();
+        } else if (key == QLatin1String("topic_view")) {
+            m_settings.setValue(talq::topicview::defaultKey(), v.token);
+            applyTopicView();
         } else if (key == QLatin1String("count_muted")) {
             // Stored first (M5b): the setter returns early on the value already in effect.
             m_settings.setValue(QStringLiteral("Notifications/countMuted"), v.flag);
@@ -8991,8 +9079,15 @@ void MainWindow::ensureSettingsDialog()
             });
     connect(m_settingsDialog, &SettingsDialog::interfaceScaleChanged,
             this, [](double z) { talq::zoom::apply(z); });
-    connect(m_settingsDialog, &SettingsDialog::topicViewChanged, this, &MainWindow::applyTopicView);
-    connect(m_settingsDialog, &SettingsDialog::chatListIconsOnlyChanged, this, &MainWindow::setSidebarSqueezed);
+    connect(m_settingsDialog, &SettingsDialog::topicViewChanged, this, [this]() {
+        applyTopicView();
+        noteSettingsChange("topic_view");
+    });
+    connect(m_settingsDialog, &SettingsDialog::chatListModeChanged, this, [this]() {
+        m_listByHand.reset();
+        applyTopicView();
+        noteSettingsChange("chat_list");
+    });
     connect(m_settingsDialog, &SettingsDialog::chatPatternChanged,
             this, [this](const QString &id) {
                 applyChatPattern(id, /*fromSync*/ false);
@@ -9128,14 +9223,14 @@ void MainWindow::openSettings()
 void MainWindow::openSettingsToBackgrounds()
 {
     openSettings();
-    m_settingsDialog->selectAudioVideoTab();
+    m_settingsDialog->selectBackground();
     m_settingsDialog->exec();
 }
 
 void MainWindow::openSettingsToPhone()
 {
     openSettings();
-    m_settingsDialog->selectPhoneTab();
+    m_settingsDialog->selectPhone();
     m_settingsDialog->exec();
     // Pairing may have just happened, which changes whether the prompt below
     // belongs on the home board at all.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <optional>
 #include <QVector>
 #include <QPointer>
 #include <functional>
@@ -114,11 +115,13 @@ public:
     // (notifications off, Do Not Disturb). Never a sound.
     void quietNotice(const QString &title, const QString &text);
 
-    // Must be public for sidebarSqueezedChanged call in cpp
-    // The chat list as pictures and counters only (remembered), and the state applied to the widgets.
+    // The layout of the chat page: the chat list, the topics, the messages.
+    // The chat list as pictures and counters only, and that state applied to the widgets.
     void setSidebarSqueezed(bool on);
-    void sidebarSqueezedChanged();
-    void applySidebarWidth();
+    void showSidebarSqueezed(bool rail);
+    void glideTo(bool rail, bool column, int list, int topics);   // the same change, animated
+    void endGlide();
+    int fullSidebarWidth() const;
     // Bar or column for the open chat's topics (core/TopicView.h). Called again when the window or the
     // chat list changes width: the column gives way to the bar when the messages would get too narrow.
     void applyTopicView();
@@ -788,6 +791,11 @@ private:
     qreal m_fontScale = 1.0;
     bool m_showTopics = false;
     bool m_sidebarSqueezed = false;
+    class QVariantAnimation *m_glide = nullptr;   // running while the lists change their widths
+    std::function<void()> m_glideEnd;
+    bool m_glideColumn = false;            // where it goes
+    int m_glideTotal = 0;                  // the width it was worked out for
+    std::optional<bool> m_listByHand;      // the list made narrow (true) or whole since this chat was opened
     bool m_topicViewPending = false;       // applyTopicView() is queued
     QPushButton *m_railBtn = nullptr;      // shown in the narrow chat list: back to the whole one
     QPushButton *m_newChatBtn = nullptr;

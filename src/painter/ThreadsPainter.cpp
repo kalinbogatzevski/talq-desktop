@@ -17,6 +17,12 @@
 #include <QToolTip>
 #include <QWheelEvent>
 
+// Half way between two grounds: the hover, which on Paper is the list's own ground otherwise.
+static QColor mid(const QColor &a, const QColor &b)
+{
+    return QColor((a.red() + b.red()) / 2, (a.green() + b.green()) / 2, (a.blue() + b.blue()) / 2);
+}
+
 ThreadsPainter::ThreadsPainter(QWidget *parent)
     : QWidget(parent)
     , m_theme(m_themeId, 1.0)
@@ -307,7 +313,8 @@ void ThreadsPainter::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
-    p.fillRect(rect(), m_theme.bgSidebar);
+    // One step off the chat list beside it, so the two lists read as two.
+    p.fillRect(rect(), m_theme.bgSecondary);
 
     if (m_layouts.isEmpty()) {
         paintEmptyState(&p);
@@ -338,7 +345,7 @@ void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
     const bool loud = tl.unreadCount > 0 && !silenced;
 
     if (selected)                  p->fillRect(QRectF(0, top, w, RowHeight), m_theme.bgSelected);
-    else if (row == m_hoveredRow)  p->fillRect(QRectF(0, top, w, RowHeight), m_theme.bgHover);
+    else if (row == m_hoveredRow)  p->fillRect(QRectF(0, top, w, RowHeight), mid(m_theme.bgSecondary, m_theme.bgSelected));
     if (marked) {
         p->setBrush(Qt::NoBrush);
         p->setPen(QPen(m_theme.accentText, 1.5));
@@ -348,7 +355,7 @@ void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
 
     // The icon: the title's own emoji on a quiet tile, or a tile in the topic's colour.
     const QRectF tile(PainterTheme::spacingNormal, top + (RowHeight - IconSize) / 2.0, IconSize, IconSize);
-    const QColor fill = !tl.icon.isEmpty() ? (selected ? m_theme.bgSidebar : m_theme.bgSelected)
+    const QColor fill = !tl.icon.isEmpty() ? (selected ? m_theme.bgSecondary : m_theme.bgSelected)
                       : tl.isAllMessages   ? m_theme.accent
                                            : PainterTheme::topicColor(tl.iconColor);
     p->setPen(Qt::NoPen);
@@ -367,6 +374,8 @@ void ThreadsPainter::paintRow(QPainter *p, const ThreadLayout &tl, int row)
         p->setPen(m_theme.inkOn(fill));
         p->drawText(tile, Qt::AlignCenter, tl.isAllMessages ? QStringLiteral("\u2605") : QStringLiteral("#"));
     }
+
+    if (w < 130) return;   // sliding in or out: no room for words yet
 
     const qreal left = tile.right() + 10;
     const qreal right = w - PainterTheme::spacingNormal;

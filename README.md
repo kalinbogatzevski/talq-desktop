@@ -60,10 +60,10 @@ eventually you rebuild the part that's between you and the work.
 - **Conversation list** — unread badges, mentions, favorites grouped on
   top, plus sort (recent / unread / name) and filter (all / unread /
   favorites / direct / groups).
-- **Topics** — a bar above the chat with the topics that fit. In the 1.11 beta its
-  button opens a list of all of them with search (Ctrl+T), which can stay open as
-  a column beside the chat; the chat list can shrink to icons and counters; and an
-  emoji at the start of a topic's name is its icon.
+- **Topics** — in the 1.11 beta they stand in a column beside the chat list, with
+  the last message, the unread number and a search (Ctrl+T), while the chat list
+  shrinks to icons and counters to make room. Or choose a bar above the messages.
+  An emoji at the start of a topic's name is its icon.
 - **Messaging** — message bubbles, threads, replies with quoted context,
   reactions, read receipts, date separators, in-conversation search.
 - **Files** — share from disk or Nextcloud, image previews, and a

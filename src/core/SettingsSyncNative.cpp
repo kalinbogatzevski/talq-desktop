@@ -57,6 +57,15 @@ std::optional<SettingValue> readNativeKey(QSettings &s, const QString &key)
         // ChatPattern::settingsKey() and ChatPattern::id(); an unknown id gives the default, Festive.
         return storedId(s, QStringLiteral("Appearance/chatPattern"), vocabulary(key), QStringLiteral("festive"));
     }
+    if (key == QLatin1String("chat_list")) {
+        // 1.11.0 stored a yes or no; only its "yes" was a choice (core/TopicView.h).
+        if (!s.contains(QStringLiteral("Sidebar/listMode")))
+            return s.value(QStringLiteral("Sidebar/iconsOnly"), false).toBool()
+                ? std::optional(SettingValue::ofToken(QStringLiteral("icons"))) : std::nullopt;
+        return storedId(s, QStringLiteral("Sidebar/listMode"), vocabulary(key), QStringLiteral("topics"));
+    }
+    if (key == QLatin1String("topic_view"))
+        return storedId(s, QStringLiteral("Topics/view"), vocabulary(key), QStringLiteral("column"));
     if (key == QLatin1String("list_sort"))
         return storedMode(s, QStringLiteral("Sidebar/sortMode"), sortTokens());
     if (key == QLatin1String("list_filter"))
