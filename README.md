@@ -10,7 +10,7 @@ Your team chat as a real desktop app: instant open, near-zero idle, built to be 
 
 For your phone: **[TalQ for Android on Google Play](https://play.google.com/store/apps/details?id=io.github.kalinbogatzevski.talq)**, the same design with chat, topics, files, notifications and calls ([source](https://github.com/kalinbogatzevski/talq-android)).
 
-<sub>Current lines (odd minor = beta, even = stable): **Koleda** — **1.8.x**, stable, and **1.9.x**, beta, Bulgarian Christmas. Earlier lines: **S Levski Do Kraia** (1.6, "with Levski to the end"), **Ignazhden** (1.5), **UNICEF Day** (1.4), **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
+<sub>Current lines (odd minor = beta, even = stable): **Koleda** — **1.10.x**, stable, Bulgarian Christmas, carried over from 1.8 and the 1.9 beta. Earlier lines: **S Levski Do Kraia** (1.6, "with Levski to the end"), **Ignazhden** (1.5), **UNICEF Day** (1.4), **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
 
 </div>
 
@@ -64,12 +64,11 @@ eventually you rebuild the part that's between you and the work.
   reactions, read receipts, date separators, in-conversation search.
 - **Files** — share from disk or Nextcloud, image previews, and a
   per-conversation "shared files" view. A run of photos from one person is
-  drawn as one **album**; videos show a still with a play mark, and in the 1.9
-  beta they play right in the message, without downloading first. **Forward**
-  always delivers the file, even one somebody else sent you.
+  drawn as one **album**; videos show a still with a play mark and
+  play right in the message, without downloading first. **Forward** always delivers the file, even one somebody else sent you.
 - **Polls** — ask a question from the button beside the message box, vote, and
-  see the result as bars with the votes and percentages. In the 1.9 beta the
-  card in the chat shows how the poll stands.
+  see the result as bars with the votes and percentages. The card
+  in the chat shows how the poll stands.
 - **Voice messages** — a card with the message's own waveform (click or drag
   to jump), its length, a speed button that keeps the voice's pitch, and a dot
   on the ones you have not played. Where your server offers speech-to-text,
@@ -101,7 +100,7 @@ eventually you rebuild the part that's between you and the work.
   going to reply. **Every other row on that card is defined by your own
   server**, so a job title, a team or a desk extension appears without
   anyone shipping a new TalQ build. See *Cards from your own systems*.
-- **Report a message** *(1.9 beta)* — right-click somebody's message, pick a
+- **Report a message** — right-click somebody's message, pick a
   reason, and TalQ prepares an e-mail to its developer in your own mail program.
   Nothing is sent until you send it. The [content rules](CONTENT-RULES.md) say
   what is not allowed.

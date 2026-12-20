@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.9.5 LANGUAGES CXX)
+project(talq VERSION 1.10.0 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -525,6 +525,9 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 #
 # 1.9.x KEEPS "Koleda" too: every release up to 26 December 2026 does, whatever its number.
 # Kalin's word, 2026-12-19. The first release after that day needs a new name. Odd minor: beta.
+#
+# 1.10.x KEEPS "Koleda": the stable line that promotes the 1.9.x beta, 2026-12-20. The build that
+# goes to the Microsoft Store.
 set_source_files_properties(src/core/Version.cpp PROPERTIES COMPILE_DEFINITIONS
       "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Koleda\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )

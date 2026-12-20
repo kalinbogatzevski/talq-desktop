@@ -1,5 +1,50 @@
 # Changelog
 
+## v1.10.0 "Koleda" — STABLE (2026-12-20)
+
+It brings the 1.9.x line to everyone: videos that play inside the chat, a new look for polls, a way to report a message,
+and a faster start.
+
+Everyone on 1.8.0 gets all of the below. If you ran the 1.9.5 beta, you have all of it already.
+
+### New
+* **Videos play inside the chat.** Click a video and it plays right in its message, without downloading it first: it
+  starts after a few seconds, however long it is. Pause it, drag along the line to any place, turn the sound off, or
+  make it full screen with the corner button or a double click. Scroll it away and it pauses. A kind of video your
+  computer cannot play here is downloaded and opened in another app, as before.
+* **The screen stays on while a video plays**: no screen saver and no lock in the middle of it. Paused or finished,
+  your usual times apply again.
+* **Report a message.** Right-click somebody's message and choose "Report…". Pick a reason, and TalQ writes an e-mail to
+  its developer in your own mail program. You see it first, and nothing is sent until you send it. A summary written by
+  your server's AI has the same button.
+* **Content rules**, inside the app: in the Report window and in About (click the codename on the home screen). About
+  now links to the privacy policy too.
+
+### Polls
+* **A poll shows how it stands right in the chat.** Until you vote, its card has a Vote button and says how many have
+  voted; after that it shows the answer that leads with its share, and at the end the one that won. Your own choice is
+  ticked. The card follows by itself when somebody votes or the poll ends.
+* **A new look for the poll window.** Each answer is one wide row: click it anywhere to choose it. The result fills the
+  row, with the percentage and the votes beside it, and your own choice stands out. The window also says who asks and
+  how many answers you may choose, and "End poll" keeps away from the Vote button.
+* **Writing a poll is quicker.** A new empty line appears after your last answer, Enter goes to the next one, and ×
+  removes an answer.
+* **A poll no longer says "No votes yet" when there are votes.** The server keeps the number to itself until you have
+  voted, so the poll window now leaves it out until then.
+
+### Improved
+* **TalQ starts faster.** It used to check all its sound and video parts again at many starts: about 2 seconds, and 7
+  to 8 on a slowed-down computer. Now only the first start and the first one after an update take longer.
+* **The welcome picture comes first**, so a longer start no longer looks as if nothing happens.
+* **Your own videos are shown as large as everyone else's.**
+* **"TalQ for your phone" opens Google Play.** The QR code in Settings used to lead to the download page on GitHub.
+
+### Fixed
+* **"Start with Windows" stays the way you set it.** An automatic update could switch it back on after you had turned it
+  off in Settings; if that happened to you, this version switches it off again. A silent install no longer switches it on
+  by itself, and the switch in Settings shows what Windows really does.
+* **Uninstalling closes TalQ first.** It used to stay in the tray, with most of its files left on the disk.
+
 ## v1.9.5 "Koleda" — BETA (2026-12-19)
 
 ### Improved
