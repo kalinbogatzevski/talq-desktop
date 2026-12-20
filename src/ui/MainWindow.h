@@ -121,6 +121,13 @@ public:
     void showSidebarSqueezed(bool rail);
     void glideTo(bool rail, bool column, int list, int topics);   // the same change, animated
     void endGlide();
+    // The list as icons opens over the topics and the messages while the mouse is on it.
+    void showListLooks(bool rail);       // the widgets of the one or the other, whatever the width
+    void placeSidebar();                 // over its pane of the splitter, wider while it is open
+    void openList(bool open);
+    void checkListPeek();                // m_peekTimer: is the mouse on it?
+    void dropListFade();
+    void endListPeek();                  // at once: the layout itself changes
     int fullSidebarWidth() const;
     // Bar or column for the open chat's topics (core/TopicView.h). Called again when the window or the
     // chat list changes width: the column gives way to the bar when the messages would get too narrow.
@@ -460,7 +467,18 @@ private:
     // Rate-limit window-activate user-status refresh to one fetch per
     // 5 s. Stored as milliseconds-since-epoch; 0 = "never refreshed".
     qint64 m_lastActivationStatusRefreshMs = 0;
-    QWidget *m_sidebarCol = nullptr;
+    QWidget *m_sidebarHost = nullptr;        // the chat list's pane in the splitter, empty:
+    QWidget *m_sidebarCol = nullptr;         // ...the list lies over it (placeSidebar), so it can be wider
+    bool m_listOpen = false;                 // as icons, and opened under the mouse
+    int  m_openWidth = 0;                    // how wide it is then; 0 = as its pane
+    int  m_openShown = 0;                    // how much of that shows while it slides
+    class QVariantAnimation *m_openAnim = nullptr;
+    class QWidget *m_openShadow = nullptr;
+    QTimer m_peekTimer;
+    int  m_peekTicks = 0;
+    class QWidget *m_listGrip = nullptr;     // the splitter's edge on the list's side
+    bool m_listSearch = false;               // the user is at its search field: it stays open
+    bool m_peekArmed = true;                 // false from the moment it became icons under the mouse until that leaves
     QLabel *m_profileNameLabel = nullptr;
     QLabel *m_profileAvatarLabel = nullptr;
     QPushButton *m_statusPill = nullptr;     // glanceable "● Online ▾" readout
@@ -797,7 +815,9 @@ private:
     int m_glideTotal = 0;                  // the width it was worked out for
     std::optional<bool> m_listByHand;      // the list made narrow (true) or whole since this chat was opened
     bool m_topicViewPending = false;       // applyTopicView() is queued
-    QPushButton *m_railBtn = nullptr;      // shown in the narrow chat list: back to the whole one
+    QPushButton *m_railBtn = nullptr;      // in the whole chat list: minify it, or keep it open
+    QPushButton *m_railSearchBtn = nullptr;   // in the list as icons, where the search field starts
+    QLabel *m_searchGlyph = nullptr;
     QPushButton *m_newChatBtn = nullptr;
     QWidget *m_identityCol = nullptr;      // name and status beside the avatar
     QAction *m_railAct = nullptr;

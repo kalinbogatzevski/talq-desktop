@@ -262,13 +262,11 @@ private slots:
 private:
     // ── Layout ──
     static constexpr int RowHeight = 62;       // compact, like common chat apps
-    static constexpr int RowHeightSqueezed = 52;
     // Tag section header. Deliberately less than half a conversation row: a
     // header is a label, and at full row height a few sections would push the
     // conversations themselves off the screen.
     static constexpr int HeaderHeight = 28;
     static constexpr int AvatarSize = 44;      // matches Theme.avatarSize
-    static constexpr int AvatarSizeSqueezed = 40;
     static constexpr int BadgeHeight = PainterTheme::badgeHeight;
     static constexpr int BadgeFontSize = PainterTheme::badgeFontSize;
     static constexpr int FavDotSize = 6;
@@ -282,8 +280,12 @@ private:
     // ── Painting helpers ──
     void paintRowNormal(QPainter *p, const ConversationLayout &cl, int visibleIdx);
     void paintRowSqueezed(QPainter *p, const ConversationLayout &cl, int visibleIdx);
+    void paintAvatarMarked(QPainter *p, const ConversationLayout &cl, const QRectF &avatarRect);
     void paintSectionHeader(QPainter *p, const talq::SidebarRow &row);   // TAG header
     void paintFolderHeader(QPainter *p, const talq::SidebarRow &row, int visibleIdx);
+    // Either header in the strip of icons: its name, small, or while it is closed what is unread in it.
+    void paintRailHeader(QPainter *p, const talq::SidebarRow &row, const QString &name, bool closed,
+                         const talq::FolderRollup &unread);
     // The eyebrow label font shared by the tag and the folder header.
     QFont headerLabelFont() const;
     // The "Start a new chat" section after the rows (search only).
@@ -301,12 +303,11 @@ private:
     // into folder sections (buildFolderRows) when folder grouping is on.
     void buildVisibleRows(const QVector<int> &matching);
     void buildFolderRows(const QVector<int> &matching, int rowH);
-    // Folder grouping is actually in force: the mode, at least one folder, and
-    // not the 56 px rail (no room for a header). Single-sourced because the
-    // row build, the drag, and revealToken must all agree on it.
+    // Folder grouping is actually in force: the mode and at least one folder.
+    // Single-sourced because the row build, the drag, and revealToken must all agree on it.
     bool foldersBranchActive() const
     {
-        return m_groupMode == GroupFolders && !m_folders.isEmpty() && !m_squeezed;
+        return m_groupMode == GroupFolders && !m_folders.isEmpty();
     }
     // A text search shows every folder open (stored state untouched), so a hit
     // inside a closed folder is never hidden; this is the state as DISPLAYED.

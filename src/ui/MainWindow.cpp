@@ -47,6 +47,7 @@
 #include "painter/HeaderPainter.h"
 #include "core/TopicTitle.h"
 #include "core/TopicView.h"
+#include "ui/ElidedLabel.h"
 #include "ui/ListFade.h"
 #include "ui/TopicListPanel.h"
 #include <QVariantAnimation>
@@ -790,7 +791,14 @@ void MainWindow::buildChatPage()
     mainLayout->setSpacing(0);
 
     // ── Sidebar column ──
+    m_sidebarHost = new QWidget(m_chatPage);
+    m_sidebarHost->installEventFilter(this);   // placeSidebar()
     m_sidebarCol = new QWidget(m_chatPage);
+    m_sidebarCol->setAutoFillBackground(true); // it lies over others while it is open
+    m_sidebarCol->installEventFilter(this);    // the mouse comes to it: checkListPeek()
+    m_openShadow = new talq::EdgeShadow(m_chatPage);
+    m_peekTimer.setInterval(80);
+    connect(&m_peekTimer, &QTimer::timeout, this, &MainWindow::checkListPeek);
     auto *sidebarCol = m_sidebarCol;
     auto *sidebarLayout = new QVBoxLayout(sidebarCol);
     sidebarLayout->setContentsMargins(0, 0, 0, 0);
@@ -799,7 +807,7 @@ void MainWindow::buildChatPage()
     // Warm-dispatch search field — pill-shaped, low-contrast until focused.
     m_searchField = new QLineEdit(sidebarCol);
     m_searchField->setObjectName("sbSearch");
-    m_searchField->setPlaceholderText(tr("Search conversations\u2026"));
+    m_searchField->setPlaceholderText(tr("Search\u2026"));
     m_searchField->setMinimumHeight(32);
     // An "x" at the right end while there is text, and Esc clearing it. Both empty the field
     // through its textChanged, the one path into SidebarPainter::setFilterText (below).
@@ -807,7 +815,7 @@ void MainWindow::buildChatPage()
 
     m_homeBtn = new QPushButton(QStringLiteral("\uE80F"), sidebarCol);  // Home
     m_homeBtn->setObjectName("sbIcon");
-    m_homeBtn->setFixedSize(32, 32);
+    m_homeBtn->setFixedSize(30, 30);
     m_homeBtn->setFocusPolicy(Qt::NoFocus);
     m_homeBtn->setCursor(Qt::PointingHandCursor);
     m_homeBtn->setToolTip(tr("Home"));
@@ -815,7 +823,7 @@ void MainWindow::buildChatPage()
     // Sort / filter trigger — funnel glyph, menu of exclusive sort & show modes.
     m_filterBtn = new QPushButton(QStringLiteral(""), sidebarCol);  // Filter (funnel)
     m_filterBtn->setObjectName("sbIcon");
-    m_filterBtn->setFixedSize(32, 32);
+    m_filterBtn->setFixedSize(30, 30);
     m_filterBtn->setFocusPolicy(Qt::NoFocus);
     m_filterBtn->setCursor(Qt::PointingHandCursor);
     m_filterBtn->setToolTip(tr("Sort and filter conversations"));
@@ -898,7 +906,7 @@ void MainWindow::buildChatPage()
     // the shortcut and a synced value move it too. Mail glyph (Segoe MDL2/Fluent U+E715).
     m_unreadBtn = new QPushButton(QStringLiteral("\uE715"), sidebarCol);
     m_unreadBtn->setObjectName("sbIcon");
-    m_unreadBtn->setFixedSize(32, 32);
+    m_unreadBtn->setFixedSize(30, 30);
     m_unreadBtn->setFocusPolicy(Qt::NoFocus);
     m_unreadBtn->setCursor(Qt::PointingHandCursor);
     m_unreadBtn->setCheckable(true);
@@ -907,22 +915,41 @@ void MainWindow::buildChatPage()
     if (m_conversations)
         connect(m_conversations, &ConversationListModel::totalUnreadChanged, this, &MainWindow::styleUnreadButton);
 
-    m_railBtn = new QPushButton(QStringLiteral("\uE76C"), sidebarCol);   // ChevronRight
+    m_railBtn = new QPushButton(sidebarCol);   // minify, or the pin (showListLooks)
     m_railBtn->setObjectName("sbIcon");
-    m_railBtn->setFixedSize(32, 32);
+    m_railBtn->setFixedSize(30, 30);
     m_railBtn->setFocusPolicy(Qt::NoFocus);
     m_railBtn->setCursor(Qt::PointingHandCursor);
-    m_railBtn->setToolTip(tr("Show the whole chat list (Ctrl+Shift+L)"));
-    m_railBtn->setAccessibleName(tr("Show the whole chat list"));
-    m_railBtn->hide();
-    connect(m_railBtn, &QPushButton::clicked, this, [this]() { setSidebarSqueezed(false); });
+    connect(m_railBtn, &QPushButton::clicked, this, [this]() { setSidebarSqueezed(!m_sidebarSqueezed); });
+
+    // As icons there is no room for the field: its magnifier alone, at the same place. The list opens
+    // under the mouse on the way to it, and then the field is what gets the click.
+    m_railSearchBtn = new QPushButton(QStringLiteral("\uE721"), sidebarCol);
+    m_railSearchBtn->setFixedSize(32, 32);
+    m_railSearchBtn->setFocusPolicy(Qt::NoFocus);
+    m_railSearchBtn->setCursor(Qt::PointingHandCursor);
+    m_railSearchBtn->setToolTip(tr("Search"));
+    m_railSearchBtn->setAccessibleName(tr("Search"));
+    m_railSearchBtn->hide();
+    connect(m_railSearchBtn, &QPushButton::clicked, this, [this]() {
+        openList(true);
+        m_listSearch = true;
+        m_searchField->setFocus();
+        m_peekTimer.start();
+    });
+    m_searchGlyph = new QLabel(QStringLiteral("\uE721"), m_searchField);
+    m_searchGlyph->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_searchGlyph->setAlignment(Qt::AlignCenter);
+    m_searchGlyph->setGeometry(0, 0, 32, 32);
+    m_searchField->setTextMargins(16, 0, 0, 0);
 
     m_searchRow = new QWidget(sidebarCol);
     auto *searchRowLayout = new QHBoxLayout(m_searchRow);
-    searchRowLayout->setContentsMargins(10, 6, 10, 6);
-    searchRowLayout->setSpacing(6);
-    searchRowLayout->addWidget(m_homeBtn);
+    searchRowLayout->setContentsMargins(22, 6, 10, 6);   // the magnifier above the middle of the pictures
+    searchRowLayout->setSpacing(4);   // the buttons stand under those of the bar above
+    searchRowLayout->addWidget(m_railSearchBtn, 0, Qt::AlignLeft);
     searchRowLayout->addWidget(m_searchField, 1);
+    searchRowLayout->addWidget(m_homeBtn);
     searchRowLayout->addWidget(m_unreadBtn);
     searchRowLayout->addWidget(m_filterBtn);
     searchRowLayout->addWidget(m_railBtn);
@@ -935,15 +962,16 @@ void MainWindow::buildChatPage()
     profileBar->installEventFilter(this);
 
     auto *profileLayout = new QHBoxLayout(profileBar);
-    profileLayout->setContentsMargins(14, 10, 10, 10);
-    profileLayout->setSpacing(10);
+    // The own picture stands above the middle of the chats' pictures, in the whole list and as icons.
+    profileLayout->setContentsMargins(20, 10, 10, 10);
+    profileLayout->setSpacing(4);
 
     auto *profileAvatar = new QLabel(profileBar);
     profileAvatar->setObjectName("sbAvatar");
     profileAvatar->setFixedSize(36, 36);
-    profileLayout->addWidget(profileAvatar);
+    profileLayout->addWidget(profileAvatar, 0, Qt::AlignLeft | Qt::AlignVCenter);
 
-    m_profileNameLabel = new QLabel(profileBar);
+    m_profileNameLabel = new talq::ElidedLabel(profileBar);
     m_profileNameLabel->setObjectName("sbName");
 
     // Glanceable status readout under the name; click to open the picker.
@@ -961,6 +989,7 @@ void MainWindow::buildChatPage()
     idLay->setSpacing(1);
     idLay->addWidget(m_profileNameLabel);
     idLay->addWidget(m_statusPill, 0, Qt::AlignLeft);
+    profileLayout->addSpacing(4);
     profileLayout->addWidget(idCol, 1);
 
     // Own presence dot, overlaid on the avatar's bottom-right corner
@@ -1095,6 +1124,11 @@ void MainWindow::buildChatPage()
     m_sidebar->setTheme(m_themeId);
     sidebarLayout->addWidget(m_sidebar, 1);
     connect(m_sidebar, &SidebarPainter::personClicked, this, &MainWindow::startChatWith);
+    // Picked: a search is over, and the list that was opened for it closes when the mouse leaves.
+    const auto picked = [this]() { m_listSearch = false; };
+    connect(m_sidebar, &SidebarPainter::personClicked, this, picked);
+    connect(m_sidebar, &SidebarPainter::conversationClicked, this, picked);
+    connect(m_sidebar, &SidebarPainter::homeRequested, this, picked);
 
     // Re-declare who is on screen whenever the list changes. observe() dedupes,
     // clamps and skips anything still fresh, so this is cheap to call often.
@@ -1546,8 +1580,8 @@ void MainWindow::buildChatPage()
         menu->popup(QCursor::pos());
     });
 
-    sidebarCol->setMinimumWidth(200);
-    sidebarCol->setMaximumWidth(500);
+    m_sidebarHost->setMinimumWidth(200);
+    m_sidebarHost->setMaximumWidth(500);
 
     // ── Topics: the column beside the messages, and the same list opened from the bar ──
     m_topicColumn = new TopicListPanel(TopicListPanel::Mode::Column, m_chatPage);
@@ -2854,7 +2888,7 @@ void MainWindow::buildChatPage()
 
     // Splitter: sidebar | topics | chat
     m_splitter = new QSplitter(Qt::Horizontal, m_chatPage);
-    m_splitter->addWidget(sidebarCol);
+    m_splitter->addWidget(m_sidebarHost);
     m_splitter->addWidget(m_topicColumn);
     m_splitter->addWidget(chatCol);
     m_splitter->setStretchFactor(0, 0);
@@ -2930,6 +2964,12 @@ void MainWindow::buildChatPage()
     });
 
     mainLayout->addWidget(m_splitter);
+    m_sidebarCol->raise();
+    m_listGrip = new talq::EdgeGrip(m_splitter, m_chatPage);
+    m_listGrip->raise();
+    m_searchField->installEventFilter(this);   // m_listSearch
+    showListLooks(m_sidebarSqueezed);
+    placeSidebar();
 
     // Initial chrome styling from the active theme (re-applied on theme change
     // by applyThemeId → restyleChrome).
@@ -3899,6 +3939,18 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
             return true;
         }
     }
+    if (obj == m_searchField) {
+        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::InputMethod
+            || event->type() == QEvent::KeyPress)
+            m_listSearch = event->type() != QEvent::KeyPress
+                           || static_cast<QKeyEvent *>(event)->key() != Qt::Key_Escape;
+    }
+    if (obj == m_sidebarHost && (event->type() == QEvent::Resize || event->type() == QEvent::Move))
+        placeSidebar();
+    if (obj == m_sidebarCol && event->type() == QEvent::Enter && m_sidebarSqueezed && !m_peekTimer.isActive()) {
+        m_peekTicks = 0;
+        m_peekTimer.start();
+    }
     // Avatar click -> open the status picker (Settings lives on the gear).
     if (obj == m_profileAvatarLabel && event->type() == QEvent::MouseButtonRelease) {
         openStatusPopover();
@@ -3926,22 +3978,157 @@ void MainWindow::setSidebarSqueezed(bool on)
 // The list's looks and width; applyTopicView() decides which.
 void MainWindow::showSidebarSqueezed(bool rail)
 {
+    endListPeek();
     m_sidebarSqueezed = rail;
+    showListLooks(rail);
+    placeSidebar();
+    m_splitter->setCollapsible(0, !rail);
+    m_sidebarHost->setMinimumWidth(rail ? talq::topicview::kRailWidth : 200);
+    m_sidebarHost->setMaximumWidth(rail ? talq::topicview::kRailWidth : 500);
+    // Under the mouse already: it opens when that comes back, not now.
+    m_peekArmed = !rail;
+    m_peekTicks = 0;
+    if (rail) m_peekTimer.start();
+    else      m_peekTimer.stop();
+}
+
+void MainWindow::showListLooks(bool rail)
+{
     // A search has no field there to show it or to clear it.
     if (rail && !m_searchField->text().isEmpty())
         m_searchField->clear();
     m_sidebar->setSqueezed(rail);
 
     for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_homeBtn, m_unreadBtn, m_filterBtn,
-                                                        m_settingsBtn, m_themeBtn, m_newChatBtn, m_identityCol })
+                                                        m_settingsBtn, m_themeBtn, m_newChatBtn, m_identityCol, m_railBtn })
         if (w) w->setVisible(!rail);
-    m_railBtn->setVisible(rail);
-    m_profileBar->layout()->setContentsMargins(rail ? 12 : 14, 10, rail ? 12 : 10, 10);
-    m_searchRow->layout()->setContentsMargins(rail ? 14 : 10, 6, rail ? 14 : 10, 6);
+    m_railSearchBtn->setVisible(rail);
 
-    m_splitter->setCollapsible(0, !rail);
-    m_sidebarCol->setMinimumWidth(rail ? talq::topicview::kRailWidth : 200);
-    m_sidebarCol->setMaximumWidth(rail ? talq::topicview::kRailWidth : 500);
+    const bool open = !rail && m_sidebarSqueezed;   // only while the mouse is on it
+    m_railBtn->setText(open ? QStringLiteral("\uE718") : QStringLiteral("\uE76B"));   // Pin, ChevronLeft
+    const QString what = open ? tr("Keep the whole chat list open") : tr("Show icons and counters only");
+    m_railBtn->setToolTip(what + QStringLiteral(" (Ctrl+Shift+L)"));
+    m_railBtn->setAccessibleName(what);
+}
+
+void MainWindow::placeSidebar()
+{
+    const QRect pane(m_sidebarHost->mapTo(m_chatPage, QPoint(0, 0)), m_sidebarHost->size());
+    m_sidebarCol->setGeometry(pane.x(), pane.y(), qMax(pane.width(), m_openWidth), pane.height());
+    const bool over = m_openWidth > pane.width() && m_openShown > 0;
+    if (over && m_openShown < m_openWidth) m_sidebarCol->setMask(QRegion(0, 0, m_openShown, pane.height()));
+    else                                   m_sidebarCol->clearMask();
+    m_openShadow->setGeometry(pane.x() + m_openShown, pane.y(), talq::EdgeShadow::kWidth, pane.height());
+    m_openShadow->setVisible(over && m_openShown > pane.width());
+    if (m_listGrip) {   // not yet while the window is built
+        m_listGrip->setGeometry(pane.right() + 1 - talq::EdgeGrip::kWidth, pane.y(), talq::EdgeGrip::kWidth, pane.height());
+        m_listGrip->setVisible(!m_sidebarSqueezed);
+        m_listGrip->raise();
+    }
+}
+
+// Every row keeps its place and the list is drawn at its full width from the start: only more or less of
+// it shows, and the names fade in. Nothing beside it moves.
+void MainWindow::openList(bool open)
+{
+    if (m_listOpen == open) return;
+    const int rail = talq::topicview::kRailWidth;
+    m_listSearch = false;
+    if (open) m_openWidth = qMax(fullSidebarWidth(), rail + 1);
+    else if (m_searchField->hasFocus() && m_composer) m_composer->setFocus();   // the field goes away
+    talq::ListFade *fade = nullptr;
+    if (m_openAnim) {               // turned back half way
+        m_openAnim->disconnect(this);
+        m_openAnim->deleteLater();
+        m_openAnim = nullptr;
+        dropListFade();
+    } else if (open) {
+        const QPixmap before = m_sidebarCol->grab();
+        showListLooks(false);
+        m_openShown = rail;
+        placeSidebar();
+        m_openShadow->raise();
+        m_sidebarCol->raise();
+        fade = new talq::ListFade(before, PainterTheme(m_themeId, 1.0).bgSidebar, m_sidebarCol);
+    }
+    m_listOpen = open;
+    const auto done = [this, open, fade]() {
+        delete fade;
+        if (open) return;
+        m_openWidth = m_openShown = 0;
+        showListLooks(true);
+        placeSidebar();
+    };
+    const int from = m_openShown, to = open ? m_openWidth : rail;
+    if (talq::animationsOff(m_settings.value(QStringLiteral("reduceMotion"), false).toBool())) {
+        m_openShown = to;
+        placeSidebar();
+        done();
+        return;
+    }
+    m_openAnim = new QVariantAnimation(this);
+    m_openAnim->setStartValue(0.0);
+    m_openAnim->setEndValue(1.0);
+    m_openAnim->setDuration(open ? 170 : 140);
+    m_openAnim->setEasingCurve(QEasingCurve::OutCubic);
+    connect(m_openAnim, &QVariantAnimation::valueChanged, this, [this, from, to, fade](const QVariant &v) {
+        m_openShown = qRound(from + (to - from) * v.toReal());
+        placeSidebar();
+        if (fade) fade->setProgress(v.toReal());
+    });
+    connect(m_openAnim, &QVariantAnimation::finished, this, [this, done]() {
+        m_openAnim->deleteLater();
+        m_openAnim = nullptr;
+        done();
+    });
+    m_openAnim->start();
+}
+
+void MainWindow::dropListFade()
+{
+    for (QWidget *w : m_sidebarCol->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
+        if (dynamic_cast<talq::ListFade *>(w)) delete w;
+}
+
+void MainWindow::endListPeek()
+{
+    if (m_openAnim) {
+        m_openAnim->disconnect(this);
+        m_openAnim->deleteLater();
+        m_openAnim = nullptr;
+    }
+    dropListFade();
+    m_listOpen = false;
+    m_openWidth = m_openShown = 0;
+    placeSidebar();
+}
+
+// A timer and not the leave event alone: a menu or a drag takes the mouse away without its having gone.
+void MainWindow::checkListPeek()
+{
+    const QPoint at = m_sidebarCol->mapFromGlobal(QCursor::pos());
+    const bool on = m_sidebarCol->isVisible() && QRect(0, 0, m_listOpen ? m_openWidth : m_sidebarHost->width(),
+                                                       m_sidebarCol->height()).contains(at);
+    if (!m_listOpen) {
+        if (!on) {
+            m_peekArmed = true;
+            m_peekTimer.stop();
+        } else if (m_peekArmed && !m_glide && isActiveWindow() && QGuiApplication::mouseButtons() == Qt::NoButton
+                   && !QApplication::activePopupWidget() && ++m_peekTicks >= 2) {
+            m_peekTicks = 0;
+            openList(true);
+        }
+        return;
+    }
+    const bool held = on || QApplication::activePopupWidget() || QApplication::activeModalWidget()
+        || QGuiApplication::mouseButtons() != Qt::NoButton || m_sidebar->isDragInProgress()
+        // Another window in front is no end of a search: its text would be lost.
+        || (m_listSearch && (m_searchField->hasFocus() || !isActiveWindow()));
+    m_peekTicks = held ? 0 : m_peekTicks + 1;
+    if (m_peekTicks >= 3) {
+        m_peekTicks = 0;
+        openList(false);
+    }
 }
 
 // The chat list and the topics change their widths together, so that the messages move once and stay
@@ -3952,34 +4139,42 @@ void MainWindow::glideTo(bool rail, bool column, int list, int topics)
     const QList<int> from = m_splitter->sizes();
     const bool columnNow = m_topicColumn->isVisibleTo(m_splitter);
     const int both = list + topics;
-    // With the topics coming or going, what one list gives the other takes. Otherwise only the chat list moves.
-    const bool exchange = column != columnNow;
+    // The topics come or go as the chat list changes: what one gives the other takes.
+    const bool exchange = column != columnNow && rail != m_sidebarSqueezed;
+    const int topicsFrom = columnNow ? from.value(1) : 0;
     const int listFrom = !exchange ? from.value(0) : columnNow ? qMin(from.value(0), both) : both;
 
     talq::ListFade *fade = nullptr;
-    if (rail != m_sidebarSqueezed) {
+    if (rail != m_sidebarSqueezed && m_listOpen) {
+        // Open under the mouse, and now to stay: it is as it will be, only its pane grows under it.
+        showSidebarSqueezed(rail);
+        m_openWidth = m_openShown = list;
+        placeSidebar();
+    } else if (rail != m_sidebarSqueezed) {
         const QPixmap before = m_sidebarCol->grab();
         showSidebarSqueezed(rail);
         fade = new talq::ListFade(before, PainterTheme(m_themeId, 1.0).bgSidebar, m_sidebarCol);
     }
-    const int listMin = m_sidebarCol->minimumWidth(), listMax = m_sidebarCol->maximumWidth();
-    // 1, not 0: with none set the splitter asks the contents, whose buttons want a hundred pixels.
-    m_sidebarCol->setMinimumWidth(1);
-    m_sidebarCol->setMaximumWidth(QWIDGETSIZE_MAX);
+    const int listMin = m_sidebarHost->minimumWidth(), listMax = m_sidebarHost->maximumWidth();
+    // 1, not 0: with none set the splitter asks the contents.
+    m_sidebarHost->setMinimumWidth(1);
+    m_sidebarHost->setMaximumWidth(QWIDGETSIZE_MAX);
     m_topicColumn->setMinimumWidth(1);
     m_topicColumn->setVisible(column || columnNow);
 
     m_glideEnd = [=, this]() {
         delete fade;
-        m_sidebarCol->setMinimumWidth(listMin);
-        m_sidebarCol->setMaximumWidth(listMax);
+        m_sidebarHost->setMinimumWidth(listMin);
+        m_sidebarHost->setMaximumWidth(listMax);
         m_topicColumn->setMinimumWidth(talq::topicview::kColumnMin);
         m_topicColumn->setVisible(column);
         m_splitter->setSizes({ list, topics, qMax(1, m_splitter->width() - list - topics) });
+        if (!m_listOpen && !m_openAnim) m_openWidth = m_openShown = 0;
+        placeSidebar();
     };
     const auto step = [=, this](qreal t) {
         const int l = qRound(listFrom + (list - listFrom) * t);
-        const int k = exchange ? both - l : topics;
+        const int k = exchange ? both - l : qRound(topicsFrom + (topics - topicsFrom) * t);
         m_splitter->setSizes({ l, k, qMax(1, total - l - k) });
         if (fade) fade->setProgress(t);
     };
@@ -5559,6 +5754,13 @@ void MainWindow::restyleChrome()
     if (m_searchField) {
         m_searchField->setStyleSheet(talq::searchclear::sidebarPillStyleSheet(t));
         talq::searchclear::retint(m_searchField, t);   // the clear "x"
+        // The magnifier, and the round button it is while there is no room for the field: the field's own ground.
+        const QString glyph = QStringLiteral("color:%1;font-size:13px;"
+            "font-family:'Segoe Fluent Icons','Segoe MDL2 Assets','Segoe UI Symbol';").arg(hx(t.textSecondary));
+        m_searchGlyph->setStyleSheet(glyph + QStringLiteral("background:transparent;border:none;"));
+        m_railSearchBtn->setStyleSheet(QStringLiteral(
+            "QPushButton{background:%1;border:1px solid %2;border-radius:16px;%3}"
+            "QPushButton:hover{background:%4;}").arg(hx(t.bgSecondary), hx(t.divider), glyph, hx(t.bgHover)));
     }
     if (m_searchResults)
         m_searchResults->setStyleSheet(QStringLiteral(
@@ -9271,7 +9473,7 @@ void MainWindow::runPeopleSearch()
 {
     const QString q = m_searchField ? m_searchField->text().trimmed() : QString();
     const quint64 gen = ++m_peopleGen;
-    if (q.size() < 2 || !m_api || m_sidebarSqueezed) {
+    if (q.size() < 2 || !m_api || m_sidebar->squeezed()) {
         m_sidebar->setPeople({});
         return;
     }

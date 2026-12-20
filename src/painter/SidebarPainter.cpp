@@ -160,22 +160,9 @@ void SidebarPainter::setSelectedIndex(int idx)
 void SidebarPainter::setSqueezed(bool sq)
 {
     if (m_squeezed == sq) return;
-    // The open chat keeps its place on the screen: this happens as it is clicked, and the list must not
-    // slide away from under the pointer more than it has to.
-    const auto topOfSelected = [this]() -> std::optional<qreal> {
-        for (const talq::SidebarRow &r : std::as_const(m_rows))
-            if (!r.isHeader() && r.layoutIndex == m_selectedIndex) return r.y;
-        return std::nullopt;
-    };
-    const std::optional<qreal> before = topOfSelected();
-    const qreal onScreen = before ? *before - m_scrollY : 0;
-    const bool seen = before && onScreen >= 0 && onScreen < height();
+    // The same rows at the same places, headers included: the list changes between the two under the
+    // pointer (it opens when the mouse comes to it), and nothing may move away from there.
     m_squeezed = sq;
-    // The rows have another height there, and no folder or tag headers.
-    rebuildLayouts();
-    const std::optional<qreal> after = topOfSelected();
-    m_scrollY = seen && after ? *after - onScreen : 0;
-    clampScroll();
     update();
 }
 
@@ -423,7 +410,7 @@ void SidebarPainter::buildVisibleRows(const QVector<int> &matching)
     m_tagSectionCounts.clear();
     m_folderRollups.clear();
     m_otherRollup = talq::FolderRollup();
-    const int rowH = m_squeezed ? RowHeightSqueezed : RowHeight;
+    const int rowH = RowHeight;
 
     // Folders have their own branch, tested FIRST: the tag branch below is
     // skipped on a server with no tags (pre-Talk-24) or with tag grouping off,
@@ -433,12 +420,11 @@ void SidebarPainter::buildVisibleRows(const QVector<int> &matching)
         return;
     }
 
-    // Grouping is off, no tags, or the icon rail (56 px — no room for a header
-    // label): emit the flat list. This is byte-for-byte the 0.64 layout, and
+    // Grouping is off, or no tags: emit the flat list. This is byte-for-byte the 0.64 layout, and
     // sidebar-row-layout-test pins that the geometry still matches the old
     // `visibleIdx * rowH` arithmetic exactly. (Folder mode with no folder
     // lands here too: groupByTag() is false, so it is the flat list.)
-    if (!groupByTag() || m_tags.isEmpty() || m_squeezed) {
+    if (!groupByTag() || m_tags.isEmpty()) {
         m_rows.reserve(matching.size());
         for (int idx : matching) {
             talq::SidebarRow r;
@@ -1251,7 +1237,7 @@ void SidebarPainter::paintEvent(QPaintEvent *)
     // empty too when nothing matched), so the panel below never covers a header
     // or a row that a click could still reach.
     if (m_listEmpty && m_squeezed) {
-        // Squeezed is a 56px icon-only rail (MainWindow.cpp:1861-1864) with no
+        // Squeezed is a narrow icon-only strip with no
         // room for a sentence — rows never show text there either. Stay a
         // bare panel rather than clip a message into an unreadable fragment.
         return;
@@ -1378,73 +1364,7 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
 
     // ── Avatar ──
     QRectF avatarRect(padLeft, avatarY, AvatarSize, AvatarSize);
-    // ── Shift status ──
-    // Every known state is marked, on-shift included. An earlier draft marked
-    // only the exceptions, on the theory that badging the normal case is
-    // noise -- but that made "on shift" and "we have no idea" look identical
-    // in the list, which is the one question this feature exists to answer.
-    //
-    // It cannot be a corner badge shaped like the presence dot: the dot owns
-    // bottom-right, the TalQ "Q" pill owns top-right, and `online` and
-    // `success` are literally the same green in every theme. So this takes
-    // the one free corner, bottom-LEFT, and is a rounded SQUARE -- position
-    // and shape carry the distinction, not hue.
-    //
-    // Green here alongside a green presence dot is deliberate rather than
-    // accidental: two greens means "at work AND reachable", which is exactly
-    // the state you are scanning the list for.
-    talq::ShiftState shiftState = talq::ShiftState::Unknown;
-    if (m_shiftStatus && cl.conversationType == 1 && !cl.participantUserId.isEmpty())
-        shiftState = m_shiftStatus->stateFor(cl.participantUserId);
-
-    // Off-shift also dims the avatar. The marker says which state it is; the
-    // dimming is what makes a row recede when you are scanning for someone to
-    // ask right now.
-    const bool dimForOffShift = (shiftState == talq::ShiftState::OffShift
-                                || shiftState == talq::ShiftState::OutOfOffice);   // not working either
-    if (dimForOffShift)
-        p->setOpacity(0.55);
-    paintAvatar(p, cl, avatarRect);
-    if (dimForOffShift)
-        p->setOpacity(1.0);
-
-    if (talq::shiftStateIsDrawable(shiftState)) {
-        // One mapping for every surface (painter/ShiftColor.h); out of office is the light blue.
-        const QColor shiftColor = shiftStateColor(m_theme, shiftState);
-        const qreal s = StatusDotSize;
-        const qreal x = avatarRect.left() - 1;
-        const qreal y = avatarRect.bottom() - s + 1;
-        // Ring it in the sidebar background, same as the presence dot, so it
-        // reads against any avatar image behind it.
-        p->setPen(Qt::NoPen);
-        p->setBrush(m_theme.bgSidebar);
-        p->drawRoundedRect(QRectF(x - 1.5, y - 1.5, s + 3, s + 3), 3.5, 3.5);
-        p->setBrush(shiftColor);
-        p->drawRoundedRect(QRectF(x, y, s, s), 2.5, 2.5);
-    }
-
-    // ── Status dot (1:1 conversations only, colored by presence) ──
-    if (cl.conversationType == 1) {
-        QColor dotColor;
-        if (cl.userStatus == QStringLiteral("online")) dotColor = m_theme.online;
-        else if (cl.userStatus == QStringLiteral("away")) dotColor = m_theme.amber;       // warm secondary
-        else if (cl.userStatus == QStringLiteral("dnd")) dotColor = m_theme.danger;      // warm clay, not fire-engine
-        // "busy" (Nextcloud 30+: a calendar meeting or a call) is a do-not-
-        // interrupt state too. With no dot it read exactly like Offline.
-        else if (cl.userStatus == QStringLiteral("busy")) dotColor = m_theme.danger;
-        if (dotColor.isValid()) {
-            qreal dotSize = StatusDotSize;
-            qreal dotX = avatarRect.right() - dotSize + 1;
-            qreal dotY = avatarRect.bottom() - dotSize + 1;
-            // Border ring
-            p->setPen(Qt::NoPen);
-            p->setBrush(m_theme.bgSidebar);
-            p->drawEllipse(QRectF(dotX - 1.5, dotY - 1.5, dotSize + 3, dotSize + 3));
-            // Colored dot
-            p->setBrush(dotColor);
-            p->drawEllipse(QRectF(dotX, dotY, dotSize, dotSize));
-        }
-    }
+    paintAvatarMarked(p, cl, avatarRect);
 
     // ── Top row: [fav dot] Name ............ Time ──
     QFont nameFont;
@@ -1610,9 +1530,81 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
 // Squeezed row painting (avatar-only sidebar)
 // ═══════════════════════════════════════════════════════
 
+// The picture with the person's shift (bottom left) and presence (bottom right).
+void SidebarPainter::paintAvatarMarked(QPainter *p, const ConversationLayout &cl, const QRectF &avatarRect)
+{
+    // ── Shift status ──
+    // Every known state is marked, on-shift included. An earlier draft marked
+    // only the exceptions, on the theory that badging the normal case is
+    // noise -- but that made "on shift" and "we have no idea" look identical
+    // in the list, which is the one question this feature exists to answer.
+    //
+    // It cannot be a corner badge shaped like the presence dot: the dot owns
+    // bottom-right, the TalQ "Q" pill owns top-right, and `online` and
+    // `success` are literally the same green in every theme. So this takes
+    // the one free corner, bottom-LEFT, and is a rounded SQUARE -- position
+    // and shape carry the distinction, not hue.
+    //
+    // Green here alongside a green presence dot is deliberate rather than
+    // accidental: two greens means "at work AND reachable", which is exactly
+    // the state you are scanning the list for.
+    talq::ShiftState shiftState = talq::ShiftState::Unknown;
+    if (m_shiftStatus && cl.conversationType == 1 && !cl.participantUserId.isEmpty())
+        shiftState = m_shiftStatus->stateFor(cl.participantUserId);
+
+    // Off-shift also dims the avatar. The marker says which state it is; the
+    // dimming is what makes a row recede when you are scanning for someone to
+    // ask right now.
+    const bool dimForOffShift = (shiftState == talq::ShiftState::OffShift
+                                || shiftState == talq::ShiftState::OutOfOffice);   // not working either
+    if (dimForOffShift)
+        p->setOpacity(0.55);
+    paintAvatar(p, cl, avatarRect);
+    if (dimForOffShift)
+        p->setOpacity(1.0);
+
+    if (talq::shiftStateIsDrawable(shiftState)) {
+        // One mapping for every surface (painter/ShiftColor.h); out of office is the light blue.
+        const QColor shiftColor = shiftStateColor(m_theme, shiftState);
+        const qreal s = StatusDotSize;
+        const qreal x = avatarRect.left() - 1;
+        const qreal y = avatarRect.bottom() - s + 1;
+        // Ring it in the sidebar background, same as the presence dot, so it
+        // reads against any avatar image behind it.
+        p->setPen(Qt::NoPen);
+        p->setBrush(m_theme.bgSidebar);
+        p->drawRoundedRect(QRectF(x - 1.5, y - 1.5, s + 3, s + 3), 3.5, 3.5);
+        p->setBrush(shiftColor);
+        p->drawRoundedRect(QRectF(x, y, s, s), 2.5, 2.5);
+    }
+
+    // ── Status dot (1:1 conversations only, colored by presence) ──
+    if (cl.conversationType == 1) {
+        QColor dotColor;
+        if (cl.userStatus == QStringLiteral("online")) dotColor = m_theme.online;
+        else if (cl.userStatus == QStringLiteral("away")) dotColor = m_theme.amber;       // warm secondary
+        else if (cl.userStatus == QStringLiteral("dnd")) dotColor = m_theme.danger;      // warm clay, not fire-engine
+        // "busy" (Nextcloud 30+: a calendar meeting or a call) is a do-not-
+        // interrupt state too. With no dot it read exactly like Offline.
+        else if (cl.userStatus == QStringLiteral("busy")) dotColor = m_theme.danger;
+        if (dotColor.isValid()) {
+            qreal dotSize = StatusDotSize;
+            qreal dotX = avatarRect.right() - dotSize + 1;
+            qreal dotY = avatarRect.bottom() - dotSize + 1;
+            // Border ring
+            p->setPen(Qt::NoPen);
+            p->setBrush(m_theme.bgSidebar);
+            p->drawEllipse(QRectF(dotX - 1.5, dotY - 1.5, dotSize + 3, dotSize + 3));
+            // Colored dot
+            p->setBrush(dotColor);
+            p->drawEllipse(QRectF(dotX, dotY, dotSize, dotSize));
+        }
+    }
+}
+
 void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl, int visibleIdx)
 {
-    int rowH = RowHeightSqueezed;
+    int rowH = RowHeight;
     qreal rowTop = m_rows[visibleIdx].y - m_scrollY;
     qreal w = width();
     int modelIdx = m_rows[visibleIdx].layoutIndex;
@@ -1626,12 +1618,9 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
         p->fillRect(QRectF(0, rowTop, w, rowH), m_theme.bgHover);
     }
 
-    // Avatar centered
-    // In the strip's own middle, also while the list is still gliding to that width.
-    qreal avatarX = (qMin<qreal>(w, 60) - AvatarSizeSqueezed) / 2.0;
-    qreal avatarY = rowTop + (rowH - AvatarSizeSqueezed) / 2.0;
-    QRectF avatarRect(avatarX, avatarY, AvatarSizeSqueezed, AvatarSizeSqueezed);
-    paintAvatar(p, cl, avatarRect);
+    // Where the whole row has it (paintRowNormal), so it stays put when the words come and go.
+    QRectF avatarRect(PainterTheme::spacingLarge, rowTop + (rowH - AvatarSize) / 2.0, AvatarSize, AvatarSize);
+    paintAvatarMarked(p, cl, avatarRect);
 
     // A call is running in this chat: a green disc with a handset on the
     // avatar's top-left, the corner the unread count (top-right) leaves free.
@@ -2024,11 +2013,37 @@ QFont SidebarPainter::headerLabelFont() const
     return f;
 }
 
+void SidebarPainter::paintRailHeader(QPainter *p, const talq::SidebarRow &row, const QString &name, bool closed,
+                                     const talq::FolderRollup &unread)
+{
+    const qreal top = row.y - m_scrollY;
+    const qreal w = qMin<qreal>(width(), 2 * PainterTheme::spacingLarge + AvatarSize);   // centred on the pictures
+    const bool counted = closed && talq::rollupShowsBadge(unread);
+    if (counted || (closed && talq::rollupShowsMuted(unread))) {
+        const int n = counted ? unread.unread : unread.muted;
+        const qreal badgeW = unreadBadgeWidth(n);
+        const QRectF at((w - badgeW) / 2.0, top, badgeW, row.height);
+        if (counted) paintUnreadBadge(p, n, unread.mention, unread.directMention, at);
+        else         paintMutedBadge(p, n, at);
+        return;
+    }
+    QFont f = headerLabelFont();
+    f.setLetterSpacing(QFont::AbsoluteSpacing, 0);
+    p->setFont(f);
+    p->setPen(m_theme.textSecondary);
+    p->drawText(QRectF(4, top, w - 8, row.height), Qt::AlignCenter,
+                QFontMetrics(f).elidedText(name, Qt::ElideRight, static_cast<int>(w - 8)));
+}
+
 void SidebarPainter::paintSectionHeader(QPainter *p, const talq::SidebarRow &row)
 {
     if (row.tagIndex < 0 || row.tagIndex >= m_tags.size())
         return;
     const SidebarTag &tag = m_tags[row.tagIndex];
+    if (m_squeezed) {
+        paintRailHeader(p, row, tag.name, false, {});
+        return;
+    }
 
     const qreal top = row.y - m_scrollY;
     const qreal w = width();
@@ -2113,6 +2128,12 @@ void SidebarPainter::paintFolderHeader(QPainter *p, const talq::SidebarRow &row,
                            PainterTheme::radiusSmall, PainterTheme::radiusSmall);
     } else if (visibleIdx == m_hoveredRow) {
         p->fillRect(band, m_theme.bgHover);
+    }
+
+    if (m_squeezed) {
+        paintRailHeader(p, row, isOther ? tr("Other") : m_folders[fi].name, closed, ru);
+        p->restore();
+        return;
     }
 
     // Disclosure triangle: a painted path, not a glyph (same recipe as the tag

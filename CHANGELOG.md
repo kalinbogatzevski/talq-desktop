@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.11.2 "Koleda" — BETA (2026-12-20)
+
+### New
+* **The icons open under the mouse.** With the chat list as icons, move the mouse onto it and the whole list opens over
+  what is beside it; move away and it is icons again. Nothing else moves, and every chat stays at its place. The pin in
+  the open list keeps it open.
+* **A button to make the list small**, at the right of the search field.
+
+### Improved
+* **The icons look like the list they stand for**: folders and tags with their names, a closed folder with its unread
+  number, and who is online. They have more room beside the scrollbar.
+* **A calmer top of the chat list.** The search field comes first, and the buttons of both rows stand in line. As icons,
+  a magnifier takes the field's place.
+* **A long name of your own** ends in "…" instead of being cut.
+
 ## v1.11.1 "Koleda" — BETA (2026-12-20)
 
 ### New
