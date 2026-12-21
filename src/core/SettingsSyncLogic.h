@@ -164,7 +164,7 @@ inline QStringList vocabulary(const QString &key)
     if (key == QLatin1String("chat_list"))
         return {QStringLiteral("full"), QStringLiteral("topics"), QStringLiteral("icons")};
     if (key == QLatin1String("topic_view"))
-        return {QStringLiteral("bar"), QStringLiteral("column")};
+        return {QStringLiteral("bar"), QStringLiteral("column"), QStringLiteral("list")};
     if (key == QLatin1String("list_sort"))
         return {QStringLiteral("recent"), QStringLiteral("unread"), QStringLiteral("name")};
     if (key == QLatin1String("list_filter"))

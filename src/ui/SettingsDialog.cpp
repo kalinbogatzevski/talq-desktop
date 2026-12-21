@@ -1641,6 +1641,7 @@ void SettingsDialog::buildAppearance()
     m_chatListCombo->addItem(tr("Icons and counters only"), talq::topicview::id(ListMode::Icons));
     connect(m_chatListCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         m_settings.setValue(talq::topicview::listModeKey(), m_chatListCombo->currentData().toString());
+        m_settings.remove(QStringLiteral("Sidebar/pinnedFromTopics"));
         emit chatListModeChanged();
     });
     look->add(tr("Chat list"), tr("Icons leave more room for the messages. Ctrl+Shift+L switches by hand."), m_chatListCombo, tr("sidebar narrow"));
@@ -1648,11 +1649,12 @@ void SettingsDialog::buildAppearance()
     m_topicViewCombo = new Combo;
     m_topicViewCombo->addItem(tr("Beside the chat list"), talq::topicview::id(talq::topicview::View::Column));
     m_topicViewCombo->addItem(tr("In a bar above the messages"), talq::topicview::id(talq::topicview::View::Bar));
+    m_topicViewCombo->addItem(tr("Under the chat in the chat list"), talq::topicview::id(talq::topicview::View::List));
     connect(m_topicViewCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         m_settings.setValue(talq::topicview::defaultKey(), m_topicViewCombo->currentData().toString());
         emit topicViewChanged();
     });
-    look->add(tr("Topics of a chat"), tr("The pin above the topics changes it for one chat. In a narrow window they are always in the bar."), m_topicViewCombo, tr("threads"));
+    look->add(tr("Topics of a chat"), tr("For one chat: the \u22EF above its topics, or a right click on \u201CMain chat\u201D under it. In a narrow window a column becomes the bar."), m_topicViewCombo, tr("threads"));
 
     m_linkPreviews = new Switch;
     connect(m_linkPreviews, &QCheckBox::toggled, this, [this](bool checked) {

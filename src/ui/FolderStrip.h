@@ -3,6 +3,7 @@
 #include "core/FolderLogic.h"
 #include "painter/PainterTheme.h"
 
+#include <QPointer>
 #include <QVector>
 #include <QWidget>
 
@@ -10,7 +11,8 @@
  * The folders as a strip at the left edge, while the chat list is icons: "All", each folder, and the chats in
  * none of them, one under the other with an icon in one colour, its name and what is unread in it. A click
  * shows that folder's chats in the list beside it. A chat can be dropped on a folder; a right-click has the
- * folder's menu.
+ * folder's menu. At the top stands the user's own picture and at the foot the settings, always in reach: the
+ * window's own widgets, lent to the strip while it shows (setHead, setFoot).
  */
 class FolderStrip : public QWidget
 {
@@ -30,6 +32,10 @@ public:
     // `openIn`: the folder the open chat is in, marked when another one is shown.
     void setItems(const QVector<Item> &items, const QString &shown, const QString &openIn);
 
+    const QVector<Item> &items() const { return m_items; }
+    void setHead(QWidget *w);
+    void setFoot(QWidget *w);
+
 signals:
     void picked(const QString &id);
     void menuRequested(const QString &folderId, qreal globalX, qreal globalY);
@@ -43,7 +49,6 @@ protected:
     void leaveEvent(QEvent *) override;
     void wheelEvent(QWheelEvent *) override;
     void resizeEvent(QResizeEvent *) override;
-    bool event(QEvent *) override;
     void dragEnterEvent(QDragEnterEvent *) override;
     void dragMoveEvent(QDragMoveEvent *) override;
     void dragLeaveEvent(QDragLeaveEvent *) override;
@@ -51,7 +56,10 @@ protected:
 
 private:
     static constexpr int kItemHeight = 68;
-    static constexpr int kTop = 9;
+    static constexpr int kHead = 58;          // above the folders: the own picture, in line with the headers beside it
+    static constexpr int kFoot = 50;
+    void placeEnds();
+    QRect middle() const { return QRect(0, kHead, width(), qMax(0, height() - kHead - kFoot)); }
     int itemAt(const QPointF &pos) const;     // -1 = none
     void scrollTo(int y);
 
@@ -63,4 +71,5 @@ private:
     int m_pressed = -1;
     int m_dropOn = -1;
     int m_scroll = 0;
+    QPointer<QWidget> m_head, m_foot;
 };

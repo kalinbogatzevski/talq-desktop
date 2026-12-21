@@ -340,6 +340,7 @@ void HeaderPainter::paintEvent(QPaintEvent *)
     m_searchBtnRect = QRectF();
     m_remindersBtnRect = QRectF();
     m_infoBtnRect = QRectF();
+    m_topicBtnRect = QRectF();
     m_avatarRect = QRectF();
 
     qreal x = padLeft;
@@ -522,6 +523,15 @@ void HeaderPainter::paintEvent(QPaintEvent *)
         paintCallButton(painter, m_infoBtnRect, m_theme.accent,
                         QStringLiteral("\uE946"),
                         m_hoveredButton == 6, m_pressedButton == 6);   // Info (circle-i)
+        rightX -= spacing;
+    }
+
+    if (m_offersTopic && !m_conversationToken.isEmpty()) {
+        qreal btnY = (h - ButtonSize) / 2.0;
+        rightX -= ButtonSize;
+        m_topicBtnRect = QRectF(rightX, btnY, ButtonSize, ButtonSize);
+        paintCallButton(painter, m_topicBtnRect, m_theme.accent, QStringLiteral("#"),   // a topic's mark everywhere
+                        m_hoveredButton == 8, m_pressedButton == 8);
         rightX -= spacing;
     }
 
@@ -1199,6 +1209,7 @@ int HeaderPainter::buttonAtPos(const QPointF &pos) const
     if (m_searchBtnRect.isValid() && m_searchBtnRect.contains(pos)) return 4;
     if (m_remindersBtnRect.isValid() && m_remindersBtnRect.contains(pos)) return 5;
     if (m_infoBtnRect.isValid() && m_infoBtnRect.contains(pos)) return 6;
+    if (m_topicBtnRect.isValid() && m_topicBtnRect.contains(pos)) return 8;
     if (m_avatarRect.isValid() && m_avatarRect.contains(pos)) return 7;
     return -1;
 }
@@ -1213,6 +1224,7 @@ QRectF HeaderPainter::buttonRect(int id) const
     case 5: return m_remindersBtnRect;
     case 6: return m_infoBtnRect;
     case 7: return m_avatarRect;
+    case 8: return m_topicBtnRect;
     default: return QRectF();
     }
 }
@@ -1228,6 +1240,7 @@ QString HeaderPainter::tooltipFor(int id) const
     case 5: return tr("Upcoming reminders");
     case 6: return tr("Conversation info");
     case 7: return tr("View picture");
+    case 8: return tr("New topic");
     default: return QString();
     }
 }
@@ -1250,6 +1263,13 @@ void HeaderPainter::showTooltipFor(int id)
     const QRect rLocal = r.toRect();
     const QPoint anchor = mapToGlobal(QPoint(rLocal.center().x(), rLocal.bottom()));
     QToolTip::showText(anchor, tip, this, rLocal);
+}
+
+void HeaderPainter::setOffersTopic(bool on)
+{
+    if (m_offersTopic == on) return;
+    m_offersTopic = on;
+    update();
 }
 
 void HeaderPainter::clearHoverState()
@@ -1299,6 +1319,7 @@ void HeaderPainter::mouseReleaseEvent(QMouseEvent *event)
     case 4: emit searchRequested(); break;
     case 5: emit remindersRequested(); break;
     case 6: emit infoRequested(); break;
+    case 8: emit newTopicRequested(); break;
     case 7: emit pictureRequested(m_conversationType, m_conversationUserId,
                                   m_conversationToken, m_conversationName); break;
     default: break;

@@ -2,6 +2,8 @@
 
 #include "core/TopicTitle.h"
 #include "painter/ThreadsPainter.h"
+#include "ui/ElidedLabel.h"
+#include "ui/HoverTip.h"
 #include "ui/SearchFieldClear.h"
 #include "ui/TopicMenu.h"
 
@@ -9,6 +11,7 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -32,21 +35,41 @@ TopicListPanel::TopicListPanel(Mode mode, QWidget *parent)
     m_new = new QPushButton(mode == Mode::Popup ? tr("New") : QStringLiteral("\uE710"), this);       // Add
     m_new->setToolTip(tr("New topic"));
     m_new->setAccessibleName(tr("New topic"));
-    m_pin = new QPushButton(mode == Mode::Popup ? tr("Keep open") : QStringLiteral("\uE70E"), this);  // ChevronUp: it folds up into the bar
+    m_pin = new QPushButton(mode == Mode::Popup ? tr("Keep open") : QStringLiteral("\uE712"), this);  // More
     m_pin->setToolTip(mode == Mode::Popup ? tr("Show the topics of this chat beside the messages")
-                                          : tr("Show the topics of this chat as a bar"));
+                                          : tr("More"));
     m_pin->setAccessibleName(m_pin->toolTip());
     for (QPushButton *b : {m_new, m_pin}) {
         b->setCursor(Qt::PointingHandCursor);
+        new talq::HoverTip(b);
         b->setFocusPolicy(Qt::NoFocus);
         if (mode == Mode::Popup) b->setFixedHeight(32);
         else                     b->setFixedSize(30, 32);
     }
 
     auto *top = new QHBoxLayout;
-    top->setContentsMargins(10, 11, 10, 11);   // as tall as the chat's header beside it
-    top->setSpacing(6);
-    top->addWidget(m_search, 1);
+    top->setSpacing(mode == Mode::Popup ? 6 : 4);
+    auto *find = top;
+    if (mode == Mode::Column) {
+        // Two rows, as high as those above the chats.
+        m_title = new talq::ElidedLabel(this);
+        m_title->setText(tr("Topics"));
+        m_chat = new talq::ElidedLabel(this);
+        auto *names = new QVBoxLayout;
+        names->setContentsMargins(0, 0, 0, 0);
+        names->setSpacing(1);
+        names->addStretch(1);
+        names->addWidget(m_title);
+        names->addWidget(m_chat);
+        names->addStretch(1);
+        top->setContentsMargins(14, 0, 10, 0);
+        top->addLayout(names, 1);
+        find = new QHBoxLayout;
+        find->setContentsMargins(10, 6, 10, 6);
+    } else {
+        top->setContentsMargins(10, 11, 10, 11);
+    }
+    find->addWidget(m_search, 1);
     top->addWidget(m_new);
     top->addWidget(m_pin);
 
@@ -56,7 +79,15 @@ TopicListPanel::TopicListPanel(Mode mode, QWidget *parent)
     const int edge = mode == Mode::Popup ? 1 : 0;   // the pop-up's border
     lay->setContentsMargins(edge, edge, edge, edge);
     lay->setSpacing(0);
-    lay->addLayout(top);
+    if (mode == Mode::Column) {
+        auto *bar = new QWidget(this);
+        bar->setFixedHeight(54);
+        bar->setLayout(top);
+        lay->addWidget(bar);
+        lay->addLayout(find);
+    } else {
+        lay->addLayout(top);
+    }
     lay->addWidget(m_list, 1);
 
     connect(m_search, &QLineEdit::textChanged, m_list, &ThreadsPainter::setFilterText);
@@ -65,8 +96,17 @@ TopicListPanel::TopicListPanel(Mode mode, QWidget *parent)
         emit newTopicRequested();
     });
     connect(m_pin, &QPushButton::clicked, this, [this]() {
-        if (m_mode == Mode::Popup) hide();
-        emit keepOpenRequested(m_mode == Mode::Popup);
+        if (m_mode == Mode::Popup) {
+            hide();
+            emit keepOpenRequested(true);
+            return;
+        }
+        QMenu menu(this);
+        QAction *tabs = menu.addAction(tr("Show as tabs above the messages"));
+        QAction *list = menu.addAction(tr("Show under the chat in the chat list"));
+        QAction *picked = menu.exec(m_pin->mapToGlobal(QPoint(0, m_pin->height() + 2)));
+        if (picked == tabs) emit keepOpenRequested(false);
+        else if (picked == list) emit listViewRequested();
     });
     connect(m_list, &ThreadsPainter::threadClicked, this, [this](int id, const QString &title) {
         if (m_mode == Mode::Popup) hide();
@@ -108,6 +148,13 @@ void TopicListPanel::setTheme(PainterTheme::Theme t)
 
 void TopicListPanel::setSelectedThreadId(int id) { m_list->setSelectedThreadId(id); }
 void TopicListPanel::setCountMuted(bool on) { m_list->setCountMuted(on); }
+
+void TopicListPanel::setChatName(const QString &name)
+{
+    if (!m_chat) return;
+    m_chat->setText(name);
+    m_title->setAccessibleName(tr("Topics of %1").arg(name));
+}
 
 void TopicListPanel::focusSearch()
 {
@@ -168,6 +215,10 @@ void TopicListPanel::restyle()
                                                     : QStringLiteral("none")));
     m_search->setStyleSheet(talq::searchclear::sidebarPillStyleSheet(t, t.bgSurface));
     talq::searchclear::retint(m_search, t);
+    if (m_title) {
+        m_title->setStyleSheet(QStringLiteral("color:%1;font-size:15px;font-weight:600;").arg(hx(t.textPrimary)));
+        m_chat->setStyleSheet(QStringLiteral("color:%1;font-size:11px;").arg(hx(t.textSecondary)));
+    }
     const QString words = QStringLiteral(
         "QPushButton { background: %1; color: %2; border: none; border-radius: 8px; padding: 0 12px;"
         "  font-size: 12px; font-weight: 600; }"

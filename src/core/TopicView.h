@@ -14,13 +14,18 @@
 
 namespace talq::topicview {
 
-enum class View { Bar, Column };
+// Where a chat's topics are: a column beside the messages, a bar above them, or under the chat in the chat list.
+enum class View { Bar, Column, List };
 
-inline QString id(View v) { return v == View::Column ? QStringLiteral("column") : QStringLiteral("bar"); }
+inline QString id(View v)
+{
+    return v == View::Column ? QStringLiteral("column") : v == View::List ? QStringLiteral("list") : QStringLiteral("bar");
+}
 inline View fromId(const QString &s, View fallback = View::Column)
 {
     if (s == QLatin1String("column")) return View::Column;
     if (s == QLatin1String("bar"))    return View::Bar;
+    if (s == QLatin1String("list"))   return View::List;
     return fallback;
 }
 

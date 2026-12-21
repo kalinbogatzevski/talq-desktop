@@ -195,6 +195,19 @@ inline int readCap(const std::vector<ReadEntry> &after, int floor, const SeenFlo
     return cap;
 }
 
+// H9 — is the next page of the room's messages needed before anything is decided? `after` holds the pages
+// read so far, `full` says that the last one was full. An unread message of another view holds the marker, and
+// with more messages after it than one page has, what was read in the open view behind that page was never looked
+// at: its seen point stood still at the page's end, whatever was read and written there (seen 2026-12-20: 118
+// unread in one topic, and the answers in General stayed unread). Pages that the marker can pass are
+// posted one by one instead. The limit keeps a backlog of weeks from being read at every message.
+constexpr int kReadPages = 6;
+inline bool readNeedsNextPage(const std::vector<ReadEntry> &after, int floor, const SeenFloors &seen, bool full,
+                              int pages)
+{
+    return full && pages < kReadPages && !after.empty() && readCap(after, floor, seen) < after.back().id;
+}
+
 // H10 — the server moves the marker to every message the user posts (files too). After a post
 // from here: where to put the marker back, or 0 to leave the server's move alone.
 //   after       the room's messages after `before`, ascending

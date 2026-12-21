@@ -4375,6 +4375,30 @@ void CallManager::declineCall()
     m_lastDeclinedTime = QDateTime::currentDateTime();
 }
 
+// The token and the peer session(s) of the call that is ending, BEFORE teardown() clears them: for a few seconds a
+// participant update that still shows one of them in the call is teardown noise, not a new call (the cooldown in
+// onIncomingCallDetected and #79 in handleParticipantJoined). Called on EVERY deliberate end, ours (hangUp) and the
+// peer's (onPeerHungUp): with only ours, a peer's hang-up left the guard unarmed, and on 2026-12-21 the peer's last
+// in-call flag rang as a call in the conversation viewed next.
+void CallManager::noteCallEndForPhantomGuard()
+{
+    m_lastHangupToken = m_callToken;
+    m_lastHangupTime  = QDateTime::currentDateTime();
+    // #79 -- also stash the peer session(s) we were in a call with. A post-hangup inCall flap from any of these is a
+    // teardown phantom even when observed under a different room token (after we rejoin the viewed room), which the
+    // token-keyed cooldown would miss.
+    m_lastHangupSids = m_peerInCallSids;
+    if (!m_remoteSessionId.isEmpty()) m_lastHangupSids.insert(m_remoteSessionId);
+    if (!m_graceLeftSid.isEmpty()) m_lastHangupSids.insert(m_graceLeftSid);
+    // A group call adopts no single peer (handleParticipantJoined), so it
+    // names every other session that was in it.
+    if (!isOneToOneCall()) {
+        for (auto it = m_participants.cbegin(); it != m_participants.cend(); ++it)
+            if (it.value() && !it.value()->isSelf())
+                m_lastHangupSids.insert(it.key());
+    }
+}
+
 void CallManager::hangUp() {
     if (m_state == Idle) return;
     qDebug() << "CallManager: hangUp from state" << m_state;
@@ -4385,21 +4409,7 @@ void CallManager::hangUp() {
     // joined the call = incoming ring". Suppress re-detection on this token for a
     // short window (see onIncomingCallDetected). Field: Kalin↔tester A, a phantom
     // incoming call from tester A fired ~2s after Kalin hung up.
-    m_lastHangupToken = m_callToken;
-    m_lastHangupTime  = QDateTime::currentDateTime();
-    // #79 -- also stash the peer session(s) we were in a call with, BEFORE
-    // teardown() clears them. A post-hangup inCall flap from any of these is a
-    // teardown phantom even when observed under a different room token (after we
-    // rejoin the viewed room), which the token-keyed cooldown would miss.
-    m_lastHangupSids = m_peerInCallSids;
-    if (!m_remoteSessionId.isEmpty()) m_lastHangupSids.insert(m_remoteSessionId);
-    // A group call adopts no single peer (handleParticipantJoined), so it
-    // names every other session that was in it.
-    if (!isOneToOneCall()) {
-        for (auto it = m_participants.cbegin(); it != m_participants.cend(); ++it)
-            if (it.value() && !it.value()->isSelf())
-                m_lastHangupSids.insert(it.key());
-    }
+    noteCallEndForPhantomGuard();
     // Tell the peer this is a DELIBERATE hangup so a 1:1 MCU call ends on their
     // side immediately, instead of waiting out the 28s peer-grace "Reconnecting"
     // hold (which exists to survive a transient drop and can't distinguish the
@@ -4436,6 +4446,8 @@ void CallManager::onPeerHungUp(const QString &sessionId)
     if (sessionId != m_remoteSessionId && sessionId != m_graceLeftSid
         && !isPeerUserSession(sessionId)) return;
     qInfo() << "CallManager: peer signalled hangup — ending 1:1 call immediately";
+    noteCallEndForPhantomGuard();
+    m_lastHangupSids.insert(sessionId);
     teardown("Call ended");
 }
 

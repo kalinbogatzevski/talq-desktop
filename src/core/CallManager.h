@@ -432,6 +432,7 @@ signals:
 
 private slots:
     void onParticipantJoinedCall(const QString &sessionId, int flags, const QString &displayName);
+    void noteCallEndForPhantomGuard();
     void onParticipantLeftCall(const QString &sessionId);
     void onPeerHungUp(const QString &sessionId);
     void onOfferReceived(const QString &fromSessionId, const QString &sdp, const QString &sid);

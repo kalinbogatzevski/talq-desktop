@@ -1220,6 +1220,14 @@ void SignalingClient::onTextMessage(const QString &msg)
                 m_participantCallFlags.clear();
                 emit callEndedForEveryone(m_currentRoom);
             }
+            // An update about a room we have already left (it was on its way while we moved to another one) says
+            // nothing about this room. Its in-call users must not become join edges here: on 2026-12-21 the
+            // person a call had just ended with, still listed in the OLD room, rang as an incoming call in the
+            // room viewed next, and answering it started a real call there.
+            const QString updateRoom = update["roomid"].toString();
+            const bool otherRoom = !updateRoom.isEmpty() && !m_currentRoom.isEmpty() && updateRoom != m_currentRoom;
+            if (otherRoom)
+                TLOG_SIG("participants update for" << updateRoom << "while in" << m_currentRoom << "-- other users ignored");
             bool sawNewPeer = false;
             for (const QJsonValue &val : users) {
                 QJsonObject user = val.toObject();
@@ -1233,6 +1241,7 @@ void SignalingClient::onTextMessage(const QString &msg)
                     emit selfCallFlagsUpdated(update["roomid"].toString(), inCall);
                     continue;
                 }
+                if (otherRoom) continue;
 
                 // Cache userid → displayName for typing indicators, and
                 // sessionId → userid for the TalQ peer-identification fallback

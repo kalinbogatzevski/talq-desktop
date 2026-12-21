@@ -1,3 +1,4 @@
+#include "core/TopicTitle.h"
 #include "SidebarPainter.h"
 #include "models/ConversationListModel.h"
 #include "core/ApiClient.h"
@@ -163,6 +164,7 @@ void SidebarPainter::setSqueezed(bool sq)
     // The same rows at the same places, headers included: the list changes between the two under the
     // pointer (it opens when the mouse comes to it), and nothing may move away from there.
     m_squeezed = sq;
+    if (!m_topics.isEmpty()) rebuildLayouts();   // the topics under the open chat stand only in the whole list
     update();
 }
 
@@ -409,7 +411,104 @@ void SidebarPainter::rebuildLayouts()
     update();
 }
 
+void SidebarPainter::setTopics(const QString &token, const QVector<SidebarTopic> &topics, int openId, bool canStart)
+{
+    QVector<SidebarTopic> all = topics;
+    if (!all.isEmpty() && canStart) all.append({ -1, tr("New topic"), 0, false, false, false });
+    if (token == m_topicsToken && openId == m_openTopic && all.size() == m_topics.size()) {
+        bool same = true;
+        for (int i = 0; i < all.size() && same; ++i)
+            same = all[i].id == m_topics[i].id && all[i].title == m_topics[i].title && all[i].unread == m_topics[i].unread
+                && all[i].mention == m_topics[i].mention && all[i].muted == m_topics[i].muted;
+        if (same) return;
+    }
+    m_topicsToken = token;
+    m_topics = all;
+    m_openTopic = openId;
+    rebuildLayouts();
+}
+
+// Under the open chat's row, as many rows as it has topics; nowhere while the list is icons.
+void SidebarPainter::insertTopicRows()
+{
+    if (m_topics.isEmpty() || m_squeezed || m_topicsToken.isEmpty() || m_topicsToken != m_selectedToken
+        || m_topicsFolded.contains(m_topicsToken)) return;
+    for (size_t i = 0; i < m_rows.size(); ++i) {
+        if (m_rows[i].isHeader() || m_rows[i].isTopic() || m_layouts[m_rows[i].layoutIndex].token != m_topicsToken) continue;
+        std::vector<talq::SidebarRow> under;
+        for (int t = 0; t < m_topics.size(); ++t) {
+            talq::SidebarRow r;
+            r.topic = t;
+            r.folderIndex = m_rows[i].folderIndex;
+            r.tagIndex = m_rows[i].tagIndex;
+            under.push_back(r);
+        }
+        m_rows.insert(m_rows.begin() + i + 1, under.begin(), under.end());
+        break;   // under its first place only (a chat may stand in two tag sections)
+    }
+    talq::assignRowGeometry(m_rows, RowHeight, HeaderHeight, TopicRowHeight);
+}
+
+void SidebarPainter::paintTopicRow(QPainter *p, const talq::SidebarRow &row, int visibleIdx)
+{
+    const SidebarTopic &t = m_topics[row.topic];
+    const qreal top = row.y - m_scrollY;
+    const qreal h = row.height;
+    const bool open = t.id >= 0 && t.id == m_openTopic;
+    const bool hovered = visibleIdx == m_hoveredRow;
+    if (open || hovered) p->fillRect(QRectF(0, top, width(), h), open ? m_theme.accentSoft : m_theme.bgHover);
+    if (open) {
+        p->setPen(Qt::NoPen);
+        p->setBrush(m_theme.accent);
+        p->drawRoundedRect(QRectF(0, top + h * 0.25, SelectionBarWidth, h * 0.5), 2, 2);
+    }
+    // Under the middle of the chat's picture: a thin line joins its topics to it.
+    const qreal stem = PainterTheme::spacingLarge + AvatarSize / 2.0;
+    p->fillRect(QRectF(stem, top, 1, h), m_theme.divider);
+    const qreal markLeft = stem + 12;
+
+    QFont markFont;
+    markFont.setPixelSize(m_theme.fontSizeNormal);
+    QString mark, name = t.title;
+    QColor markInk = m_theme.textMuted;
+    if (t.id == -1) {
+        mark = QStringLiteral("+");
+        markInk = m_theme.accentText;
+    } else if (t.id == 0) {
+        mark = QStringLiteral("\u2605");
+    } else {
+        const talq::TopicTitle tt = talq::splitTopicTitle(t.title);
+        mark = tt.icon.isEmpty() ? QStringLiteral("#") : tt.icon;
+        name = tt.name;
+    }
+    p->setFont(markFont);
+    p->setPen(markInk);
+    p->drawText(QRectF(markLeft, top, 20, h), Qt::AlignCenter, mark);
+
+    const qreal textLeft = markLeft + 26;
+    qreal textRight = width() - PainterTheme::spacingNormal;
+    if (t.unread > 0) {
+        const QRectF badge(textRight - 40, top, 40, h);
+        if (t.muted && !t.directMention) paintMutedBadge(p, t.unread, badge);
+        else                             paintUnreadBadge(p, t.unread, t.mention, t.directMention, badge);
+        textRight -= unreadBadgeWidth(t.unread) + PainterTheme::spacingSmall;
+    }
+    QFont nameFont;
+    nameFont.setPixelSize(m_theme.fontSizeSmall);
+    if (t.unread > 0 && !t.muted) nameFont.setWeight(QFont::DemiBold);
+    p->setFont(nameFont);
+    p->setPen(t.id == -1 ? m_theme.accentText : t.muted ? m_theme.textMuted : open ? m_theme.textPrimary : m_theme.textSecondary);
+    p->drawText(QRectF(textLeft, top, textRight - textLeft, h), Qt::AlignVCenter | Qt::AlignLeft,
+                QFontMetrics(nameFont).elidedText(name, Qt::ElideRight, int(textRight - textLeft)));
+}
+
 void SidebarPainter::buildVisibleRows(const QVector<int> &matching)
+{
+    buildChatRows(matching);
+    insertTopicRows();
+}
+
+void SidebarPainter::buildChatRows(const QVector<int> &matching)
 {
     m_rows.clear();
     m_tagSectionCounts.clear();
@@ -870,10 +969,10 @@ bool SidebarPainter::event(QEvent *e)
         }
         int row = rowAtY(he->pos().y());
         if (row >= 0 && row < static_cast<int>(m_rows.size())
-            && !m_rows[row].isHeader()) {
+            && !m_rows[row].isHeader() && !m_rows[row].isTopic()) {
             const ConversationLayout &cl = m_layouts[m_rows[row].layoutIndex];
-            // Icons only: the name is nowhere else.
-            if (m_squeezed || (cl.nameElided && cl.nameRect.contains(he->pos()))) {
+            // Only a name that is cut. As icons the list opens under the mouse, with the names.
+            if (!m_squeezed && cl.nameElided && cl.nameRect.contains(he->pos())) {
                 // The name comes from the server and a tooltip is rich text.
                 QToolTip::showText(he->globalPos(), talq::plainTooltipHtml(cl.displayName), this);
                 return true;
@@ -968,7 +1067,7 @@ void SidebarPainter::mousePressEvent(QMouseEvent *event)
     m_pressToken.clear();
     if (event->button() == Qt::LeftButton && m_pressRow >= 0
         && m_pressRow < static_cast<int>(m_rows.size())
-        && !m_rows[m_pressRow].isHeader())
+        && !m_rows[m_pressRow].isHeader() && !m_rows[m_pressRow].isTopic())
         m_pressToken = m_layouts[m_rows[m_pressRow].layoutIndex].token;
     event->accept(); // claim the event so release fires
 }
@@ -1092,6 +1191,20 @@ void SidebarPainter::mouseReleaseEvent(QMouseEvent *event)
         event->accept();
         return;
     }
+    if (m_rows[row].isTopic()) {
+        // Copies: what a click starts (a menu, a dialog) may outlive the rows, which change with every new message.
+        const int id = m_topics[m_rows[row].topic].id;
+        const QString title = m_topics[m_rows[row].topic].title;
+        if (pressRow == row && event->button() == Qt::LeftButton) {
+            if (id == -1) emit newTopicRequested();
+            else          emit topicClicked(id, title);
+        } else if (pressRow == row && event->button() == Qt::RightButton && id >= 0) {
+            const QPointF global = mapToGlobal(event->position());
+            emit topicMenuRequested(id, title, global.x(), global.y());
+        }
+        event->accept();
+        return;
+    }
 
     // A folder header. Checked BEFORE the tag branch below, which assumes every
     // header is a tag: it would index m_tags with tagIndex (-1 here) and
@@ -1147,12 +1260,23 @@ void SidebarPainter::mouseReleaseEvent(QMouseEvent *event)
     int modelIdx = m_rows[row].layoutIndex;
     const auto &cl = m_layouts[modelIdx];
 
+    // The fold arrow of the open chat's topics.
+    if (event->button() == Qt::LeftButton && pressRow == row && topicsFoldable(cl.token)
+        && event->position().x() >= width() - PainterTheme::spacingNormal - kFoldArrow) {
+        if (!m_topicsFolded.remove(cl.token)) m_topicsFolded.insert(cl.token);
+        rebuildLayouts();
+        event->accept();
+        return;
+    }
+
     if (event->button() == Qt::RightButton) {
         // Map to global for context menu
         QPointF global = mapToGlobal(event->position());
         emit contextMenuRequested(modelIdx, cl.notificationLevel, global.x(), global.y());
     } else if (event->button() == Qt::LeftButton) {
         m_selectedIndex = modelIdx;
+        // The topics of the chat left stay where they are until those of this one come (setTopics): nothing moves
+        // from under the pointer, for a second click either.
         m_selectedToken = cl.token;
         emit selectedIndexChanged();
         emit conversationClicked(cl.token, cl.displayName, cl.participantUserId,
@@ -1371,6 +1495,10 @@ void SidebarPainter::paintEvent(QPaintEvent *)
         if (rowBottom < vpTop || rowTop > vpBottom)
             continue;
 
+        if (row.isTopic()) {
+            paintTopicRow(&p, row, vi);
+            continue;
+        }
         if (row.isHeader()) {
             if (row.isFolderHeader())
                 paintFolderHeader(&p, row, vi);
@@ -1421,6 +1549,17 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     qreal avatarY = rowTop + (rowH - AvatarSize) / 2.0;
     qreal textLeft = padLeft + AvatarSize + PainterTheme::spacingNormal;
     qreal textRight = w - padRight;
+    // The open chat with its topics under it: an arrow at its end folds them away, and back.
+    if (topicsFoldable(cl.token)) {
+        textRight -= kFoldArrow;
+        QFont glyphs;
+        glyphs.setFamilies({ QStringLiteral("Segoe Fluent Icons"), QStringLiteral("Segoe MDL2 Assets") });
+        glyphs.setPixelSize(12);
+        p->setFont(glyphs);
+        p->setPen(m_theme.textSecondary);
+        p->drawText(QRectF(w - padRight - kFoldArrow + 4, rowTop, kFoldArrow, RowHeight), Qt::AlignCenter,
+                    m_topicsFolded.contains(cl.token) ? QStringLiteral("\uE70D") : QStringLiteral("\uE70E"));   // down, up
+    }
 
     // ── Avatar ──
     QRectF avatarRect(padLeft, avatarY, AvatarSize, AvatarSize);
@@ -2086,7 +2225,7 @@ QFont SidebarPainter::headerLabelFont() const
     return f;
 }
 
-void SidebarPainter::paintRailHeader(QPainter *p, const talq::SidebarRow &row, const QString &name, bool closed,
+void SidebarPainter::paintRailHeader(QPainter *p, const talq::SidebarRow &row, bool closed,
                                      const talq::FolderRollup &unread)
 {
     const qreal top = row.y - m_scrollY;
@@ -2100,12 +2239,8 @@ void SidebarPainter::paintRailHeader(QPainter *p, const talq::SidebarRow &row, c
         else         paintMutedBadge(p, n, at);
         return;
     }
-    QFont f = headerLabelFont();
-    f.setLetterSpacing(QFont::AbsoluteSpacing, 0);
-    p->setFont(f);
-    p->setPen(m_theme.textSecondary);
-    p->drawText(QRectF(4, top, w - 8, row.height), Qt::AlignCenter,
-                QFontMetrics(f).elidedText(name, Qt::ElideRight, static_cast<int>(w - 8)));
+    // No words over the pictures: a short line says that another group begins, its name is in the whole list.
+    p->fillRect(QRectF(w / 2.0 - 10, top + row.height / 2.0, 20, 1), m_theme.divider);
 }
 
 void SidebarPainter::paintSectionHeader(QPainter *p, const talq::SidebarRow &row)
@@ -2114,7 +2249,7 @@ void SidebarPainter::paintSectionHeader(QPainter *p, const talq::SidebarRow &row
         return;
     const SidebarTag &tag = m_tags[row.tagIndex];
     if (m_squeezed) {
-        paintRailHeader(p, row, tag.name, false, {});
+        paintRailHeader(p, row, false, {});
         return;
     }
 
@@ -2204,7 +2339,7 @@ void SidebarPainter::paintFolderHeader(QPainter *p, const talq::SidebarRow &row,
     }
 
     if (m_squeezed) {
-        paintRailHeader(p, row, isOther ? tr("Other") : m_folders[fi].name, closed, ru);
+        paintRailHeader(p, row, closed, ru);
         p->restore();
         return;
     }

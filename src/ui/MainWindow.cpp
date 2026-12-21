@@ -52,6 +52,7 @@
 #include "ui/FolderStrip.h"
 #include "ui/ListFade.h"
 #include "ui/TopicListPanel.h"
+#include "ui/TopicMenu.h"
 #include <QVariantAnimation>
 #include "painter/PainterTheme.h"
 #include "painter/BodyHtml.h"
@@ -812,20 +813,12 @@ void MainWindow::buildChatPage()
     // Warm-dispatch search field — pill-shaped, low-contrast until focused.
     m_searchField = new QLineEdit(sidebarCol);
     m_searchField->setObjectName("sbSearch");
-    m_searchField->setPlaceholderText(tr("Search\u2026"));
+    m_searchField->setPlaceholderText(tr("Search chats"));
     m_searchField->setMinimumHeight(32);
     // An "x" at the right end while there is text, and Esc clearing it. Both empty the field
     // through its textChanged, the one path into SidebarPainter::setFilterText (below).
     talq::searchclear::attach(m_searchField, PainterTheme(m_themeId));
 
-    m_homeBtn = new QPushButton(QStringLiteral("\uE80F"), sidebarCol);  // Home
-    m_homeBtn->setObjectName("sbIcon");
-    m_homeBtn->setFixedSize(30, 30);
-    m_homeBtn->setFocusPolicy(Qt::NoFocus);
-    m_homeBtn->setCursor(Qt::PointingHandCursor);
-    m_homeBtn->setToolTip(tr("Home"));
-
-    // Sort / filter trigger — funnel glyph, menu of exclusive sort & show modes.
     m_filterBtn = new QPushButton(QStringLiteral(""), sidebarCol);  // Filter (funnel)
     m_filterBtn->setObjectName("sbIcon");
     m_filterBtn->setFixedSize(30, 30);
@@ -950,10 +943,8 @@ void MainWindow::buildChatPage()
     searchRowLayout->setSpacing(4);   // the buttons stand under those of the bar above
     searchRowLayout->addWidget(m_railSearchBtn, 0, Qt::AlignLeft);
     searchRowLayout->addWidget(m_searchField, 1);
-    searchRowLayout->addWidget(m_homeBtn);
     searchRowLayout->addWidget(m_unreadBtn);
     searchRowLayout->addWidget(m_filterBtn);
-    searchRowLayout->addWidget(m_railBtn);
     auto *searchRow = m_searchRow;
 
     // ── User profile header ──
@@ -981,7 +972,7 @@ void MainWindow::buildChatPage()
     m_statusPill->setFlat(true);
     m_statusPill->setCursor(Qt::PointingHandCursor);
     m_statusPill->setFocusPolicy(Qt::NoFocus);
-    m_statusPill->setToolTip(tr("Set your status"));
+    m_statusPill->setToolTip(tr("Your status, home screen and theme"));
     connect(m_statusPill, &QPushButton::clicked, this, &MainWindow::openStatusPopover);
 
     auto *idCol = m_identityCol = new QWidget(profileBar);
@@ -1000,7 +991,7 @@ void MainWindow::buildChatPage()
                       profileAvatar->height() - m_statusDot->height());
     m_statusDot->show();
 
-    auto *newChatBtn = m_newChatBtn = new QPushButton(QStringLiteral("\uE710"), profileBar);  // Add
+    auto *newChatBtn = m_newChatBtn = new QPushButton(QStringLiteral("\uE70F"), profileBar);  // a pencil: the plus beside it is for topics
     newChatBtn->setObjectName("sbIcon");
     newChatBtn->setFixedSize(30, 30);
     newChatBtn->setFocusPolicy(Qt::NoFocus);
@@ -1035,22 +1026,6 @@ void MainWindow::buildChatPage()
             QTimer::singleShot(400, this, [this, token]() { openConversation(token); });
         });
     });
-
-    // Theme toggle \u2014 shows the icon for the destination state (sun while
-    // dark, moon while light). Same code path as Ctrl+D and the Settings
-    // checkbox; applyTheme keeps all three in sync.
-    m_themeBtn = new QPushButton(profileBar);
-    m_themeBtn->setObjectName("sbIcon");
-    m_themeBtn->setFixedSize(30, 30);
-    m_themeBtn->setFocusPolicy(Qt::NoFocus);
-    m_themeBtn->setToolTip(tr("Toggle dark/light theme (Ctrl+D)"));
-    m_themeBtn->setCursor(Qt::PointingHandCursor);
-    m_themeBtn->setText(QStringLiteral("\uE790"));   // color/palette swatch
-    m_themeBtn->setToolTip(tr("Theme: %1 (Ctrl+D to cycle)")
-                               .arg(PainterTheme::themeLabel(m_themeId)));
-    profileLayout->addWidget(m_themeBtn);
-    connect(m_themeBtn, &QPushButton::clicked, this,
-            [this]() { applyThemeId(PainterTheme::cycle(m_themeId)); });
 
     m_settingsBtn = new QPushButton(QStringLiteral("\uE713"), profileBar);     // Settings (gear)
     auto *settingsBtn = m_settingsBtn;
@@ -1124,6 +1099,15 @@ void MainWindow::buildChatPage()
     m_sidebar->setShiftStatus(m_shiftStatus);
     m_sidebar->setTheme(m_themeId);
     sidebarLayout->addWidget(m_sidebar, 1);
+    m_listTitle = new talq::ElidedLabel(profileBar);
+    static_cast<QHBoxLayout *>(profileBar->layout())->insertWidget(1, m_listTitle, 1);
+    m_listTitle->hide();
+    m_listFoot = new QWidget(sidebarCol);
+    auto *footLayout = new QHBoxLayout(m_listFoot);
+    footLayout->setContentsMargins(23, 6, 10, 10);
+    footLayout->addStretch(1);
+    sidebarLayout->addWidget(m_listFoot);
+    m_listFoot->hide();
     connect(m_sidebar, &SidebarPainter::personClicked, this, &MainWindow::startChatWith);
     // Picked: a search is over, and the list that was opened for it closes when the mouse leaves.
     const auto picked = [this]() { m_listSearch = false; };
@@ -1277,9 +1261,14 @@ void MainWindow::buildChatPage()
         refreshFolderStrip();
     });
     connect(m_folderStrip, &FolderStrip::picked, this, [this](const QString &id) {
+        // Its chats open beside it, with their names; the same folder again closes them.
+        const bool same = m_sidebar->shownFolder() == id;
         m_sidebar->setShownFolder(id);
         m_settings.setValue(QStringLiteral("Sidebar/shownFolder"), id);
         refreshFolderStrip();
+        openList(!(same && m_listOpen));
+        m_peekTicks = 0;
+        m_peekTimer.start();
     });
     connect(m_folderStrip, &FolderStrip::menuRequested, this, &MainWindow::showFolderHeaderMenu);
     connect(m_folderStrip, &FolderStrip::dropped, m_sidebar, &SidebarPainter::conversationDropped);
@@ -1320,7 +1309,7 @@ void MainWindow::buildChatPage()
     });
 
     // Home button and clickable-logo → return to welcome screen
-    connect(m_homeBtn, &QPushButton::clicked, m_sidebar, &SidebarPainter::homeRequested);
+
     connect(m_sidebar, &SidebarPainter::homeRequested, this, [this]() {
         // Home hides the composer, so a recording left running here kept the microphone open with
         // no control. Going Home leaves the room: the recording ends and goes where it started.
@@ -1614,6 +1603,10 @@ void MainWindow::buildChatPage()
         connect(list, &TopicListPanel::topicChosen, this, &MainWindow::topicPicked);
         connect(list, &TopicListPanel::newTopicRequested, this, &MainWindow::createNewTopic);
         connect(list, &TopicListPanel::keepOpenRequested, this, &MainWindow::setTopicColumnWanted);
+        connect(list, &TopicListPanel::listViewRequested, this, [this]() {
+            talq::topicview::setViewFor(m_settings, m_activeConvToken, talq::topicview::View::List);
+            applyTopicView();
+        });
         connect(list, &TopicListPanel::subscribedTopicsRequested, this, &MainWindow::showFollowedTopics);
         connect(list, &TopicListPanel::searchLeft, this, [this]() { if (m_composer) m_composer->setFocus(); });
     }
@@ -3072,6 +3065,25 @@ void MainWindow::buildChatPage()
     // #182: the first scan of a room opened from the chat list decides where it opens.
     connect(m_threads, &ThreadListModel::topicsScanned, this, &MainWindow::maybeOpenUnreadTopic);
     connect(m_threads, &ThreadListModel::loadingChanged, this, &MainWindow::applyTopicView);
+    connect(m_threads, &QAbstractItemModel::modelReset, this, &MainWindow::pushTopicsToList);
+    connect(m_threads, &QAbstractItemModel::dataChanged, this, &MainWindow::pushTopicsToList);
+    connect(m_threads, &QAbstractItemModel::rowsInserted, this, &MainWindow::pushTopicsToList);
+    connect(m_threads, &QAbstractItemModel::rowsRemoved, this, &MainWindow::pushTopicsToList);
+    connect(m_sidebar, &SidebarPainter::topicClicked, this, &MainWindow::topicPicked);
+    connect(m_sidebar, &SidebarPainter::newTopicRequested, this, &MainWindow::createNewTopic);
+    connect(m_sidebar, &SidebarPainter::topicMenuRequested, this, [this](int id, QString title, qreal x, qreal y) {
+        if (id == 0) {
+            // The main chat's row: where this chat's topics are, the way back from the list.
+            QMenu menu(this);
+            QAction *column = menu.addAction(tr("Show the topics beside the chat list"));
+            QAction *tabs = menu.addAction(tr("Show the topics as tabs above the messages"));
+            QAction *picked = menu.exec(QPoint(int(x), int(y)));
+            if (picked == column || picked == tabs) setTopicColumnWanted(picked == column);
+            return;
+        }
+        talq::showTopicMenu(this, m_threads, id, title, m_auth->hasThreadsSupport(), QPoint(int(x), int(y)),
+                            [this]() { showFollowedTopics(); });
+    });
 
     // Keep header updated with typing/call state
     connect(m_signaling, &SignalingClient::typingUserChanged, this, [this]() {
@@ -3794,6 +3806,7 @@ void MainWindow::buildSearchBar(QWidget *chatCol)
         m_searchInput->selectAll();
     });
 
+    connect(m_header, &HeaderPainter::newTopicRequested, this, &MainWindow::createNewTopic);
     connect(m_header, &HeaderPainter::remindersRequested,
             this, &MainWindow::openUpcomingReminders);
 
@@ -3979,18 +3992,28 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     return QMainWindow::eventFilter(obj, event);
 }
 
-// Ctrl+Shift+L, the arrow, the filter menu, the edge dragged away. Where the list follows the topics,
-// that holds for the chat that is open; otherwise it is the choice from now on.
+// Ctrl+Shift+L, the arrow, the pin, the filter menu, the edge dragged away. Opened, the list stays open, in
+// every chat and after a restart, until it is made small again: then it goes on as before, which where the list
+// follows the topics means small for the chat that is open.
 void MainWindow::setSidebarSqueezed(bool on)
 {
     using namespace talq::topicview;
     if (m_sidebarSqueezed == on && m_splitter->sizes().value(0) > 0) return;
-    if (listMode(m_settings) == ListMode::WithTopics) {
-        m_listByHand = on;
+    const QString followed = QStringLiteral("Sidebar/pinnedFromTopics");
+    const bool follows = listMode(m_settings) == ListMode::WithTopics;
+    if (follows && on) {
+        m_listByHand = true;
         applyTopicView();
         return;
     }
-    m_settings.setValue(listModeKey(), id(on ? ListMode::Icons : ListMode::Full));
+    if (on && m_settings.value(followed, false).toBool()) {
+        m_settings.setValue(listModeKey(), id(ListMode::WithTopics));
+        m_listByHand = true;
+    } else {
+        m_settings.setValue(listModeKey(), id(on ? ListMode::Icons : ListMode::Full));
+        m_listByHand.reset();
+    }
+    m_settings.setValue(followed, follows);
     noteSettingsChange("chat_list");
     applyTopicView();
 }
@@ -4000,12 +4023,13 @@ void MainWindow::showSidebarSqueezed(bool rail)
 {
     endListPeek();
     m_sidebarSqueezed = rail;
+    m_stripOn = rail && folderStripWanted();
+    m_stripShown = m_stripOn ? FolderStrip::kWidth : 0;
+    m_sidebar->setFolderStrip(m_stripOn);
+    arrangeHeader();
     showListLooks(rail);
     placeSidebar();
     m_splitter->setCollapsible(0, !rail);
-    const bool strip = rail && folderStripWanted();
-    m_stripShown = strip ? FolderStrip::kWidth : 0;
-    m_sidebar->setFolderStrip(strip);
     m_sidebarHost->setMinimumWidth(rail ? railWidth() : 200);
     m_sidebarHost->setMaximumWidth(rail ? railWidth() : 500);
     // Under the mouse already: it opens when that comes back, not now.
@@ -4022,9 +4046,11 @@ void MainWindow::showListLooks(bool rail)
         m_searchField->clear();
     m_sidebar->setSqueezed(rail);
 
-    for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_homeBtn, m_unreadBtn, m_filterBtn,
-                                                        m_settingsBtn, m_themeBtn, m_newChatBtn, m_identityCol, m_railBtn })
+    for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_unreadBtn, m_filterBtn, m_railBtn })
         if (w) w->setVisible(!rail);
+    m_newChatBtn->setVisible(!rail);
+    m_identityCol->setVisible(!rail && !m_stripOn);
+    nameChatList(rail);
     m_railSearchBtn->setVisible(rail);
 
     const bool open = !rail && m_sidebarSqueezed;   // only while the mouse is on it
@@ -4032,6 +4058,64 @@ void MainWindow::showListLooks(bool rail)
     const QString what = open ? tr("Keep the whole chat list open") : tr("Show icons and counters only");
     m_railBtn->setToolTip(what + QStringLiteral(" (Ctrl+Shift+L)"));
     m_railBtn->setAccessibleName(what);
+}
+
+void MainWindow::arrangeHeader()
+{
+    auto *top = static_cast<QHBoxLayout *>(m_profileBar->layout());
+    const auto put = [](QHBoxLayout *row, QWidget *w) {
+        if (w->parentWidget() != row->parentWidget()) w->setParent(row->parentWidget());
+        row->removeWidget(w);
+        row->addWidget(w);
+        w->show();
+    };
+    if (m_stripOn) {
+        // The user is on the strip; here stands whose chats these are.
+        m_folderStrip->setHead(m_profileAvatarLabel);
+        m_folderStrip->setFoot(m_settingsBtn);
+    } else {
+        m_folderStrip->setHead(nullptr);
+        m_folderStrip->setFoot(nullptr);
+        if (m_profileAvatarLabel->parentWidget() != m_profileBar) {
+            m_profileAvatarLabel->setParent(m_profileBar);
+            top->insertWidget(0, m_profileAvatarLabel, 0, Qt::AlignLeft | Qt::AlignVCenter);
+            m_profileAvatarLabel->show();
+        }
+    }
+    put(top, m_newChatBtn);
+    if (!m_stripOn) {
+        if (m_sidebarSqueezed) {
+            auto *under = static_cast<QHBoxLayout *>(m_listFoot->layout());
+            if (m_settingsBtn->parentWidget() != m_listFoot) m_settingsBtn->setParent(m_listFoot);
+            under->insertWidget(0, m_settingsBtn);
+            m_settingsBtn->show();
+        } else {
+            put(top, m_settingsBtn);
+        }
+    }
+    put(top, m_railBtn);
+    m_listFoot->setVisible(m_sidebarSqueezed && !m_stripOn);
+    const PainterTheme t(m_themeId);
+    m_statusDot->setRingColor(m_stripOn ? t.bgPrimary : t.bgSidebar);
+}
+
+void MainWindow::nameChatList(bool rail)
+{
+    QString name = tr("All chats");
+    const QString shown = m_sidebar->shownFolder();
+    for (const FolderStrip::Item &it : m_folderStrip->items())
+        if (it.id == shown && it.id != QLatin1String(SidebarPainter::kAllChats)) name = it.name;
+    // Over the icons a small word, in the middle of them; over the open list its title.
+    m_listTitle->setText(rail ? tr("Chats") : name);
+    m_listTitle->setFixedWidth(rail ? talq::topicview::kRailWidth : QWIDGETSIZE_MAX);
+    m_listTitle->setMinimumWidth(rail ? talq::topicview::kRailWidth : 0);
+    m_listTitle->setAlignment(rail ? Qt::AlignCenter : Qt::AlignLeft | Qt::AlignVCenter);
+    m_listTitle->setVisible(m_stripOn);
+    if (!m_stripOn) rail = false;
+    m_profileBar->layout()->setContentsMargins(!m_stripOn ? 20 : rail ? 0 : 22, 9, m_stripOn && rail ? 0 : 10, 9);
+    const PainterTheme t(m_themeId);
+    m_listTitle->setStyleSheet(QStringLiteral("color:%1;font-size:%2px;font-weight:600;")
+        .arg((rail ? t.textSecondary : t.textPrimary).name(), rail ? QStringLiteral("11") : QStringLiteral("15")));
 }
 
 void MainWindow::placeSidebar()
@@ -4081,10 +4165,11 @@ void MainWindow::refreshFolderStrip()
                        talq::foldericons::glyph(talq::foldericons::iconOf(m_settings, s.folders[i].id, s.folders[i].name)),
                        m_sidebar->stripRollup(i) });
     if (m_sidebar->stripRollup(talq::kFolderOther).count > 0 || m_sidebar->shownFolder().isEmpty())
-        items.append({ QString(), tr("Other"), QStringLiteral("\uE712"), m_sidebar->stripRollup(talq::kFolderOther) });
+        items.append({ QString(), tr("Other"), QStringLiteral("\uE8FD"), m_sidebar->stripRollup(talq::kFolderOther) });
     const QString in = s.assign.value(m_activeConvToken);
     m_folderStrip->setItems(items, m_sidebar->shownFolder(),
                             m_activeConvToken.isEmpty() ? QStringLiteral("-") : talq::folderIndexOf(s, in) >= 0 ? in : QString());
+    nameChatList(!m_listOpen);
 }
 
 // Every row keeps its place and the list is drawn at its full width from the start: only more or less of
@@ -4181,7 +4266,9 @@ void MainWindow::checkListPeek()
         }
         return;
     }
-    const bool held = on || QApplication::activePopupWidget() || QApplication::activeModalWidget()
+    // A folder was clicked: the mouse is on the strip, and going on to the list.
+    const bool onStrip = m_stripOn && QRect(-m_stripShown, 0, m_stripShown, m_sidebarCol->height()).contains(at);
+    const bool held = on || onStrip || QApplication::activePopupWidget() || QApplication::activeModalWidget()
         || QGuiApplication::mouseButtons() != Qt::NoButton || m_sidebar->isDragInProgress()
         // Another window in front is no end of a search: its text would be lost.
         || (m_listSearch && (m_searchField->hasFocus() || !isActiveWindow()));
@@ -4267,6 +4354,7 @@ void MainWindow::endGlide()
     done->stop();
     done->deleteLater();
     if (const auto end = std::exchange(m_glideEnd, {})) end();
+    pushTopicsToList();   // the column is there, or gone, only now
 }
 
 int MainWindow::fullSidebarWidth() const
@@ -4297,14 +4385,22 @@ void MainWindow::applyTopicView()
     using namespace talq::topicview;
     if (m_splitterSaveDebounce && m_splitterSaveDebounce->isActive()) return;   // an edge is being dragged: it calls here
     const bool columnNow = m_glide ? m_glideColumn : m_topicColumn->isVisibleTo(m_splitter);
-    bool wanted = m_showTopics && viewFor(m_settings, m_activeConvToken) == View::Column;
-    // A chat without topics has the bar, with its "+ New topic". Between two chats that have them the
-    // column stays where it is while the new one's topics load.
+    // Under the chat in the list: the column only while the list is icons by choice, where there is no room for them.
+    const bool inList = topicsInList();
+    bool wanted = m_showTopics && (inList ? listMode(m_settings) == ListMode::Icons || m_listByHand.value_or(false)
+                                          : viewFor(m_settings, m_activeConvToken) == View::Column);
+    // A chat without topics has neither: its first one is started from the header. Between two chats that have
+    // them the column, or the bar, stays where it is while the new one's topics load.
+    const bool any = m_threads->hasTopics();
+    bool bar = m_showTopics && (any || (m_threads->isLoading() && !m_topicTabBar->isHidden()));
+    m_header->setOffersTopic(m_showTopics && !any && !m_threads->isLoading());
     if (wanted && !m_threads->hasTopics())
         wanted = columnNow && m_threads->isLoading();
 
     const int total = m_splitter->width();
     const Layout now = layoutFor(total, fullSidebarWidth(), listMode(m_settings), m_listByHand, wanted, railWidth());
+    // In the list, but it is icons and there is no room beside it for the column: the bar, or they would be nowhere.
+    if (inList && !(now.rail && !now.column)) bar = false;
     if (m_glide) {
         if (now.rail == m_sidebarSqueezed && now.column == m_glideColumn && total == m_glideTotal)
             return;      // on its way there; opening a chat asks several times
@@ -4318,7 +4414,7 @@ void MainWindow::applyTopicView()
         const bool glide = m_chatMode && isVisible() && !isMinimized() && total > 0 && !dragged
             && m_stack->currentWidget() == m_chatPage
             && !talq::animationsOff(m_settings.value(QStringLiteral("reduceMotion"), false).toBool());
-        m_topicTabBar->setVisible(m_showTopics && !now.column);
+        m_topicTabBar->setVisible(bar && !now.column);
         if (now.column && !columnNow) m_topicPopup->hide();
         if (glide) {
             glideTo(now.rail, now.column, list, topics);
@@ -4327,12 +4423,13 @@ void MainWindow::applyTopicView()
     }
     if (now.rail != m_sidebarSqueezed || dragged)
         showSidebarSqueezed(now.rail);
-    m_topicTabBar->setVisible(m_showTopics && !now.column);
+    m_topicTabBar->setVisible(bar && !now.column);
     if (now.column != columnNow)
         m_topicColumn->setVisible(now.column);
     const QList<int> sizes = m_splitter->sizes();
     if (sizes.value(0) != list || (now.column && sizes.value(1) != topics))
         m_splitter->setSizes({ list, topics, qMax(1, total - list - topics) });
+    pushTopicsToList();
 }
 
 void MainWindow::openTopicList()
@@ -4535,6 +4632,9 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
     }
 
     if (token != m_activeConvToken) m_listByHand.reset();   // what was done by hand was for that chat
+    // The open chat again, from one of its topics: that is its main chat, for the topic list and the message
+    // field too. The messages alone changed, and the field still named the topic.
+    else if (m_activeThreadId > 0) closeThread();
     m_activeConvToken = token;
     m_stripRefresh.start();     // which folder it is in
     // Transcribe: no control in a federated room (the file is on another server),
@@ -4568,6 +4668,7 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
     }
 
     m_header->setConversationName(name);
+    m_topicColumn->setChatName(name);
     m_header->setConversationUserId(userId);
     // Opening a chat should not wait for the next poll to learn whether this
     // colleague is working. observe() fetches immediately for an id it has
@@ -4709,6 +4810,7 @@ void MainWindow::openThread(int threadId, const QString &title)
     // read. The chips come through here and never did, so the model only
     // learned of topics opened from the old side panel.
     if (m_threads) m_threads->selectTopic(threadId);
+    pushTopicsToList();
 }
 
 // #182: a room clicked in the chat list whose unread messages are only in topics opens on the topic
@@ -4744,6 +4846,31 @@ void MainWindow::maybeOpenUnreadTopic(const QString &token, bool scanOk)
     openThread(threadId, m_threads->titleForThread(threadId));
 }
 
+bool MainWindow::topicsInList() const
+{
+    return m_showTopics && m_threads && m_threads->hasTopics()
+        && talq::topicview::viewFor(m_settings, m_activeConvToken) == talq::topicview::View::List;
+}
+
+void MainWindow::pushTopicsToList()
+{
+    QVector<SidebarPainter::SidebarTopic> rows;
+    if (topicsInList() && !(m_topicColumn && m_topicColumn->isVisible())) {
+        for (int i = 0; i < m_threads->rowCount(); ++i) {
+            const QModelIndex x = m_threads->index(i);
+            const bool main = x.data(ThreadListModel::IsAllMessagesRole).toBool();
+            SidebarPainter::SidebarTopic t;
+            t.id = main ? 0 : x.data(ThreadListModel::ThreadIdRole).toInt();
+            t.title = main ? tr("Main chat") : x.data(ThreadListModel::TitleRole).toString();
+            if (t.title.isEmpty()) t.title = tr("Thread %1").arg(t.id);
+            t.unread = x.data(ThreadListModel::UnreadCountRole).toInt();
+            t.muted = !main && x.data(ThreadListModel::NotificationLevelRole).toInt() == 3;
+            rows.append(t);
+        }
+    }
+    m_sidebar->setTopics(m_activeConvToken, rows, m_activeThreadId, m_auth && m_auth->hasThreadsSupport());
+}
+
 void MainWindow::closeThread()
 {
     m_activeThreadId = 0;
@@ -4756,6 +4883,7 @@ void MainWindow::closeThread()
     m_topicColumn->setSelectedThreadId(0);
     m_topicPopup->setSelectedThreadId(0);
     if (m_threads) m_threads->selectTopic(0);
+    pushTopicsToList();
 }
 
 void MainWindow::updateTopicMode(bool active)
@@ -5861,6 +5989,7 @@ void MainWindow::restyleChrome()
     if (m_sidebarCol)
         for (auto *b : m_sidebarCol->findChildren<QPushButton*>(QStringLiteral("sbIcon")))
             b->setStyleSheet(iconQSS);
+    if (m_settingsBtn) m_settingsBtn->setStyleSheet(iconQSS);     // on the strip it is no child of the list
 
     // Filter trigger: tint accent while a non-default sort/filter is active so
     // the funnel reads as "engaged" without opening the menu.
@@ -5896,8 +6025,8 @@ void MainWindow::restyleChrome()
         QPalette ground = palette();
         ground.setColor(QPalette::Window, t.bgSidebar);
         m_sidebarCol->setPalette(ground);
-        m_statusDot->setRingColor(t.bgSidebar);
-        if (auto *av = m_sidebarCol->findChild<QLabel*>(QStringLiteral("sbAvatar")))
+        m_statusDot->setRingColor(m_stripOn ? t.bgPrimary : t.bgSidebar);
+        if (auto *av = m_profileAvatarLabel)
             av->setStyleSheet(QString("border-radius:18px;background:%1;")
                                   .arg(hx(t.accentText)));
     }
@@ -6425,6 +6554,7 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     m_header->setTheme(t);
     m_chatPainter->setTheme(t);
     m_topicColumn->setTheme(t);
+    nameChatList(m_sidebarSqueezed && !m_listOpen);
     m_folderStrip->setTheme(t);
     m_topicPopup->setTheme(t);
     if (m_callWindow) m_callWindow->setTheme(t);
@@ -6439,9 +6569,6 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
         buildWelcomeContent();
     else
         m_welcomeDirty = true;
-    if (m_themeBtn)
-        m_themeBtn->setToolTip(tr("Theme: %1 (Ctrl+D to cycle)")
-                                   .arg(PainterTheme::themeLabel(t)));
     // A theme another device chose is applied quietly (the change itself is the sign); a pick here
     // (Settings, Ctrl+D, the sidebar swatch) is a local change for settings sync.
     if (!fromSync) {
@@ -6680,9 +6807,15 @@ void MainWindow::loadProfileAvatar(QLabel *avatarLabel)
 
 void MainWindow::openStatusPopover()
 {
-    if (!m_statusPopover)
+    if (!m_statusPopover) {
         m_statusPopover = new StatusPopover(m_userStatus, this);
-    if (m_profileBar) {
+        m_statusPopover->addCommand(tr("Home screen"), true, [this]() { emit m_sidebar->homeRequested(); });
+        m_statusPopover->addCommand(tr("Change theme") + QStringLiteral("   Ctrl+D"), false,
+                                    [this]() { applyThemeId(PainterTheme::cycle(m_themeId)); });
+    }
+    if (m_stripOn) {
+        m_statusPopover->popupNear(QRect(m_profileAvatarLabel->mapToGlobal(QPoint(0, 0)), m_profileAvatarLabel->size()));
+    } else if (m_profileBar) {
         const QRect anchor(m_profileBar->mapToGlobal(QPoint(0, 0)),
                            m_profileBar->size());
         m_statusPopover->popupNear(anchor);
@@ -8613,6 +8746,7 @@ void MainWindow::applySyncedSettings(const talq::settingssync::LocalMap &values)
                 m_callManager->applyBackgroundSettings();
         } else if (key == QLatin1String("chat_list")) {
             m_settings.setValue(talq::topicview::listModeKey(), v.token);
+            m_settings.remove(QStringLiteral("Sidebar/pinnedFromTopics"));
             m_listByHand.reset();
             applyTopicView();
         } else if (key == QLatin1String("topic_view")) {

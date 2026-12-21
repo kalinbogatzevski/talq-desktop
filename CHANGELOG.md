@@ -1,5 +1,63 @@
 # Changelog
 
+## v1.11.9 "Koleda" — BETA (2026-12-21)
+
+### Fixed
+* **No false incoming call right after a call ends.** When the other person hung up first, TalQ could show their call
+  ringing again a second later, in the chat you were looking at. Answering it started a real call in that chat, and
+  its members were called. Now a call that has just ended never rings again, in any chat.
+
+## v1.11.8 "Koleda" — BETA (2026-12-21)
+
+### Improved
+* **Fold the topics under the open chat**: with topics shown under their chat, a small arrow at the right of the open
+  chat folds them away, and brings them back.
+
+## v1.11.7 "Koleda" — BETA (2026-12-21)
+
+### New
+* **Topics under their chat, in the chat list**: a third choice in Settings > Appearance > Topics of a chat, or in the
+  ⋯ menu above the topics. The open chat's topics stand under it, with their unread numbers; a click opens one, a right
+  click opens its menu, and the last row starts a new topic. While the chat list is icons they stand beside it.
+
+## v1.11.6 "Koleda" — BETA (2026-12-20)
+
+### Improved
+* **No row of tabs in a chat without topics.** "Main chat" alone told nothing and took space. The **#** at the top of the
+  chat starts its first topic.
+* **The + for a new topic says what it is** when the mouse comes to it, and so do the buttons beside it.
+
+## v1.11.5 "Koleda" — BETA (2026-12-20)
+
+### Improved
+* **Every list says what it is.** The topics have the title "Topics" with the name of their chat under it, and the open
+  chat list has the name of its folder. Chats and topics now start at the same height.
+* **A click on a folder opens its chats**, with their names, beside the folders. Another click on it closes them.
+* **Your picture and the settings are always in reach**: while the chat list is icons, your picture stands above the
+  folders and the settings below them. Without folders, the settings are under the icons.
+* **A calmer header above the chats.** A pencil starts a new chat; the plus is only for topics. The home screen and the
+  theme are in the menu that opens from your picture (Ctrl+D still changes the theme).
+* **The pin keeps the chat list open in every chat**, and after a restart, until you minify it.
+* **The numbers on the folders are filled**, like those of the chats, and easy to see.
+* The arrow above the topics is now a menu with words: "Show as tabs above the messages".
+
+### Fixed
+* **A click on the open chat while one of its topics is open** showed the main chat, but the message field and the list
+  of topics still named the topic. A message went to the main chat, as shown; now the names say so too.
+
+### Removed
+* The small name labels under the mouse on folders and on chats shown as icons.
+
+## v1.11.4 "Koleda" — BETA (2026-12-20)
+
+### Fixed
+* **The main chat no longer keeps an unread number for messages you have read and answered.** It happened in a busy
+  group: with many unread messages waiting in one topic, what you read in the main chat or in another topic was not
+  counted as read any more. The group's own number in the chat list is right again too.
+
+### Improved
+* **No words above the pictures** while the chat list is icons and grouped by tags: a short line parts the groups.
+
 ## v1.11.3 "Koleda" — BETA (2026-12-20)
 
 ### New

@@ -37,10 +37,13 @@ struct SidebarRow {
     // kFolderOther = the built-in Other section. Set on a folder HEADER and on
     // every conversation row under it, so a drop onto either resolves the same.
     int folderIndex = -1;
+    // A topic of the open chat, under its row (SidebarPainter::setTopics): its index there. -1 = not one.
+    int topic = -1;
     double y = 0;           // top edge in CONTENT coordinates (not viewport)
     int height = 0;
 
-    bool isHeader() const { return layoutIndex < 0; }
+    bool isHeader() const { return layoutIndex < 0 && topic < 0; }
+    bool isTopic() const { return topic >= 0; }
     // Header kinds. A header is exactly one of: tag header (tagIndex only),
     // folder header (folderIndex only). Test the KIND before reading either index.
     bool isFolderHeader() const { return isHeader() && folderIndex != -1; }
@@ -50,11 +53,11 @@ struct SidebarRow {
 // Stamp y/height onto every row, top to bottom. Headers take headerH,
 // conversations convH. Call after the row list is built and ordered; nothing
 // else may set y.
-inline void assignRowGeometry(std::vector<SidebarRow> &rows, int convH, int headerH)
+inline void assignRowGeometry(std::vector<SidebarRow> &rows, int convH, int headerH, int topicH = 34)
 {
     double y = 0;
     for (SidebarRow &r : rows) {
-        r.height = r.isHeader() ? headerH : convH;
+        r.height = r.isTopic() ? topicH : r.isHeader() ? headerH : convH;
         r.y = y;
         y += r.height;
     }

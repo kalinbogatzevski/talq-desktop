@@ -131,12 +131,20 @@ public:
     bool folderStripWanted() const;
     int  railWidth() const;              // the icons, and the folders beside them
     void refreshFolderStrip();
+    // Where the own picture, "new chat", the settings and the pin stand: above the whole list. Beside the folders'
+    // strip the picture and the settings are on it, and the list has a title; without one the settings are at the
+    // icons' foot.
+    void arrangeHeader();
+    void nameChatList(bool rail);            // the title beside the strip: whose chats these are
     void endListPeek();                  // at once: the layout itself changes
     int fullSidebarWidth() const;
     // Bar or column for the open chat's topics (core/TopicView.h). Called again when the window or the
     // chat list changes width: the column gives way to the bar when the messages would get too narrow.
     void applyTopicView();
     void setTopicColumnWanted(bool column);
+    // The open chat's topics to the chat list, when they are shown there (else none).
+    void pushTopicsToList();
+    bool topicsInList() const;
     void topicPicked(int threadId, const QString &title);
     void showFollowedTopics();
     void openTopicList();                  // Ctrl+T
@@ -473,6 +481,9 @@ private:
     qint64 m_lastActivationStatusRefreshMs = 0;
     QWidget *m_sidebarHost = nullptr;        // the chat list's pane in the splitter, empty:
     class FolderStrip *m_folderStrip = nullptr;
+    bool m_stripOn = false;                  // the layout has it (m_stripShown may still slide)
+    QLabel *m_listTitle = nullptr;
+    QWidget *m_listFoot = nullptr;           // the settings under the icons, where there is no strip
     int  m_stripShown = 0;                   // how much of the folders' strip is out
     QTimer m_stripRefresh;
     QWidget *m_sidebarCol = nullptr;         // ...the list lies over it (placeSidebar), so it can be wider
@@ -492,10 +503,8 @@ private:
     StatusDot *m_statusDot = nullptr;        // overlay on own avatar
     StatusPopover *m_statusPopover = nullptr;
     QPushButton *m_settingsBtn = nullptr;
-    QPushButton *m_themeBtn = nullptr;
     QWidget *m_profileBar = nullptr;
     QWidget *m_searchRow = nullptr;
-    QPushButton *m_homeBtn = nullptr;
     QPushButton *m_filterBtn = nullptr;     // sidebar sort/filter menu trigger
     QPushButton *m_unreadBtn = nullptr;     // one-tap Unread view; mirrors the filter in restyleChrome
     // The view a tap of m_unreadBtn left (SidebarPainter::FilterMode, 0 = FilterAll); "back" goes

@@ -5140,18 +5140,23 @@ void MessageListModel::syncReadMarker(const QString &token)
             m_readSyncDismiss = false;
     }
 
-    // The room's messages after the floor, oldest first: at once (timeout 0), and without
+    requestReadPage(run, run.floorId, dismiss);
+}
+
+void MessageListModel::requestReadPage(const ReadRun &run, int from, bool dismiss)
+{
+    // The room's messages after `from`, oldest first: at once (timeout 0), and without
     // moving the marker or touching the user's status. No threadId: every view counts.
     QUrlQuery params;
     params.addQueryItem("lookIntoFuture", "1");
-    params.addQueryItem("lastKnownMessageId", QString::number(run.floorId));
+    params.addQueryItem("lastKnownMessageId", QString::number(from));
     params.addQueryItem("limit", QString::number(kChatPageLimit));
     params.addQueryItem("timeout", "0");
     params.addQueryItem("includeLastKnown", "0");
     params.addQueryItem("setReadMarker", "0");
     params.addQueryItem("markNotificationsAsRead", dismiss ? QStringLiteral("1") : QStringLiteral("0"));
     params.addQueryItem("noStatusUpdate", "1");
-    QNetworkReply *reply = m_api->getRaw("apps/spreed/api/v1/chat/" + token, params);
+    QNetworkReply *reply = m_api->getRaw("apps/spreed/api/v1/chat/" + run.token, params);
     connect(reply, &QNetworkReply::finished, this, [this, reply, run]() { onReadWindow(reply, run); });
 }
 
@@ -5161,7 +5166,7 @@ bool MessageListModel::runViewStillOpen(const ReadRun &run) const
         && m_threadId == run.viewThreadId && m_hideThreadMessages == run.viewHide;
 }
 
-void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
+void MessageListModel::onReadWindow(QNetworkReply *reply, ReadRun run)
 {
     reply->deleteLater();
     {
@@ -5202,17 +5207,20 @@ void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
     const bool haveRoom = m_conversations && m_conversations->conversationForToken(run.token, &room);
     // Ours: the room's own actor is this user, as the room list judges it (Conversation.cpp).
     const QString me = (haveRoom && !room.actorId.isEmpty()) ? room.actorId : m_api->davUser();
+    const int pageFloor = run.entries.empty() ? run.floorId : run.entries.back().id;
     std::vector<talq::ReadEntry> after;
     after.reserve(size_t(page.size()));
     for (const QJsonValue &v : page) {
         const QJsonObject o = v.toObject();
         talq::ReadEntry e;
         e.id = o.value(QStringLiteral("id")).toInt();
-        if (e.id <= run.floorId) continue;
+        if (e.id <= pageFloor) continue;
         // The topic, by Message::fromJson's rule: threadId comes on every message, and only
         // isThread says the message is in a topic.
         e.bucket = o.value(QStringLiteral("isThread")).toBool()
             ? o.value(QStringLiteral("threadId")).toInt() : 0;
+        if (e.bucket > 0 && !run.titles.contains(e.bucket))
+            run.titles.insert(e.bucket, o.value(QStringLiteral("threadTitle")).toString());
         const bool own = o.value(QStringLiteral("actorType")).toString() == QLatin1String("users")
             && o.value(QStringLiteral("actorId")).toString() == me;
         const std::string type = o.value(QStringLiteral("messageType")).toString().toStdString();
@@ -5238,11 +5246,22 @@ void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
     // goes in as a row that does not count, so the cap may pass it and the next window
     // starts after it.
     const int lastGiven = reply->rawHeader("X-Chat-Last-Given").toInt();
-    const bool cutShort = lastGiven > (after.empty() ? run.floorId : after.back().id);
+    const bool cutShort = lastGiven > (after.empty() ? pageFloor : after.back().id);
     if (cutShort) {
         talq::ReadEntry tail;
         tail.id = lastGiven;
         after.push_back(tail);
+    }
+    // The window may not reach the room's end.
+    const bool full = page.size() >= kChatPageLimit || cutShort;
+    run.entries.insert(run.entries.end(), after.begin(), after.end());
+    after.swap(run.entries);
+    ++run.pages;
+    if (m_threadsModel
+        && talq::readNeedsNextPage(after, run.floorId, m_threadsModel->seenFloors(run.token), full, run.pages)) {
+        after.swap(run.entries);
+        requestReadPage(run, run.entries.back().id, false);
+        return;
     }
 
     // The open view: what it has loaded is seen now (H9), never what it has not. Its seen point
@@ -5278,8 +5297,6 @@ void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
     const talq::SeenFloors seen = m_threadsModel ? m_threadsModel->seenFloors(run.token)
                                                  : talq::SeenFloors();
     const int capEnd = talq::readCap(after, run.floorId, seen);
-    // The window may not reach the room's end.
-    const bool full = page.size() >= kChatPageLimit || cutShort;
     // A full window read to its end: there may be more after it.
     const bool more = full && !after.empty() && capEnd == after.back().id;
     const int windowEnd = after.empty() ? run.floorId : after.back().id;
@@ -5295,15 +5312,7 @@ void MessageListModel::onReadWindow(QNetworkReply *reply, const ReadRun &run)
     // It is in a topic the bar does not show (the server lists only the most recently active
     // topics): put it in the bar, or nothing here could ever read it.
     if (blockerBucket > 0 && run.token == m_token && m_threadsModel) {
-        QString title;
-        for (const QJsonValue &v : page) {
-            const QJsonObject o = v.toObject();
-            if (o.value(QStringLiteral("id")).toInt() == blockerId) {
-                title = o.value(QStringLiteral("threadTitle")).toString();
-                break;
-            }
-        }
-        m_threadsModel->ensureTopicListed(run.token, blockerBucket, blockerId, title);
+        m_threadsModel->ensureTopicListed(run.token, blockerBucket, blockerId, run.titles.value(blockerBucket));
     }
 
     auto sit = m_readSyncs.find(run.token);

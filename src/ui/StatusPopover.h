@@ -3,6 +3,7 @@
 #include <QWidget>
 #include <QDialog>
 #include <QColor>
+#include <functional>
 #include "core/UserStatusManager.h"
 
 class QLineEdit;
@@ -47,6 +48,9 @@ public:
     // Position above/below an anchor (the profile bar) and show.
     void popupNear(const QRect &anchorGlobal);
 
+    // A line at its foot, for what is not about the status. `closes`: the menu goes with the click.
+    void addCommand(const QString &text, bool closes, const std::function<void()> &run);
+
 protected:
     // Dismiss on click-away (lost activation), like a real dropdown —
     // except while the emoji picker child popup is the one taking focus.
@@ -72,6 +76,7 @@ private:
     QComboBox    *m_clear = nullptr;
     QWidget      *m_presetHost = nullptr;
     QVBoxLayout  *m_presetLay = nullptr;
+    bool          m_hasCommands = false;
     QLabel       *m_err = nullptr;
     QString       m_icon;                 // chosen custom emoji
     bool          m_emojiOpen = false;    // emoji picker is the focus thief

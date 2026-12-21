@@ -195,6 +195,9 @@ public:
     static constexpr char kConversationMime[] = "application/x-talq-conversation-token";
     static constexpr char kAllChats[] = "*";
     void setFolderStrip(bool on);
+    // The open chat's topics, under its row (topics shown in the list). id 0 = its main chat; an empty list: none.
+    struct SidebarTopic { int id = 0; QString title; int unread = 0; bool mention = false; bool directMention = false; bool muted = false; };
+    void setTopics(const QString &token, const QVector<SidebarTopic> &topics, int openId, bool canStart);
     void setShownFolder(const QString &folderId);       // kAllChats, a folder's id, or empty: in no folder
     QString shownFolder() const;                        // kAllChats when that folder is gone
     // What the strip shows: every chat that is not archived, whatever is searched or filtered in the list.
@@ -234,6 +237,10 @@ signals:
     void contextMenuRequested(int modelIndex, int notificationLevel, qreal globalX, qreal globalY);
 
     void homeRequested();
+    // A topic under the open chat: picked (0 = the main chat), its menu, or "New topic".
+    void topicClicked(int id, const QString &title);
+    void topicMenuRequested(int id, const QString &title, qreal globalX, qreal globalY);
+    void newTopicRequested();
 
     // A tag section header was clicked. Collapsed state is SERVER-persisted
     // (PUT /tags/{id}/collapsed), so the painter reports the intent and lets
@@ -283,6 +290,7 @@ private:
     // header is a label, and at full row height a few sections would push the
     // conversations themselves off the screen.
     static constexpr int HeaderHeight = 28;
+    static constexpr int TopicRowHeight = 34;
     static constexpr int AvatarSize = 44;      // matches Theme.avatarSize
     static constexpr int BadgeHeight = PainterTheme::badgeHeight;
     static constexpr int BadgeFontSize = PainterTheme::badgeFontSize;
@@ -301,8 +309,8 @@ private:
     void paintAvatarMarked(QPainter *p, const ConversationLayout &cl, const QRectF &avatarRect);
     void paintSectionHeader(QPainter *p, const talq::SidebarRow &row);   // TAG header
     void paintFolderHeader(QPainter *p, const talq::SidebarRow &row, int visibleIdx);
-    // Either header in the strip of icons: its name, small, or while it is closed what is unread in it.
-    void paintRailHeader(QPainter *p, const talq::SidebarRow &row, const QString &name, bool closed,
+    // Either header in the strip of icons: a short line, or while it is closed what is unread in it.
+    void paintRailHeader(QPainter *p, const talq::SidebarRow &row, bool closed,
                          const talq::FolderRollup &unread);
     // The eyebrow label font shared by the tag and the folder header.
     QFont headerLabelFont() const;
@@ -319,6 +327,7 @@ private:
     // Builds m_rows from m_layouts: flat when grouping is off (identical to
     // 0.64 behaviour), grouped into tag sections when tag grouping is on, or
     // into folder sections (buildFolderRows) when folder grouping is on.
+    void buildChatRows(const QVector<int> &matching);
     void buildVisibleRows(const QVector<int> &matching);
     void buildFolderRows(const QVector<int> &matching, int rowH);
     // Folder grouping is actually in force: the mode and at least one folder.
@@ -378,6 +387,14 @@ private:
     PainterTheme::Theme m_themeId = PainterTheme::Theme::Vivid;
     int m_selectedIndex = -1;
     QString m_selectedToken;
+    QString m_topicsToken;
+    QVector<SidebarTopic> m_topics;      // with a last row for "New topic" (id -1) when that may be done
+    int m_openTopic = 0;
+    QSet<QString> m_topicsFolded;        // open chats whose topics were folded by hand (this run)
+    bool topicsFoldable(const QString &token) const { return !m_squeezed && !m_topics.isEmpty() && token == m_topicsToken && token == m_selectedToken; }
+    static constexpr int kFoldArrow = 26;
+    void insertTopicRows();
+    void paintTopicRow(QPainter *p, const talq::SidebarRow &row, int visibleIdx);
     bool m_squeezed = false;
     bool m_folderStrip = false;
     QString m_shownFolder = QLatin1String(kAllChats);

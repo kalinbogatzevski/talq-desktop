@@ -11,7 +11,6 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QToolTip>
 #include <QWheelEvent>
 
 FolderStrip::FolderStrip(QWidget *parent) : QWidget(parent)
@@ -38,17 +37,39 @@ void FolderStrip::setItems(const QVector<Item> &items, const QString &shown, con
     update();
 }
 
+void FolderStrip::setHead(QWidget *w)
+{
+    m_head = w;
+    placeEnds();
+}
+
+void FolderStrip::setFoot(QWidget *w)
+{
+    m_foot = w;
+    placeEnds();
+}
+
+void FolderStrip::placeEnds()
+{
+    for (QWidget *w : { m_head.data(), m_foot.data() }) {
+        if (!w) continue;
+        if (w->parentWidget() != this) w->setParent(this);
+        w->move((kWidth - w->width()) / 2, w == m_head ? 9 : height() - w->height() - 10);
+        w->show();
+    }
+}
+
 int FolderStrip::itemAt(const QPointF &pos) const
 {
-    const int y = int(pos.y()) + m_scroll - kTop;
-    if (y < 0 || pos.x() < 0 || pos.x() >= width()) return -1;
+    if (!middle().contains(pos.toPoint())) return -1;
+    const int y = int(pos.y()) + m_scroll - kHead;
     const int i = y / kItemHeight;
     return i < m_items.size() ? i : -1;
 }
 
 void FolderStrip::scrollTo(int y)
 {
-    m_scroll = qBound(0, y, qMax(0, 2 * kTop + int(m_items.size()) * kItemHeight - height()));
+    m_scroll = qBound(0, y, qMax(0, int(m_items.size()) * kItemHeight - middle().height()));
 }
 
 // A name that does not fit is broken once, at a space; what is still too long ends in "…".
@@ -70,6 +91,8 @@ void FolderStrip::paintEvent(QPaintEvent *)
     p.fillRect(rect(), m_theme.bgPrimary);
     p.fillRect(QRect(width() - 1, 0, 1, height()), m_theme.divider);
 
+    p.setClipRect(middle());
+
     QFont glyphs;
     glyphs.setFamilies({ QStringLiteral("Segoe Fluent Icons"), QStringLiteral("Segoe MDL2 Assets") });
     glyphs.setPixelSize(22);
@@ -81,7 +104,7 @@ void FolderStrip::paintEvent(QPaintEvent *)
 
     for (int i = 0; i < m_items.size(); ++i) {
         const Item &it = m_items[i];
-        const QRectF box(5, kTop + i * kItemHeight - m_scroll, width() - 11, kItemHeight - 4);
+        const QRectF box(5, kHead + i * kItemHeight - m_scroll, width() - 11, kItemHeight - 4);
         if (box.bottom() < 0 || box.top() > height()) continue;
         const bool on = it.id == m_shown;
         if (on || i == m_hovered || i == m_dropOn) {
@@ -110,23 +133,14 @@ void FolderStrip::paintEvent(QPaintEvent *)
         const bool loud = talq::rollupShowsBadge(it.unread);
         const int n = loud ? it.unread.unread : it.unread.muted;
         const QString text = n > 99 ? QStringLiteral("99+") : QString::number(n);
-        if (loud && !it.unread.mention) {
-            // A sum is no call for attention of its own: the chats in it have the filled counts. On "All" it would
-            // only repeat them once more.
-            if (it.id != QLatin1String(SidebarPainter::kAllChats)) {
-                p.setFont(counts);
-                p.setPen(on ? m_theme.accentSoftInk : m_theme.accentText);
-                p.drawText(QRectF(icon.right() + 1, icon.top() - 2, 24, 14), Qt::AlignLeft | Qt::AlignVCenter, text);
-            }
-        } else if (!loud && talq::rollupShowsMuted(it.unread)) {
-            if (it.id != QLatin1String(SidebarPainter::kAllChats)) {
-                p.setFont(names);
-                p.setPen(m_theme.textSecondary);
-                p.drawText(QRectF(icon.right() + 1, icon.top() - 2, 24, 14), Qt::AlignLeft | Qt::AlignVCenter, text);
-            }
-        } else if (loud) {
-            // Somebody asks for you: that one is filled here too.
-            const QColor fill = it.unread.directMention ? m_theme.danger : m_theme.amber;
+        // Filled like the chats' own, or it is not seen. Not on "All", which would only repeat the folders' sums,
+        // but for a mention.
+        if ((loud || talq::rollupShowsMuted(it.unread))
+            && (it.unread.mention || it.id != QLatin1String(SidebarPainter::kAllChats))) {
+            const QColor fill = !loud                   ? m_theme.mutedBadge
+                              : it.unread.directMention ? m_theme.danger
+                              : it.unread.mention       ? m_theme.amber
+                                                        : m_theme.accent;
             const qreal h = PainterTheme::badgeHeight, w = qMax(h, QFontMetrics(counts).horizontalAdvance(text) + 9.0);
             const QRectF pill(qMin(icon.right() - 5, box.right() - w - 1), box.top() + 3, w, h);
             // Ringed in its ground, so it reads on the icon.
@@ -184,20 +198,8 @@ void FolderStrip::wheelEvent(QWheelEvent *e)
 
 void FolderStrip::resizeEvent(QResizeEvent *)
 {
+    placeEnds();
     scrollTo(m_scroll);
-}
-
-bool FolderStrip::event(QEvent *e)
-{
-    if (e->type() == QEvent::ToolTip) {
-        auto *he = static_cast<QHelpEvent *>(e);
-        const int at = itemAt(he->pos());
-        if (at < 0) QToolTip::hideText();
-        // A name is what the user typed, and a tooltip is rich text.
-        else        QToolTip::showText(he->globalPos(), talq::plainTooltipHtml(m_items[at].name), this);
-        return true;
-    }
-    return QWidget::event(e);
 }
 
 void FolderStrip::dragEnterEvent(QDragEnterEvent *e)

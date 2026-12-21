@@ -101,6 +101,9 @@ public:
     // the header keeps rendering presence exactly as it does today.
     void setShiftStatus(ShiftStatusService *shiftStatus);
 
+    // The chat has no topics yet: the way to its first one is here, not in a bar of its own.
+    void setOffersTopic(bool on);
+
 signals:
     void backClicked();
     void audioCallClicked();
@@ -108,6 +111,7 @@ signals:
     void searchRequested();
     void remindersRequested();
     void infoRequested();
+    void newTopicRequested();
     // The conversation's picture was clicked. Carries what the owner needs to name
     // it: a one-to-one chat (type 1) is the peer's picture, anything else is the
     // room's, by token.
@@ -137,6 +141,8 @@ private:
     QRectF m_searchBtnRect;
     QRectF m_remindersBtnRect;
     QRectF m_infoBtnRect;
+    QRectF m_topicBtnRect;
+    bool   m_offersTopic = false;
     QRectF m_avatarRect;         // the conversation's picture (button id 7: opens it large)
     // Title-label geometry as last painted (set in the same place as the
     // elide, read back in HoverMove below the buttonAtPos check) so a long

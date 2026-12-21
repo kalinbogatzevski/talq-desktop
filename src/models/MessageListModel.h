@@ -531,8 +531,13 @@ private:
         int viewNewest = 0;
         bool seenView = false;   // raise the view's seen point over what it has loaded
         bool moveDivider = false;
+        // What its pages held so far (readNeedsNextPage), and the titles of the topics in them.
+        std::vector<talq::ReadEntry> entries;
+        QHash<int, QString> titles;
+        int pages = 0;
     };
-    void onReadWindow(QNetworkReply *reply, const ReadRun &run);
+    void requestReadPage(const ReadRun &run, int from, bool dismiss);
+    void onReadWindow(QNetworkReply *reply, ReadRun run);
     // Before a POST: the server's marker now (the room list's can be 30 s old), then the POST.
     void confirmAndPostRead(const ReadRun &run, int target, bool more,
                             const std::vector<talq::ReadEntry> &after, int windowEnd);

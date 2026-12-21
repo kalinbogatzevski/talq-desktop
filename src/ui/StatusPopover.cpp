@@ -244,6 +244,26 @@ void StatusPopover::buildUi()
     setFixedWidth(290);
 }
 
+void StatusPopover::addCommand(const QString &text, bool closes, const std::function<void()> &run)
+{
+    auto *root = static_cast<QVBoxLayout *>(layout());
+    if (!m_hasCommands) {
+        auto *div = new QFrame(this);
+        div->setObjectName("stDiv");
+        div->setFrameShape(QFrame::HLine);
+        root->addWidget(div);
+        m_hasCommands = true;
+    }
+    auto *b = new QPushButton(text, this);
+    b->setCursor(Qt::PointingHandCursor);
+    b->setAutoDefault(false);
+    connect(b, &QPushButton::clicked, this, [this, closes, run]() {
+        if (closes) accept();
+        run();
+    });
+    root->addWidget(b);
+}
+
 void StatusPopover::rebuildPresets()
 {
     while (QLayoutItem *it = m_presetLay->takeAt(0)) {

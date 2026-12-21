@@ -1,5 +1,6 @@
 #include "TopicTabBar.h"
 
+#include "ui/HoverTip.h"
 #include "core/TopicOrder.h"
 #include "core/TopicTitle.h"
 #include "core/TooltipText.h"
@@ -76,6 +77,7 @@ TopicTabBar::TopicTabBar(QWidget *parent)
     m_addBtn->setFocusPolicy(Qt::NoFocus);
     m_addBtn->setToolTip(tr("New topic"));
     m_addBtn->setAccessibleName(tr("New topic"));
+    new talq::HoverTip(m_addBtn);
     connect(m_addBtn, &QPushButton::clicked, this, &TopicTabBar::newTopicRequested);
     outer->addWidget(m_addBtn, 0, Qt::AlignVCenter);
 
@@ -84,6 +86,7 @@ TopicTabBar::TopicTabBar(QWidget *parent)
     m_listBtn->setCursor(Qt::PointingHandCursor);
     m_listBtn->setFocusPolicy(Qt::NoFocus);
     m_listBtn->setToolTip(tr("All topics (Ctrl+T)"));
+    new talq::HoverTip(m_listBtn);
     connect(m_listBtn, &QPushButton::clicked, this, &TopicTabBar::listRequested);
     outer->addWidget(m_listBtn, 0, Qt::AlignVCenter);
 
@@ -367,11 +370,12 @@ void TopicTabBar::rebuild()
     m_addBtn->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
     if (any) m_addBtn->setFixedSize(28, 28);
     else     m_addBtn->setFixedHeight(28);
-    m_addBtn->setStyleSheet(QStringLiteral(
+    const QString addLooks = QStringLiteral(
         "QPushButton { background: transparent; color: %1; border: 1px dashed %1;"
         "  border-radius: 14px; padding: 0 %3px; font-size: %4px; font-weight: 600; }"
         "QPushButton:hover { background: %2; }")
-        .arg(c.accent, c.hoverBg).arg(any ? 0 : 14).arg(any ? 15 : 12));
+        .arg(c.accent, c.hoverBg).arg(any ? 0 : 14).arg(any ? 15 : 12);
+    if (m_addBtn->styleSheet() != addLooks) m_addBtn->setStyleSheet(addLooks);
     if (!any) {
         m_order.clear();
         m_orderHeld = false;
