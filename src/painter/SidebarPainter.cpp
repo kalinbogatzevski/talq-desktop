@@ -11,6 +11,8 @@
 #include "core/TooltipText.h"
 #include "EmojiTextRenderer.h"
 #include "VectorIcons.h"
+#include <QStyleHints>
+#include <QGuiApplication>
 #include <QApplication>
 #include <QCursor>
 #include <QDrag>
@@ -154,6 +156,7 @@ void SidebarPainter::setSelectedIndex(int idx)
     if (m_selectedIndex == idx) return;
     m_selectedIndex = idx;
     m_selectedToken = (idx >= 0 && idx < m_layouts.size()) ? m_layouts[idx].token : QString();
+    refreshFilterForSelection();
     update();
     emit selectedIndexChanged();
 }
@@ -188,11 +191,16 @@ void SidebarPainter::setSortMode(int mode)
     rebuildLayouts();
 }
 
+void SidebarPainter::refreshFilterForSelection()
+{
+    if (m_filterMode == FilterAll && m_tagFilterId.isEmpty()) return;
+    QTimer::singleShot(QGuiApplication::styleHints()->mouseDoubleClickInterval(), this, [this]() { rebuildLayouts(); });
+}
+
 void SidebarPainter::setFilterMode(int mode)
 {
     if (m_filterMode == mode) return;
     m_filterMode = mode;
-    m_keptUnreadToken.clear();   // a chat read before "Unread" was picked does not come in with it
     rebuildLayouts();
 }
 
@@ -311,6 +319,12 @@ void SidebarPainter::rebuildLayouts()
         // Filtering them out here rather than per-case is deliberate: an
         // archived room must not reappear just because it is unread, a
         // favourite, or a group. That is the whole point of archiving it.
+        // The open chat is never hidden by a view or a tag (owner, 2026-12-21); a search shows only what matches.
+        if (!prevSelectedToken.isEmpty() && cl.token == prevSelectedToken) {
+            matching.append(i);
+            continue;
+        }
+
         if (cl.isArchived != (m_filterMode == FilterArchived))
             continue;
 
@@ -318,13 +332,7 @@ void SidebarPainter::rebuildLayouts()
         switch (m_filterMode) {
         // Any unread badge on the row, the grey (muted) count too: news in a muted chat is still
         // unread, only quieter (owner, 2026-12-06). "Unread first" keeps the coloured number.
-        case FilterUnread: {
-            const bool unread = cl.unreadCount > 0 || cl.mutedCount > 0;
-            const bool open = !prevSelectedToken.isEmpty() && cl.token == prevSelectedToken;
-            if (open && unread) m_keptUnreadToken = cl.token;
-            modeOk = unread || (open && cl.token == m_keptUnreadToken);
-            break;
-        }
+        case FilterUnread:    modeOk = cl.unreadCount > 0 || cl.mutedCount > 0; break;
         case FilterFavorites: modeOk = cl.isFavorite;               break;
         case FilterDirect:    modeOk = cl.conversationType == 1;    break;  // OneToOne
         case FilterGroups:    modeOk = cl.conversationType == 2
@@ -1285,8 +1293,7 @@ void SidebarPainter::mouseReleaseEvent(QMouseEvent *event)
         // The topics of the chat left stay where they are until those of this one come (setTopics): nothing moves
         // from under the pointer, for a second click either.
         m_selectedToken = cl.token;
-        // Opened from "Unread": it stays listed while it is open, also once it is read.
-        if (m_filterMode == FilterUnread && (cl.unreadCount > 0 || cl.mutedCount > 0)) m_keptUnreadToken = cl.token;
+        refreshFilterForSelection();
         emit selectedIndexChanged();
         emit conversationClicked(cl.token, cl.displayName, cl.participantUserId,
                                  cl.conversationType, cl.userStatus,

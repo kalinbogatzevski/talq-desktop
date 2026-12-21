@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.11.12 "Koleda" — BETA (2026-12-21)
+
+### Fixed
+* **The open chat is never hidden from the list.** With "Unread" or any other filter or tag on, the chat you have open
+  stays in the list, read or not, and leaves only when you open another one. 1.11.11 still hid it when it was already
+  read. A search shows only what matches, as before.
+
 ## v1.11.11 "Koleda" — BETA (2026-12-21)
 
 ### Improved
