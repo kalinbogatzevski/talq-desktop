@@ -335,12 +335,12 @@ QMenuBar::item:selected { background:@{bgHover}; border-radius:@{rS}px; }
 /* ── Scrollbars: calm, thin, warm ── */
 QScrollBar:vertical { background:transparent; width:11px; margin:2px; }
 QScrollBar::handle:vertical {
-    background:@{handle}; border-radius:4px; min-height:28px;
+    background:@{handle}; border-radius:3px; min-height:28px;   /* above half the 7 px drawn, Qt leaves it square */
 }
 QScrollBar::handle:vertical:hover { background:@{inkMuted}; }
 QScrollBar:horizontal { background:transparent; height:11px; margin:2px; }
 QScrollBar::handle:horizontal {
-    background:@{handle}; border-radius:4px; min-width:28px;
+    background:@{handle}; border-radius:3px; min-width:28px;
 }
 QScrollBar::handle:horizontal:hover { background:@{inkMuted}; }
 QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; }

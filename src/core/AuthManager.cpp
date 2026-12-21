@@ -568,6 +568,7 @@ void AuthManager::fetchServerInfo()
         const QJsonObject threadRead = caps.value(QStringLiteral("talq_thread_read")).toObject();
         m_capabilities.setThreadRead(threadRead.value(QStringLiteral("version")).toInt(0),
                                      threadRead.value(QStringLiteral("push")).toBool(false));
+        m_capabilities.setNotifyPush(caps.contains(QStringLiteral("notify_push")));
 
         qDebug() << "Server info: NC" << m_ncVersion << "Talk" << m_talkVersion
                  << "Signaling:" << m_signalingMode

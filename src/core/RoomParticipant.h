@@ -14,4 +14,5 @@ struct RoomParticipant {
     int     participantType = User;
     qint64  attendeeId = 0; // stable per-room id used by participant endpoints
     QString status;         // online / away / dnd / offline / ""
+    QString actorType;      // users / groups / circles / guests / emails / federated_users / ...
 };

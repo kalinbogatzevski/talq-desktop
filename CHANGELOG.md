@@ -1,5 +1,54 @@
 # Changelog
 
+## v1.12.0 "Koleda" — STABLE (2026-12-21)
+
+It brings the 1.11.x line to everyone, and more: a home page worth looking at, a new window for a chat's members and
+details, topics you can find, a chat list that makes room, and a new Settings window.
+
+Everyone on 1.10.0 gets all of the below. If you ran the 1.11.12 beta, the home page and Chat info are new for you.
+
+### Home
+* **A new home page.** While no chat is open you see a painted night: a greeting, the chats that wait for you, and five
+  planets on a line of light that show how things are: the server, calls, notifications, video, and your desk phone or
+  the version. A planet that has gone dark says in plain words what is wrong, and a click on any of them shows the
+  details.
+
+### Chat info
+* **A new window for a chat's members, picture, files and bots**, built like Settings. One field finds a member and adds
+  somebody new, every member has a visible menu, and the keyboard reaches everything.
+* **Undo** for most changes: a person added or removed, a moderator made, a name, a description, a picture.
+* **Files**: find one by its name, look further back, and see pictures inside TalQ.
+* **When something does not work, it says why**, and offers to try again.
+* A changed name or description is no longer lost when the window is closed before it is saved, and a phone's photo used
+  as the picture is the right way up.
+
+### Topics
+* **Topics stand beside the chat list**, with the last message, the time and what is unread. You can have them under
+  their chat or as a bar above the messages instead: Settings > Appearance, or the ⋯ menu above the topics.
+* **Find one quickly**: Ctrl+T, a few letters, Enter. Alt+Shift+Down goes to the next topic with unread messages.
+* **Rename a topic** with a right-click, and give it an icon: an emoji at the start of its name.
+* Muted topics come last, and "General" is now called "Main chat". A chat without topics has no empty row of tabs.
+
+### Chat list
+* **Icons and counters when room is needed.** Open a chat with topics and the list shrinks to icons; move the mouse there
+  and it opens over what is beside it. The pin keeps it open, Ctrl+Shift+L changes it by hand.
+* **Folders at the left edge** while the list is icons, each with an icon of its own and its unread number.
+* **The open chat always stays in the list**, whatever view or filter is on.
+* A calmer header: a pencil starts a new chat, and the home page and the theme are in the menu behind your picture.
+
+### Settings
+* **A new Settings window**: all sections in a list on the left, a search for any setting, and small pictures of the
+  themes. The microphone and the camera are used only while you look at their settings.
+* **Say what went wrong with the debug log**, in the field above "Send debug log".
+* With "Keep my settings in sync" on, the choices for the chat list and the topics follow you too.
+
+### Fixed
+* **No false incoming call right after a call ends.** TalQ could show a call ringing that had just been hung up, and
+  answering it called everybody in the chat you were looking at.
+* **The camera and microphone switch off when a call ends.** On some computers the camera light stayed on.
+* **The main chat no longer keeps an unread number** for messages you have read and answered.
+* **A message goes where its name says**: with a topic open, a click on its chat left the topic's name above the main chat.
+
 ## v1.11.12 "Koleda" — BETA (2026-12-21)
 
 ### Fixed

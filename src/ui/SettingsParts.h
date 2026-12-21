@@ -39,6 +39,19 @@ inline const PainterTheme &theme()
     return held;
 }
 
+// Fields, drop-downs and buttons with an edge that can be seen (3:1), and hints in a field that can be read (4.5:1).
+// For a window's own sheet; the app's sheet draws both much fainter.
+inline QString controlSheet(const PainterTheme &t)
+{
+    const auto hx = [](const QColor &c) { return c.name(QColor::HexRgb); };
+    return QStringLiteral(
+        "QPushButton[variant=\"default\"], QComboBox { border: 1px solid %1; }"
+        "QPushButton[variant=\"default\"]:hover, QComboBox:hover, QPushButton[variant=\"default\"]:focus { border-color: %2; }"
+        "QPushButton[variant=\"default\"]:disabled { border-color: %3; }"
+        "QLineEdit, QPlainTextEdit { placeholder-text-color: %4; }")
+        .arg(hx(t.textMuted), hx(t.accent), hx(t.divider), hx(t.textSecondary));
+}
+
 // An on/off switch. A check box in everything but its looks, so keyboard, screen reader and every
 // existing handler work as they did.
 class Switch : public QCheckBox

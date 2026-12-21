@@ -1,0 +1,6 @@
+<RCC>
+  <qresource prefix="/home">
+    <!-- The home page's painting (ui/HomeScene.cpp): 2560x1440, made for the ISPCQ Universe page. -->
+    <file alias="home.jpg">home/home.jpg</file>
+  </qresource>
+</RCC>

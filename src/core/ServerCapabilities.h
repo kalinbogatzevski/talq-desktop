@@ -137,7 +137,12 @@ public:
         m_fetched = false;
         m_threadReadVersion = 0;
         m_threadReadPush = false;
+        m_notifyPush = false;
     }
+
+    // The server has the notify_push service (its own capabilities key, outside `spreed`).
+    void setNotifyPush(bool on) { m_notifyPush = on; }
+    bool hasNotifyPush() const { return m_notifyPush; }
 
     // The server app that keeps per-topic seen positions across the user's devices
     // (`capabilities.talq_thread_read = { version, push }`, outside `spreed`). Set on every
@@ -215,6 +220,7 @@ private:
     bool m_fetched = false;
     int m_threadReadVersion = 0;
     bool m_threadReadPush = false;
+    bool m_notifyPush = false;
 };
 
 // True iff this conversation is a voice room, i.e. one the client should join

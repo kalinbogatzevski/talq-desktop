@@ -42,6 +42,7 @@ public:
     // desk phone's, for the home board's pairing prompt.
     void selectBackground();
     void selectPhone();
+    void selectNotifications();
     // 0.52.14 — MainWindow drives the manual "Update now" button's status text
     // (e.g. "Update found — installing…", "You're up to date"); auto-reverts.
     void setUpdateNowStatus(const QString &text);

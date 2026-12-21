@@ -8,9 +8,14 @@
 #include "core/ShiftStatusService.h"
 #include "painter/PainterTheme.h"
 #include "ui/ImageViewerDialog.h"
+#include "ui/LineList.h"
 #include "ui/ScreenFit.h"
+#include "ui/SettingsParts.h"
+#include "ui/TitleBarTint.h"
 #include "ui/SearchFieldClear.h"
 
+#include <QAccessible>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QCursor>
 #include <QEvent>
@@ -20,20 +25,27 @@
 #include <QLabel>
 #include <QLocale>
 #include <QLineEdit>
-#include <QListWidget>
-#include <QListWidgetItem>
+#include <QIntValidator>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
 #include <QImage>
+#include <QImageReader>
+#include <QKeyEvent>
+#include <QPlainTextEdit>
 #include <QNetworkReply>
 #include <QDateTime>
+#include <QDir>
 #include <QPushButton>
 #include <QProgressBar>
 #include <QScreen>
 #include <QScrollArea>
+#include <QTextDocument>
+#include <utility>
+#include <QElapsedTimer>
+#include <QShortcut>
 #include <QShowEvent>
 #include <QStackedWidget>
 #include <QStyle>
@@ -50,20 +62,6 @@
 #include <QSettings>
 
 namespace {
-constexpr int kAttendeeIdRole    = Qt::UserRole + 1;
-constexpr int kActorIdRole       = Qt::UserRole + 2;
-constexpr int kParticipantTypeRole = Qt::UserRole + 3;
-// The bare display name. item->text() is the whole composed row -- name, id,
-// role and shift suffix -- and is not a name anyone should be handed.
-// +5 rather than +4: the search list below already claims +4, and although the
-// two roles live on different widgets, reusing the number is how they stop
-// living on different widgets one refactor from now.
-constexpr int kDisplayNameRole   = Qt::UserRole + 5;
-// Which kind of thing the search hit is - "users" / "groups" / "circles".
-// Carried on the item so the add call can tell the server what it is being
-// given; without it every id was sent as though it were an account.
-constexpr int kUserSourceRole     = Qt::UserRole + 4;
-
 // Resolve the active theme (single source of truth = PainterTheme), so the
 // bot chrome below tints from the user's theme accent rather than a hardcoded
 // dark-theme literal. Reads the same QSettings key MainWindow/SettingsDialog
@@ -78,57 +76,72 @@ PainterTheme activeTheme()
     return PainterTheme(PainterTheme::themeFromId(id, PainterTheme::Theme::Vivid));
 }
 
-// The picture preview next to the name is a fixed 56 px label. A group chat
-// (talq::isGroupConversation: Group and Public) is a ROUNDED SQUARE whose
-// radius is a quarter of the side, the house idiom shared with the sidebar and
-// the chat header; every other room type keeps the disc it always had.
-constexpr int kAvatarPx = 56;
-constexpr int avatarRadiusPx(int roomType)
-{
-    return talq::isGroupConversation(roomType) ? kAvatarPx / 4 : kAvatarPx / 2;
-}
+// The chat's picture in its two places: the column on the left and "Name and picture". A group is a ROUNDED
+// SQUARE whose radius is a quarter of the side, as in the chat list and the chat's header; anything else a disc.
+constexpr int kAvatarPx = 72;
+constexpr int kNavAvatarPx = 36;
+constexpr int kNoteToSelf = 6;
+constexpr int kLongestDescription = 2000;   // the server's limit
 
-QPixmap makeBotIcon(int sizePx)
+QPixmap roundedPicture(const QImage &img, int px, int roomType, qreal dpr)
 {
-    const PainterTheme th = activeTheme();
-    QPixmap pm(sizePx, sizePx);
-    pm.fill(Qt::transparent);
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(Qt::NoPen);
-    p.setBrush(th.accent);
-    // Inset 0.5px so the antialiased edge is not clipped at the pixmap's
-    // right/bottom boundary (drawing the full 0..sizePx bounds cuts it).
-    p.drawEllipse(QRectF(0.5, 0.5, sizePx - 1.0, sizePx - 1.0));
-    QFont f;
-    f.setPixelSize(int(sizePx * 0.55));
-    f.setWeight(QFont::Black);
-    p.setFont(f);
-    p.setPen(th.controlInk);
-    p.drawText(QRect(0, 0, sizePx, sizePx), Qt::AlignCenter, QStringLiteral("B"));
+    const int side = qRound(px * dpr);
+    QPixmap pm = QPixmap::fromImage(PainterTheme::cropToRoundedSquare(
+        img, side, talq::isGroupConversation(roomType) ? side / 4 : side / 2));
+    pm.setDevicePixelRatio(dpr);
     return pm;
 }
 
-// Self-contained primary-button QSS built from theme tokens (accent fill +
-// control-ink text, hover/pressed shift within the accent). Set directly on
-// the button so it wins over the selector-less `background` that leaks in from
-// m_botsContainer / the inherited dialog QSS and can't reach the global
-// AppStyle "primary" variant from here.
-QString primaryButtonStyle(const QString &extra = QString())
+QPixmap letterPicture(const QString &name, int px, int roomType, qreal dpr)
 {
     const PainterTheme th = activeTheme();
-    auto n = [](const QColor &c){ return c.name(QColor::HexRgb); };
-    return QStringLiteral(
-        // font-weight converged onto AppStyle's variant="primary" (600, not
-        // 700) -- radius/padding/font-size/hover already matched exactly.
-        "QPushButton { background: %1; color: %2;"
-        "  font-weight: 600; font-size: 12px; border: none;"
-        "  border-radius: 8px; padding: 8px 18px; %5 }"
-        "QPushButton:hover   { background: %3; }"
-        "QPushButton:pressed { background: %4; }")
-        .arg(n(th.accent), n(th.inkOn(th.accent)),
-             n(th.accent.lighter(115)), n(th.accent.darker(115)), extra);
+    QImage img(qRound(px * dpr), qRound(px * dpr), QImage::Format_ARGB32_Premultiplied);
+    const QColor fill = PainterTheme::authorColor(name);
+    img.fill(fill);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing);
+    QFont f = QApplication::font();
+    f.setPixelSize(qRound(px * dpr * 0.42));
+    f.setWeight(QFont::DemiBold);
+    p.setFont(f);
+    p.setPen(th.inkOn(fill));
+    p.drawText(img.rect(), Qt::AlignCenter, name.trimmed().isEmpty() ? QStringLiteral("#") : name.trimmed().left(1).toUpper());
+    p.end();
+    return roundedPicture(img, px, roomType, dpr);
 }
+
+// A picture from the server; a drawing (a group without a picture of its own) is made at the size asked for.
+QImage decodePicture(const QByteArray &bytes, int px)
+{
+    QBuffer buffer;
+    buffer.setData(bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer);
+    if (reader.format().startsWith("svg"))
+        reader.setScaledSize(talq::avatarpaths::rasterSizeForVector(reader.size(), px));
+    return reader.read();
+}
+
+// A person, as against a group or a team that is in the room as such.
+bool isPerson(const QString &actorType) { return actorType.isEmpty() || actorType == QLatin1String("users"); }
+
+// The row a list shows when it could not be read.
+const QString kRetry = QStringLiteral("//retry");
+const QString kRetrySearch = QStringLiteral("//retry-search");
+const QString kFurther = QStringLiteral("//further");
+talq::LineList::Line retryLine(const QString &what, const QString &id = kRetry)
+{
+    talq::LineList::Line l;
+    l.title = what;
+    l.sub = QObject::tr("The server did not answer as expected.");
+    l.glyph = QStringLiteral("\uE7BA");
+    l.action = QObject::tr("Try again");
+    l.click = true;
+    l.id = id;
+    return l;
+}
+
+QString peopleGlyph() { return QStringLiteral("\uE716"); }
 
 QString roleLabel(int pt)
 {
@@ -136,9 +149,9 @@ QString roleLabel(int pt)
     switch (pt) {
     case R::Owner:          return QObject::tr("Owner");
     case R::Moderator:      return QObject::tr("Moderator");
-    case R::GuestModerator: return QObject::tr("Guest mod");
+    case R::GuestModerator: return QObject::tr("Guest moderator");
     case R::Guest:          return QObject::tr("Guest");
-    case R::UserSelfJoined: return QObject::tr("Joined");
+    case R::UserSelfJoined: return QObject::tr("Joined by link");
     default:                return QObject::tr("Member");
     }
 }
@@ -153,148 +166,264 @@ ConversationInfoDialog::ConversationInfoDialog(ApiClient *api,
                                                int myParticipantType,
                                                QWidget *parent)
     : QDialog(parent), m_api(api), m_token(token),
-      m_roomType(roomType), m_myType(myParticipantType)
+      m_roomType(roomType), m_myType(myParticipantType),
+      m_name(currentName), m_description(currentDescription)
 {
     m_amOwnerOrMod = (myParticipantType == RoomParticipant::Owner
                       || myParticipantType == RoomParticipant::Moderator);
-    setWindowTitle(tr("Conversation info"));
+    m_canAdd = m_amOwnerOrMod && roomType != 1 && roomType != kNoteToSelf;
     setModal(true);
-    resize(520, 620);
+    setMinimumSize(480, 420);
+    resize(800, 640);
+    buildWindow();
     applyChrome();
+    layoutNav();
+    openPage(roomType == 1 ? About : Members);
 
-    auto *outer = new QVBoxLayout(this);
-    outer->setContentsMargins(28, 24, 28, 20);
-    outer->setSpacing(0);
+    fetchRoomAvatar();
+    refreshParticipants();
+    refreshBots();
+    refreshSharedFiles();
+}
 
-    auto *title = new QLabel(tr("Conversation info"), this);
-    title->setObjectName("headline");
-    outer->addWidget(title);
-    outer->addSpacing(20);
+QVBoxLayout *ConversationInfoDialog::addPage(Page page, const QString &glyph, const QString &title,
+                                             const QString &about, bool scrolls)
+{
+    auto *b = new talq::settingsui::NavButton(glyph, title, m_nav);
+    connect(b, &QPushButton::clicked, this, [this, page]() { openPage(page); });
+    m_nav->layout()->addWidget(b);
+    m_navButtons[page] = b;
 
-    // Everything between the title and the footer. It scrolls only when the screen is too short
-    // for it (a 720 px work area, a room with many bots), so the title and the footer -- the
-    // status line and Leave / Clear history / Delete / Done -- are always in view. Until this the
-    // whole column was the dialog's layout, which made its MINIMUM height the sum of everything:
-    // two fixed 150 px lists plus ~47 px per bot, 877 px for a room with 3 bots on a 852 px work
-    // area, and "+ Add people" added 200 px more. No frame and no fill: where it fits it looks
-    // exactly as before.
-    m_body = new QScrollArea(this);
-    m_body->setFrameShape(QFrame::NoFrame);
-    m_body->setWidgetResizable(true);
-    m_bodyContent = new QWidget(m_body);
-    auto *body = new QVBoxLayout(m_bodyContent);
-    body->setContentsMargins(0, 0, 0, 0);
-    body->setSpacing(0);
+    auto *content = new QWidget;
+    auto *lay = new QVBoxLayout(content);
+    // A list's rows reach 8 px past the text on both sides, for their hover.
+    lay->setContentsMargins(scrolls ? 32 : 24, 24, scrolls ? 32 : 24, 0);
+    const int inset = scrolls ? 0 : 8;
+    lay->setSpacing(0);
+    auto *t = new QLabel(title, content);
+    t->setProperty("role", "sectionTitle");
+    t->setContentsMargins(inset, 0, 0, 0);
+    lay->addWidget(t);
+    auto *a = new QLabel(about, content);
+    a->setProperty("role", "rowDesc");
+    a->setWordWrap(true);
+    a->setContentsMargins(inset, 2, inset, 10);
+    lay->addWidget(a);
+    if (page == Members) m_memberCount = a;
+    else if (about.isEmpty()) a->setFixedHeight(8);
 
-    // #25 — group picture (groups only; 1:1 avatars are the other user's). A
-    // placeholder disc with the conversation's initial; moderators get a
-    // "Change picture" button that uploads to the Talk room-avatar API.
-    if (roomType != 1) {
-        auto *avRow = new QHBoxLayout();
-        m_avatar = new QLabel(this);
-        m_avatar->setFixedSize(kAvatarPx, kAvatarPx);
-        m_avatar->setAlignment(Qt::AlignCenter);
-        m_avatar->setScaledContents(true);
-        const QString initial = currentName.trimmed().isEmpty()
-            ? QStringLiteral("#") : currentName.trimmed().left(1).toUpper();
-        m_avatar->setText(initial);
-        // Palette-derived placeholder (no-gray convention): authorColor keyed
-        // on the conversation name for the fill, ink scored per-fill via
-        // inkOn() — controlInk alone fails AA against several author-palette
-        // hues on Paper. Same pairing SidebarPainter's avatar-fallback uses.
-        const PainterTheme th = activeTheme();
-        const QColor avatarBg = PainterTheme::authorColor(currentName);
-        m_avatar->setStyleSheet(QStringLiteral(
-            "QLabel { background:%1; color:%2; border-radius:%3px;"
-            "         font-size:24px; font-weight:600; }")
-            .arg(avatarBg.name(QColor::HexRgb), th.inkOn(avatarBg).name(QColor::HexRgb))
-            .arg(avatarRadiusPx(roomType)));
-        // Clickable: the picture opens large (eventFilter). A label has no click signal,
-        // so the pointing hand and the tip are what say it can be clicked.
-        m_avatar->setCursor(Qt::PointingHandCursor);
-        m_avatar->setToolTip(tr("View picture"));
-        m_avatar->installEventFilter(this);
-        avRow->addWidget(m_avatar);
-        avRow->addSpacing(14);
-        if (m_amOwnerOrMod) {
-            auto *avCol = new QVBoxLayout();
-            avCol->setSpacing(5);
-            m_changeAvatarBtn = new QPushButton(tr("Change picture…"), this);
-            m_changeAvatarBtn->setProperty("variant", "ghost");
-            m_changeAvatarBtn->setCursor(Qt::PointingHandCursor);
-            connect(m_changeAvatarBtn, &QPushButton::clicked,
-                    this, &ConversationInfoDialog::onChangeAvatar);
-            avCol->addWidget(m_changeAvatarBtn);
-            // Prominent feedback right next to the avatar (not the easy-to-miss
-            // shared status at the very bottom). Hidden until a change is attempted.
-            m_avatarStatus = new QLabel(QString(), this);
-            m_avatarStatus->setWordWrap(true);
-            // Colour-free weight rule, set ONCE here (not in setAvatarStatus,
-            // which only ever touches the "role" property for colour). This
-            // keeps the label visually distinct from the plainer m_status
-            // below — the "Prominent feedback" this comment promises — while
-            // still letting AppStyle.cpp's role selectors own the colour.
-            // Verified empirically that a widget-local stylesheet survives
-            // AppStyle's RepolishFilter (unpolish+polish on a role change,
-            // including a live role SWAP): see task-10-report.md fix-round-1.
-            m_avatarStatus->setStyleSheet(QStringLiteral("QLabel { font-weight: 600; }"));
-            m_avatarStatus->setVisible(false);
-            avCol->addWidget(m_avatarStatus);
-            // Slim indeterminate "busy" bar, shown only while the upload is in flight.
-            m_avatarProgress = new QProgressBar(this);
-            m_avatarProgress->setRange(0, 0);          // indeterminate
-            m_avatarProgress->setTextVisible(false);
-            m_avatarProgress->setFixedHeight(4);
-            m_avatarProgress->setVisible(false);
-            avCol->addWidget(m_avatarProgress);
-            avRow->addLayout(avCol);
-        }
-        avRow->addStretch();
-        body->addLayout(avRow);
-        body->addSpacing(18);
-        fetchRoomAvatar();   // #25 — show the CURRENT picture, not just the letter
+    if (scrolls) {
+        auto *area = new QScrollArea(m_pages);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        area->setWidget(content);
+        m_pages->addWidget(area);
+    } else {
+        m_pages->addWidget(content);
+    }
+    return lay;
+}
+
+void ConversationInfoDialog::buildWindow()
+{
+    using talq::settingsui::Row;
+    using talq::settingsui::Switch;
+
+    auto *root = new QHBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+    m_nav = new QWidget(this);
+    m_nav->setObjectName(QStringLiteral("chatInfoNav"));
+    m_nav->setAttribute(Qt::WA_StyledBackground);
+    auto *nav = new QVBoxLayout(m_nav);
+    nav->setContentsMargins(8, 14, 8, 10);
+    nav->setSpacing(2);
+
+    // Which chat this is, above its sections.
+    auto *who = new QHBoxLayout;
+    who->setContentsMargins(2, 0, 4, 0);
+    who->setSpacing(10);
+    m_navAvatar = new QLabel(m_nav);
+    m_navAvatar->setFixedSize(kNavAvatarPx, kNavAvatarPx);
+    who->addWidget(m_navAvatar);
+    m_navName = new QLabel(m_nav);
+    m_navName->setProperty("role", "groupTitle");
+    m_navName->setTextFormat(Qt::PlainText);
+    who->addWidget(m_navName, 1);
+    nav->addLayout(who);
+    nav->addSpacing(12);
+
+    auto *right = new QVBoxLayout;
+    right->setContentsMargins(0, 0, 0, 0);
+    right->setSpacing(0);
+    m_pages = new QStackedWidget(this);
+    right->addWidget(m_pages, 1);
+    m_status = new QLabel(this);
+    m_status->setProperty("role", "secondary");
+    m_status->setTextFormat(Qt::PlainText);
+    m_status->setWordWrap(true);
+    m_undo = new QPushButton(tr("Undo"), this);
+    m_undo->setProperty("variant", "ghost");
+    m_undo->setObjectName(QStringLiteral("undo"));
+    m_undo->setCursor(Qt::PointingHandCursor);
+    m_undo->setSizePolicy([this]() { QSizePolicy p = m_undo->sizePolicy(); p.setRetainSizeWhenHidden(true); return p; }());
+    m_undo->hide();
+    connect(m_undo, &QPushButton::clicked, this, [this]() { if (const auto back = m_undoes) back(); });
+    // Always there, so that nothing moves when it speaks.
+    auto *statusRow = new QHBoxLayout;
+    statusRow->setContentsMargins(32, 6, 20, 8);
+    statusRow->setSpacing(8);
+    statusRow->addWidget(m_status, 1);
+    statusRow->addWidget(m_undo);
+    right->addLayout(statusRow);
+    root->addWidget(m_nav);
+    root->addLayout(right, 1);
+
+    // ── Members ───────────────────────────────────────────
+    auto *members = addPage(Members, peopleGlyph(), tr("Members"), QString(), false);
+    m_find = new QLineEdit(this);
+    m_find->setPlaceholderText(m_canAdd ? tr("Add someone, or find a member") : tr("Find a member"));
+    m_find->setAccessibleName(m_find->placeholderText());
+    m_find->setFixedHeight(36);
+    // The same clear "x" and Esc as the chat-list search: the first Esc empties it, the next one closes.
+    talq::searchclear::attach(m_find, activeTheme());
+    m_find->installEventFilter(this);
+    auto *findRow = new QHBoxLayout;
+    findRow->setContentsMargins(8, 0, 8, 0);
+    findRow->addWidget(m_find);
+    members->addLayout(findRow);
+    members->addSpacing(8);
+    m_people = new talq::LineList(this);
+    m_people->setAccessibleName(tr("Members"));
+    members->addWidget(m_people, 1);
+    m_addDebounce = new QTimer(this);
+    m_addDebounce->setSingleShot(true);
+    m_addDebounce->setInterval(250);
+    connect(m_find, &QLineEdit::textChanged, this, &ConversationInfoDialog::onFindChanged);
+    connect(m_addDebounce, &QTimer::timeout, this, &ConversationInfoDialog::runAddSearch);
+    m_people->onPictureNeeded = [this](const QString &id) { fetchPicture(id); };
+    m_people->onMenu = [this](const talq::LineList::Line &l, const QPoint &at) { memberMenu(l.number, at); };
+    m_people->onClick = [this](const talq::LineList::Line &l, const QRect &row) {
+        if (l.id == kRetrySearch)     onFindChanged();
+        else if (l.id == kRetry)      refreshParticipants();
+        else if (!l.action.isEmpty()) addPerson(l.id, l.extra, l.title);
+        else                     emit personCardRequested(l.id, l.title, row);
+    };
+
+    // ── Name and picture ──────────────────────────────────
+    const bool canEdit = m_amOwnerOrMod && m_roomType != 1 && m_roomType != kNoteToSelf;
+    auto *about = addPage(About, QStringLiteral("\uE946"), tr("About"),
+                          canEdit ? tr("Everyone in the chat sees this. Each change is saved when you leave its field.")
+                          : m_roomType == kNoteToSelf ? tr("Your own notes. Nobody else sees them.")
+                          : m_roomType == 1 ? tr("A chat between the two of you.")
+                                            : tr("Only moderators can change this."), true);
+    auto *avRow = new QHBoxLayout;
+    avRow->setSpacing(18);
+    m_avatar = new QPushButton(this);
+    m_avatar->setObjectName(QStringLiteral("picture"));
+    m_avatar->setFixedSize(kAvatarPx + 8, kAvatarPx + 8);   // the focus ring goes around it
+    m_avatar->setIconSize(QSize(kAvatarPx, kAvatarPx));
+    m_avatar->setCursor(Qt::PointingHandCursor);
+    m_avatar->setToolTip(tr("View picture"));
+    m_avatar->setAccessibleName(tr("View picture"));
+    m_avatar->setFocusPolicy(Qt::TabFocus);
+    connect(m_avatar, &QPushButton::clicked, this, &ConversationInfoDialog::showRoomPicture);
+    avRow->addWidget(m_avatar, 0, Qt::AlignTop);
+    auto *avCol = new QVBoxLayout;
+    avCol->setSpacing(6);
+    avCol->addStretch(1);
+    if (canEdit) {
+        m_changeAvatarBtn = new QPushButton(tr("Change picture…"), this);
+        m_changeAvatarBtn->setProperty("variant", "default");
+        m_changeAvatarBtn->setCursor(Qt::PointingHandCursor);
+        connect(m_changeAvatarBtn, &QPushButton::clicked, this, &ConversationInfoDialog::onChangeAvatar);
+        m_removeAvatarBtn = new QPushButton(tr("Remove"), this);
+        m_removeAvatarBtn->setAccessibleName(tr("Remove the picture"));
+        m_removeAvatarBtn->setProperty("variant", "ghost");
+        m_removeAvatarBtn->setCursor(Qt::PointingHandCursor);
+        m_removeAvatarBtn->hide();
+        connect(m_removeAvatarBtn, &QPushButton::clicked, this, &ConversationInfoDialog::removePicture);
+        auto *picButtons = new QHBoxLayout;
+        picButtons->setSpacing(4);
+        picButtons->addWidget(m_changeAvatarBtn);
+        picButtons->addWidget(m_removeAvatarBtn);
+        picButtons->addStretch(1);
+        avCol->addLayout(picButtons);
+        m_avatarProgress = new QProgressBar(this);
+        m_avatarProgress->setRange(0, 0);
+        m_avatarProgress->setTextVisible(false);
+        m_avatarProgress->setFixedHeight(4);
+        m_avatarProgress->hide();
+        avCol->addWidget(m_avatarProgress);
+    } else {
+        auto *text = new QLabel(m_description.trimmed().isEmpty() && m_roomType != 1 ? tr("No description.") : m_description, this);
+        text->setTextFormat(Qt::PlainText);
+        text->setWordWrap(true);
+        text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        avCol->addWidget(text);
+    }
+    avCol->addStretch(1);
+    avRow->addLayout(avCol, 1);
+    about->addSpacing(6);
+    about->addLayout(avRow);
+
+    const auto label = [this, about](const QString &text, QWidget *of) {
+        auto *l = new QLabel(text, this);
+        l->setProperty("role", "rowName");
+        l->setContentsMargins(0, 20, 0, 6);
+        if (of) l->setBuddy(of);
+        about->addWidget(l);
+    };
+    if (canEdit) {
+        m_nameEdit = new QLineEdit(m_name, this);
+        m_nameEdit->setObjectName("name");
+        m_nameEdit->setAccessibleName(tr("Name"));
+        m_nameEdit->setMaxLength(255);
+        m_nameEdit->setFixedHeight(38);
+        m_nameEdit->installEventFilter(this);
+        connect(m_nameEdit, &QLineEdit::editingFinished, this, [this]() { saveName(); });
+        label(tr("Name"), m_nameEdit);
+        about->addWidget(m_nameEdit);
+        m_name = m_nameEdit->text().trimmed();
+        m_descEdit = new QPlainTextEdit(m_description, this);
+        m_description = m_descEdit->toPlainText();
+        m_descEdit->setAccessibleName(tr("Description"));
+        m_descEdit->setPlaceholderText(tr("What this chat is for"));
+        m_descEdit->setTabChangesFocus(true);
+        connect(m_descEdit, &QPlainTextEdit::textChanged, this, [this]() {
+            const int size = int(m_descEdit->toPlainText().size());
+            if (size > kLongestDescription) say(tr("Too long by %1: a description can have 2000 characters.").arg(size - kLongestDescription), true);
+            else if (m_descTooLong)         say(QString());
+            m_descTooLong = size > kLongestDescription;
+        });
+        m_descEdit->setFrameShape(QFrame::NoFrame);
+        m_descEdit->viewport()->setAutoFillBackground(false);
+        m_descEdit->installEventFilter(this);
+        label(tr("Description"), m_descEdit);
+        // The border is a frame of its own: the sheet's is not painted on a text box here.
+        m_descBox = new QFrame(this);
+        m_descBox->setObjectName(QStringLiteral("descBox"));
+        m_descBox->setFixedHeight(96);
+        auto *boxLay = new QVBoxLayout(m_descBox);
+        boxLay->setContentsMargins(7, 5, 3, 5);
+        boxLay->addWidget(m_descEdit);
+        about->addWidget(m_descBox);
     }
 
-    // Name
-    auto *nameEyebrow = new QLabel(tr("NAME"), this);
-    nameEyebrow->setObjectName("eyebrow");
-    body->addWidget(nameEyebrow);
-    m_nameEdit = new QLineEdit(currentName, this);
-    m_nameEdit->setObjectName("name");
-    m_nameEdit->setReadOnly(!m_amOwnerOrMod || roomType == 1);
-    body->addWidget(m_nameEdit);
-    body->addSpacing(16);
-
-    // Description
-    auto *descEyebrow = new QLabel(tr("DESCRIPTION"), this);
-    descEyebrow->setObjectName("eyebrow");
-    body->addWidget(descEyebrow);
-    m_descEdit = new QLineEdit(currentDescription, this);
-    m_descEdit->setPlaceholderText(tr("Add a description\u2026"));
-    m_descEdit->setReadOnly(!m_amOwnerOrMod);
-    body->addWidget(m_descEdit);
-    body->addSpacing(20);
-
-    // Talk 25 room kind. Built hidden and filled by setTalk25State(); an
-    // ordinary room never shows it. The gap below is the box's own margin, so a
-    // hidden box leaves none.
+    // Talk 25 room kind. Built hidden and filled by setTalk25State(); an ordinary room never shows it.
     m_kindBox = new QWidget(this);
     auto *kindLay = new QVBoxLayout(m_kindBox);
-    kindLay->setContentsMargins(0, 0, 0, 20);
+    kindLay->setContentsMargins(0, 20, 0, 0);
     kindLay->setSpacing(8);
     m_kindLabel = new QLabel(m_kindBox);
     m_kindLabel->setWordWrap(true);
     m_kindLabel->setProperty("role", "secondary");
     kindLay->addWidget(m_kindLabel);
-
-    m_preserveCheck = new QCheckBox(tr("Preserve this conversation"), m_kindBox);
-    m_preserveCheck->setCursor(Qt::PointingHandCursor);
-    kindLay->addWidget(m_preserveCheck);
     m_preserveHint = new QLabel(m_kindBox);
     m_preserveHint->setWordWrap(true);
     m_preserveHint->setProperty("role", "secondary");
     kindLay->addWidget(m_preserveHint);
-
     m_keepRow = new QWidget(m_kindBox);
     auto *keepLay = new QVBoxLayout(m_keepRow);
     keepLay->setContentsMargins(0, 0, 0, 0);
@@ -302,250 +431,329 @@ ConversationInfoDialog::ConversationInfoDialog(ApiClient *api,
     m_keepLabel = new QLabel(m_keepRow);
     m_keepLabel->setWordWrap(true);
     keepLay->addWidget(m_keepLabel);
-    m_keepBtn = new QPushButton(tr("Keep this conversation"), m_keepRow);
+    m_keepBtn = new QPushButton(tr("Keep this chat"), m_keepRow);
     m_keepBtn->setProperty("variant", "primary");
     m_keepBtn->setCursor(Qt::PointingHandCursor);
     keepLay->addWidget(m_keepBtn, 0, Qt::AlignLeft);
     kindLay->addWidget(m_keepRow);
+    m_kindBox->hide();
+    about->addWidget(m_kindBox);
+    connect(m_keepBtn, &QPushButton::clicked, this, &ConversationInfoDialog::onKeepClicked);
 
-    m_kindBox->setVisible(false);
-    body->addWidget(m_kindBox);
-
-    // Members header + Add button
-    auto *memRow = new QHBoxLayout();
-    m_memberCount = new QLabel(tr("MEMBERS"), this);
-    m_memberCount->setObjectName("eyebrow");
-    memRow->addWidget(m_memberCount);
-    memRow->addStretch();
-    m_addBtn = new QPushButton(tr("+ Add people"), this);
-    m_addBtn->setProperty("variant", "primary");
-    m_addBtn->setCursor(Qt::PointingHandCursor);
-    m_addBtn->setVisible(m_amOwnerOrMod && roomType != 1);
-    memRow->addWidget(m_addBtn);
-    body->addLayout(memRow);
-    body->addSpacing(6);
-
-    // Under the MEMBERS header: the room overview (members, bots, shared files, dial-in), or
-    // the add-people panel in its place. The panel used to open BELOW the member list, adding
-    // its ~200 px to the dialog's height. As a page it gets the overview's whole height
-    // instead: on a 1440 x 852 work area with three bots the results list is ~380 px (a dozen
-    // rows), where taking only the member list's place would have left it ~80 px.
-    m_pages = new QStackedWidget(m_bodyContent);
-    m_overview = new QWidget(m_pages);
-    auto *ov = new QVBoxLayout(m_overview);
-    ov->setContentsMargins(0, 0, 0, 0);
-    ov->setSpacing(0);
-
-    m_memberList = new QListWidget(this);
-    m_memberList->setSelectionMode(QAbstractItemView::NoSelection);
-    m_memberList->setContextMenuPolicy(Qt::CustomContextMenu);
-    // Stretch 2 against the shared files' 1: when the room is short, the members keep the
-    // larger share. (A box layout shrinks an item WITH stretch to its minimum before it takes
-    // anything from one without, so a files list without stretch would win every pixel.)
-    ov->addWidget(m_memberList, 2);
-
-    // Inline add-people panel (a page of m_pages, shown by "+ Add people")
-    m_addPanel = new QWidget(m_pages);
-    auto *addLay = new QVBoxLayout(m_addPanel);
-    addLay->setContentsMargins(0, 8, 0, 0);
-    addLay->setSpacing(6);
-    m_addSearch = new QLineEdit(m_addPanel);
-    m_addSearch->setPlaceholderText(tr("\U0001F50D  Search people to add\u2026"));
-    addLay->addWidget(m_addSearch);
-    // The same clear "x" and Esc as the chat-list search. The first Esc in a box with text
-    // clears it; an Esc in an empty box still closes the dialog, as it always did.
-    talq::searchclear::attach(m_addSearch, activeTheme());
-    m_addResults = new QListWidget(m_addPanel);
-    m_addResults->setSelectionMode(QAbstractItemView::NoSelection);
-    addLay->addWidget(m_addResults, 1);   // takes the page's height, no fixed 150 px
-
-    m_addDebounce = new QTimer(this);
-    m_addDebounce->setSingleShot(true);
-    m_addDebounce->setInterval(250);
-
-    // ── Bots section ──────────────────────────────────────
-    // Everyone in the room can SEE which bots are enabled (transparent ID of
-    // automated participants). Only moderators get the +Add button — the API
-    // would reject a non-moderator's enable call anyway, so showing the
-    // button is a permissions-leak / dead-button trap.
-    ov->addSpacing(16);
-    auto *botRow = new QHBoxLayout();
-    m_botsHeader = new QLabel(tr("BOTS"), this);
-    m_botsHeader->setObjectName("eyebrow");
-    botRow->addWidget(m_botsHeader);
-    botRow->addStretch();
-    m_addBotBtn = new QPushButton(tr("+ Add bot"), this);
-    m_addBotBtn->setProperty("variant", "primary");
-    m_addBotBtn->setCursor(Qt::PointingHandCursor);
-    m_addBotBtn->setVisible(m_amOwnerOrMod);
-    botRow->addWidget(m_addBotBtn);
-    ov->addLayout(botRow);
-    ov->addSpacing(6);
-
-    m_botsContainer = new QWidget(this);
-    m_botsContainer->setObjectName(QStringLiteral("botsCard"));
-    m_botsContainer->setStyleSheet(QStringLiteral(
-        "QWidget#botsCard { background: %1; border: 1px solid %2;"
-        " border-radius: %3px; }")
-        .arg(palette().color(QPalette::Base).name(),
-             palette().color(QPalette::Mid).name())
-        .arg(PainterTheme::radiusCard));
-    m_botsLayout = new QVBoxLayout(m_botsContainer);
-    m_botsLayout->setContentsMargins(4, 4, 4, 4);
-    m_botsLayout->setSpacing(2);
-    ov->addWidget(m_botsContainer);
-
-    connect(m_addBotBtn, &QPushButton::clicked,
-            this, &ConversationInfoDialog::onAddBotClicked);
-
-    // ── Shared files section ──────────────────────────────
-    // Scans the most recent chat page for file shares. Bounded to one API
-    // page so it stays cheap; click a row to open the file in the browser.
-    ov->addSpacing(16);
-    m_filesHeader = new QLabel(tr("SHARED FILES"), this);
-    m_filesHeader->setObjectName("eyebrow");
-    ov->addWidget(m_filesHeader);
-    ov->addSpacing(6);
-
-    // Up to its old 150 px when there is room, down to about two rows when there is not.
-    m_filesList = new QListWidget(this);
-    m_filesList->setSelectionMode(QAbstractItemView::NoSelection);
-    m_filesList->setMinimumHeight(64);
-    m_filesList->setMaximumHeight(150);
-    m_filesList->setCursor(Qt::PointingHandCursor);
-    ov->addWidget(m_filesList, 1);
-    connect(m_filesList, &QListWidget::itemClicked, this,
-            [](QListWidgetItem *item) {
-        const QString link = item->data(Qt::UserRole).toString();
-        if (!link.isEmpty())
-            QDesktopServices::openUrl(QUrl(link));
-    });
-
-    // Dial-in details. Created hidden and filled by setSipInfo(); a room
-    // without SIP never shows the row, which is every room on a server with no
-    // SIP bridge configured. The gap above it is its own margin, so a hidden
-    // row leaves none.
-    m_sipLabel = new QLabel(QString(), this);
+    // Dial-in, filled by setSipInfo(); a room without SIP never shows it.
+    m_sipLabel = new QLabel(this);
     m_sipLabel->setWordWrap(true);
     m_sipLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_sipLabel->setContentsMargins(0, 8, 0, 0);
-    m_sipLabel->setVisible(false);
-    ov->addWidget(m_sipLabel);
+    m_sipLabel->setContentsMargins(0, 20, 0, 0);
+    m_sipLabel->hide();
+    about->addWidget(m_sipLabel);
+    about->addSpacing(16);
+    about->addStretch(1);
 
-    m_pages->addWidget(m_overview);
-    m_pages->addWidget(m_addPanel);
-    body->addWidget(m_pages, 1);
-    showPage(m_overview);
+    // ── Files ─────────────────────────────────────────────
+    auto *files = addPage(Files, QStringLiteral("\uE8A5"), tr("Files"),
+                          tr("What was shared here, newest first."), false);
+    m_files = new talq::LineList(this);
+    m_files->setAccessibleName(tr("Files"));
+    m_files->onClick = [this](const talq::LineList::Line &l, const QRect &) {
+        if (l.id == kFurther) refreshSharedFiles();
+        else if (l.number > 0)                  viewPicture(l.title, QStringLiteral("/index.php/core/preview?fileId=%1&x=2048&y=2048&a=1").arg(l.number));
+        else                                    QDesktopServices::openUrl(QUrl(l.id));
+    };
+    m_findFile = new QLineEdit(this);
+    m_findFile->setPlaceholderText(tr("Find a file"));
+    m_findFile->setAccessibleName(tr("Find a file"));
+    m_findFile->setFixedHeight(36);
+    talq::searchclear::attach(m_findFile, activeTheme());
+    m_findFile->installEventFilter(this);
+    connect(m_findFile, &QLineEdit::textChanged, this, [this]() { showFiles(); m_files->scrollToTop(); });
+    auto *findFileRow = new QHBoxLayout;
+    findFileRow->setContentsMargins(8, 0, 8, 0);
+    findFileRow->addWidget(m_findFile);
+    files->addLayout(findFileRow);
+    files->addSpacing(8);
+    files->addWidget(m_files, 1);
 
-    m_body->setWidget(m_bodyContent);
-    // setWidget() turns the content's autoFillBackground on; the dialog's own
-    // ground must show through, as it did before there was a scroll area.
-    m_bodyContent->setAutoFillBackground(false);
-    m_body->viewport()->setAutoFillBackground(false);
-    outer->addWidget(m_body, 1);
-
-    outer->addSpacing(8);
-    m_status = new QLabel(QString(), this);
-    m_status->setProperty("role", "secondary");
-    outer->addWidget(m_status);
-    outer->addSpacing(8);
-
-    // Footer buttons
-    auto *footer = new QHBoxLayout();
-    footer->setContentsMargins(0, 8, 0, 0);
-    footer->setSpacing(8);
-    m_leaveBtn = new QPushButton(tr("Leave"), this);
-    m_leaveBtn->setProperty("variant", "danger");
-    m_leaveBtn->setCursor(Qt::PointingHandCursor);
-    footer->addWidget(m_leaveBtn);
-
-    m_clearHistoryBtn = new QPushButton(tr("Clear history"), this);
-    m_clearHistoryBtn->setProperty("variant", "danger");
-    m_clearHistoryBtn->setCursor(Qt::PointingHandCursor);
-    // Moderators/owners (any room) + both parties of a 1:1 may clear history.
-    m_clearHistoryBtn->setVisible(m_amOwnerOrMod || m_roomType == 1);
-    footer->addWidget(m_clearHistoryBtn);
-
-    m_deleteBtn = new QPushButton(tr("Delete"), this);
-    m_deleteBtn->setProperty("variant", "danger");
-    m_deleteBtn->setCursor(Qt::PointingHandCursor);
-    m_deleteBtn->setVisible(m_myType == RoomParticipant::Owner);
-    footer->addWidget(m_deleteBtn);
-
-    footer->addStretch();
-    m_closeBtn = new QPushButton(tr("Done"), this);
-    m_closeBtn->setProperty("variant", "primary");
-    m_closeBtn->setCursor(Qt::PointingHandCursor);
-    m_closeBtn->setDefault(true);
-    footer->addWidget(m_closeBtn);
-    outer->addLayout(footer);
-
-    // Wiring
-    connect(m_nameEdit, &QLineEdit::editingFinished, this, &ConversationInfoDialog::saveName);
-    connect(m_descEdit, &QLineEdit::editingFinished, this, &ConversationInfoDialog::saveDescription);
-    connect(m_addBtn,   &QPushButton::clicked, this, &ConversationInfoDialog::onAddMembersToggled);
-    connect(m_addSearch, &QLineEdit::textChanged, this, &ConversationInfoDialog::onAddSearchChanged);
-    connect(m_addDebounce, &QTimer::timeout, this, &ConversationInfoDialog::runAddSearch);
-    connect(m_addResults, &QListWidget::itemClicked,
-            this, &ConversationInfoDialog::onAddResultClicked);
-    // Right-click a member row for the promote/demote/remove menu — left-clicks
-    // don't do anything so tapping names doesn't keep popping menus.
-    // Left-click opens the person card. Removal lives on the context menu, so
-    // the two gestures must not compete -- and QListWidget::itemClicked fires
-    // for EVERY button, so using it would open the card and the remove menu
-    // together on one right-click. Filtering the viewport's release event is
-    // the way to be sure which button was actually pressed.
-    m_memberList->viewport()->installEventFilter(this);
-
-    connect(m_memberList, &QListWidget::customContextMenuRequested,
-            this, [this](const QPoint &pos) {
-        if (auto *item = m_memberList->itemAt(pos)) onRemoveMember(item);
+    // ── Bots ──────────────────────────────────────────────
+    auto *bots = addPage(Bots, QStringLiteral("\uE99A"), tr("Bots"),
+                         tr("Automatic helpers that read this chat and can write in it."), true);
+    m_botsContainer = new QWidget(this);
+    m_botsLayout = new QVBoxLayout(m_botsContainer);
+    m_botsLayout->setContentsMargins(0, 0, 0, 0);
+    m_botsLayout->setSpacing(0);
+    bots->addWidget(m_botsContainer);
+    m_addBotLink = new talq::settingsui::Link(tr("Add another bot"), this);
+    m_addBotLink->setFocusPolicy(Qt::TabFocus);
+    m_addBotLink->setVisible(m_amOwnerOrMod);
+    bots->addSpacing(16);
+    bots->addWidget(m_addBotLink, 0, Qt::AlignLeft);
+    m_moreBots = new QWidget(this);
+    m_moreBots->hide();
+    auto *more = new QVBoxLayout(m_moreBots);
+    more->setContentsMargins(0, 8, 0, 0);
+    more->setSpacing(0);
+    m_serverBots = new QVBoxLayout;
+    m_serverBots->setSpacing(0);
+    more->addLayout(m_serverBots);
+    // The server lists its bots to administrators only; anybody else has the number from one.
+    auto *byNumber = new QWidget(m_moreBots);
+    auto *byRow = new QHBoxLayout(byNumber);
+    byRow->setContentsMargins(0, 0, 0, 0);
+    byRow->setSpacing(8);
+    auto *number = m_botNumber = new QLineEdit(byNumber);
+    number->setAccessibleName(tr("Bot number"));
+    number->setPlaceholderText(tr("e.g. 3"));
+    number->setValidator(new QIntValidator(1, 999999, number));
+    number->setFixedSize(90, 34);
+    auto *turnOn = new QPushButton(tr("Add"), byNumber);
+    turnOn->setProperty("variant", "default");
+    turnOn->setCursor(Qt::PointingHandCursor);
+    turnOn->setEnabled(false);
+    byRow->addWidget(number);
+    byRow->addWidget(turnOn);
+    more->addWidget(new Row(tr("Add by number"), tr("The server's administrator knows each bot's number."), byNumber));
+    connect(number, &QLineEdit::textChanged, turnOn, [turnOn](const QString &t) { turnOn->setEnabled(t.toInt() > 0); });
+    connect(number, &QLineEdit::returnPressed, turnOn, &QPushButton::click);
+    connect(turnOn, &QPushButton::clicked, this, [this, number]() { switchBot(number->text().toInt(), tr("Bot %1").arg(number->text()), true); });
+    connect(m_addBotLink, &QPushButton::toggled, this, [this](bool open) {
+        m_moreBots->setVisible(open);
+        if (open) loadServerBots();
     });
+    bots->addWidget(m_moreBots);
+    bots->addSpacing(16);
+    bots->addStretch(1);
+
+    // ── Leave or delete ───────────────────────────────────
+    const bool owner = m_myType == RoomParticipant::Owner;
+    auto *leave = addPage(Leave, QStringLiteral("\uF3B1"), owner ? tr("Leave or delete") : m_amOwnerOrMod || m_roomType == 1 ? tr("Leave or clear") : tr("Leave"),
+                          m_amOwnerOrMod || m_roomType == 1 ? tr("Leaving is only about you. The rest is about everybody in the chat.") : QString(), true);
+    const auto action = [this, leave](const QString &name, const QString &button, const char *look, Row *&row, QPushButton *&b) {
+        b = new QPushButton(button, this);
+        b->setProperty("variant", look);
+        b->setCursor(Qt::PointingHandCursor);
+        row = new Row(name, QString(), b);
+        leave->addWidget(row);
+    };
+    action(tr("Leave this chat"), tr("Leave"), "default", m_leaveRow, m_leaveBtn);
+    auto *all = new QLabel(tr("For everyone"), this);
+    all->setProperty("role", "groupTitle");
+    all->setContentsMargins(0, 24, 0, 2);
+    all->setVisible(m_amOwnerOrMod || m_roomType == 1);
+    leave->addWidget(all);
+    m_preserveCheck = new Switch;
+    m_preserveRow = new Row(tr("Preserve this chat"),
+        tr("Protects it: it cannot be deleted, its history cannot be cleared, and who can join or "
+           "find it stays as it is."), m_preserveCheck);
+    m_preserveRow->hide();
+    leave->addWidget(m_preserveRow);
+    connect(m_preserveCheck, &QCheckBox::clicked, this, &ConversationInfoDialog::onPreserveToggled);
+    action(tr("Clear the history"), tr("Clear history"), "danger", m_clearRow, m_clearHistoryBtn);
+    action(tr("Delete this chat"), tr("Delete"), "danger", m_deleteRow, m_deleteBtn);
+    // Moderators and owners may clear it, and both parties of a one-to-one.
+    m_clearRow->setVisible(m_amOwnerOrMod || m_roomType == 1);
+    m_deleteRow->setVisible(owner);
+    leave->addSpacing(16);
+    leave->addStretch(1);
     connect(m_leaveBtn,  &QPushButton::clicked, this, &ConversationInfoDialog::onLeaveClicked);
     connect(m_clearHistoryBtn, &QPushButton::clicked, this, &ConversationInfoDialog::onClearHistoryClicked);
     connect(m_deleteBtn, &QPushButton::clicked, this, &ConversationInfoDialog::onDeleteClicked);
-    connect(m_closeBtn,  &QPushButton::clicked, this, &QDialog::accept);
-    connect(m_preserveCheck, &QCheckBox::clicked, this, &ConversationInfoDialog::onPreserveToggled);
-    connect(m_keepBtn, &QPushButton::clicked, this, &ConversationInfoDialog::onKeepClicked);
 
-    refreshParticipants();
-    refreshBots();
-    refreshSharedFiles();
+    nav->addStretch(1);
+    auto *find = new QShortcut(QKeySequence::Find, this);
+    connect(find, &QShortcut::activated, this, [this]() {
+        const bool files = m_pages->currentIndex() == Files;
+        if (!files) openPage(Members);
+        (files ? m_findFile : m_find)->setFocus();
+        (files ? m_findFile : m_find)->selectAll();
+    });
+    const auto step = [this](const QKeySequence &keys, int by) {
+        auto *k = new QShortcut(keys, this);
+        connect(k, &QShortcut::activated, this, [this, by]() {
+            openPage(Page((m_pages->currentIndex() + by + PageCount) % PageCount));
+        });
+    };
+    step(QKeySequence(Qt::CTRL | Qt::Key_Tab), 1);
+    step(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), -1);
+    // Tab: the sections, then the open one from top to bottom, then the status line's button.
+    QWidget *last = m_navButtons[0];
+    const auto next = [&last](QWidget *w) { if (w != last) { QWidget::setTabOrder(last, w); last = w; } };
+    for (auto *b : m_navButtons) next(b);
+    for (int i = 0; i < m_pages->count(); ++i)
+        for (QWidget *w : m_pages->widget(i)->findChildren<QWidget *>())
+            if (w->focusPolicy() & Qt::TabFocus) next(w);
+    next(m_undo);
+    // Enter in a field is never a press of some button.
+    for (QPushButton *b : findChildren<QPushButton *>()) b->setAutoDefault(false);
+    applyTalk25State();
+}
+
+void ConversationInfoDialog::openPage(Page page)
+{
+    // What was said belongs to the section it was said in. Before the switch: leaving a field saves it, and says so.
+    // What can still be undone or tried again stays.
+    if (m_pages->currentIndex() != page && !m_undoes) say(QString());
+    // A page that goes takes its focus along; without this Qt would light up the first thing on the next one.
+    if (QWidget *f = focusWidget(); f && m_pages->isAncestorOf(f) && m_pages->currentIndex() != page) m_pages->setFocus();
+    m_pages->setCurrentIndex(page);
+    for (int i = 0; i < PageCount; ++i) m_navButtons[i]->setChecked(i == page);
+    if (page == Members) m_find->setFocus();
+}
+
+void ConversationInfoDialog::layoutNav()
+{
+    if (!m_pages || !m_navButtons[Leave]) return;   // the first size comes while the window is being built
+    const bool compact = width() < 640;
+    m_nav->setFixedWidth(compact ? 56 : 214);
+    m_navName->setVisible(!compact);
+    for (auto *b : m_navButtons) b->setCompact(compact);
+    showIdentity();
+}
+
+void ConversationInfoDialog::showIdentity()
+{
+    QFont f = font();
+    f.setPixelSize(15);
+    f.setWeight(QFont::DemiBold);   // as role="groupTitle" draws it
+    m_navName->setText(QFontMetrics(f).elidedText(m_name.simplified(), Qt::ElideRight, 214 - 16 - 54));
+    m_navName->setToolTip(m_name.toHtmlEscaped());
+    // The chat is named in the title bar too: a narrow window has no room for it on the left.
+    setWindowTitle(tr("Chat info: %1").arg(m_name.simplified()));
+    applyAvatarPixmap(m_picture);
+}
+
+void ConversationInfoDialog::applyAvatarPixmap(const QImage &img)
+{
+    m_picture = img;
+    const qreal dpr = devicePixelRatioF();
+    const auto at = [&](int px) {
+        return img.isNull() ? letterPicture(m_name, px, m_roomType, dpr) : roundedPicture(img, px, m_roomType, dpr);
+    };
+    m_avatar->setIcon(at(kAvatarPx));
+    m_navAvatar->setPixmap(at(kNavAvatarPx));
+    if (m_removeAvatarBtn) m_removeAvatarBtn->setVisible(m_hadPicture);
+}
+
+void ConversationInfoDialog::say(const QString &text, bool error, const std::function<void()> &undo)
+{
+    m_status->setProperty("role", error ? "danger" : "secondary");
+    m_status->setText(text);
+    m_undoes = undo;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    if (!text.isEmpty()) {   // said to a screen reader too
+        QAccessibleAnnouncementEvent said(m_status, text);
+        QAccessible::updateAccessibility(&said);
+    }
+#endif
+    m_undo->setText(error ? tr("Try again") : tr("Undo"));
+    const bool had = m_undo->hasFocus();
+    m_undo->setVisible(bool(undo));
+    if (had && !undo) m_pages->currentWidget()->setFocus();
+}
+
+// What went wrong, why, and a way to try it again.
+void ConversationInfoDialog::fail(const QString &what, const QString &why, const std::function<void()> &again)
+{
+    say(why.isEmpty() ? what : what + QLatin1Char(' ') + why, true, again);
+}
+
+bool ConversationInfoDialog::confirm(const QString &title, const QString &text, const QString &verb)
+{
+    QMessageBox box(QMessageBox::NoIcon, m_name, title, QMessageBox::Cancel, this);
+    box.setTextFormat(Qt::PlainText);   // names come from the server
+    box.setInformativeText(text);
+    box.setFont(QApplication::font());
+    box.setStyleSheet(QStringLiteral("QLabel#qt_msgbox_label { font-size: 15px; font-weight: 600; }"
+                                     "QLabel#qt_msgbox_informativelabel { font-size: 13px; min-width: 320px; }"));
+    talq::tintTitleBar(&box, activeTheme());
+    QPushButton *yes = box.addButton(verb, QMessageBox::DestructiveRole);
+    yes->setProperty("variant", "danger");
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.exec();
+    return box.clickedButton() == yes;
+}
+
+void ConversationInfoDialog::resizeEvent(QResizeEvent *e)
+{
+    QDialog::resizeEvent(e);
+    layoutNav();
+}
+
+void ConversationInfoDialog::keyPressEvent(QKeyEvent *e)
+{
+    // Typing with no field to type in finds a member.
+    const QString text = e->text();
+    if (m_pages->currentIndex() == Members && !text.isEmpty() && text.at(0).isLetterOrNumber()
+        && !(e->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) {
+        m_find->setFocus();
+        m_find->insert(text);
+        e->accept();
+        return;
+    }
+    QDialog::keyPressEvent(e);
+}
+
+void ConversationInfoDialog::done(int result)
+{
+    // Closed with a change still in its field, or something on its way: the window goes when the server has it.
+    // After a refusal it stays and says so; closing it again with the same text leaves the change behind. A server
+    // that does not answer holds it for ten seconds at the most.
+    const QString typed = m_nameEdit ? m_nameEdit->text().trimmed() + QChar(0) + m_descEdit->toPlainText() : QString();
+    const bool unsaved = m_nameEdit && ((!m_nameEdit->text().trimmed().isEmpty() && m_nameEdit->text().trimmed() != m_name)
+                                        || m_descEdit->toPlainText() != m_description);
+    const bool given = typed == m_refusedWith;
+    if (m_gone || (!(unsaved && !given) && !m_pictureOnItsWay)) { QDialog::done(result); return; }
+    if (m_closeAsked.isValid()) {                       // asked before, and still waiting
+        if (m_closeAsked.elapsed() > 10'000) QDialog::done(result);
+        return;
+    }
+    m_closeAsked.start();
+    openPage(About);
+    if (!unsaved || given) return;                      // pictureBusy(false) comes back here
+    const auto refused = [this, typed]() {
+        m_closeAsked.invalidate();
+        m_refusedWith = typed;
+        m_status->setText(m_status->text() + QLatin1Char(' ') + tr("Close again to leave without saving."));
+    };
+    saveName([this, result, refused](bool ok) {
+        if (!ok) { refused(); return; }                 // the description waits for the next try
+        saveDescription([this, result, refused](bool ok) {
+            if (!ok) { refused(); return; }
+            m_closeAsked.invalidate();
+            if (m_pictureOnItsWay) m_closeAsked.start();
+            else                   QDialog::done(result);
+        });
+    });
 }
 
 void ConversationInfoDialog::applyChrome()
 {
-    // Typographic identity + underline inputs, palette-driven. QDialog bg,
-    // QLabel, QListWidget, QMenu and the primary/danger/ghost buttons all
-    // come from the app-wide AppStyle sheet (single source of truth).
-    const QPalette p = palette();
-    auto n = [&](QPalette::ColorRole r){ return p.color(r).name(); };
-    setStyleSheet(QString(
-        // Converged onto AppStyle's role="eyebrow" values (11px/600/inkMuted)
-        // -- %1 already resolves to PlaceholderText=theme.textMuted, the same
-        // token as AppStyle's inkMuted, so only size/weight/tracking changed.
-        "QLabel#eyebrow { color: %1; font-size: 11px; font-weight: 600; }"
-        "QLabel#headline { color: %2; font-size: 22px; font-weight: 600;"
-        "  letter-spacing: -0.2px; }"
-        "QLineEdit { background: transparent; border: none;"
-        "  border-bottom: 1px solid %3; padding: 8px 0; color: %2;"
-        "  font-size: 14px; selection-background-color: %4;"
-        "  selection-color: %5; }"
-        "QLineEdit:focus { border-bottom-color: %4; }"
-        "QLineEdit#name  { font-size: 20px; font-weight: 600; }")
-        .arg(n(QPalette::PlaceholderText), n(QPalette::WindowText),
-             n(QPalette::Mid), n(QPalette::Highlight),
-             n(QPalette::HighlightedText)));
+    const PainterTheme t = activeTheme();
+    const auto hx = [](const QColor &c) { return c.name(QColor::HexRgb); };
+    setStyleSheet(QStringLiteral(
+        "QWidget#chatInfoNav { background: %1; border-right: 1px solid %2; }"
+        "QLineEdit, QFrame#descBox { background: %3; color: %4; border: 1px solid %7; border-radius: 8px;"
+        "  padding: 0 10px; font-size: 14px; }"
+        "QFrame#descBox { padding: 0; }"
+        "QPlainTextEdit { background: transparent; border: none; padding: 0; color: %4; font-size: 14px; }"
+        "QLineEdit:focus, QFrame#descBox[editing=\"true\"] { border-color: %5; }"
+        "QPushButton#undo { color: %6; font-weight: 600; padding: 5px 12px; }")
+        .arg(hx(t.bgSidebar), hx(t.divider), hx(t.bgSurface), hx(t.textPrimary), hx(t.accent), hx(t.accentText), hx(t.textMuted))
+        + QStringLiteral("QPushButton#picture { background: transparent; border: 2px solid transparent; border-radius: 20px; padding: 0; }"
+                         "QPushButton#picture:focus { border-color: %1; }").arg(hx(t.accentText))
+        + talq::settingsui::controlSheet(t));
+    talq::searchclear::retint(m_find, t);
+    talq::searchclear::retint(m_findFile, t);
+    talq::tintTitleBar(this, t);
 }
 
 void ConversationInfoDialog::changeEvent(QEvent *e)
 {
     QDialog::changeEvent(e);
     // ApplicationPaletteChange only — PaletteChange recurses via setStyleSheet.
-    if (e->type() == QEvent::ApplicationPaletteChange
-        || e->type() == QEvent::ThemeChange) {
+    if (m_find && (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::ThemeChange)) {
         applyChrome();
-        talq::searchclear::retint(m_addSearch, activeTheme());
+        showIdentity();
+        update();
     }
 }
 
@@ -616,12 +824,7 @@ void ConversationInfoDialog::sizeForScreen()
     QScreen *scr = screenToFit();
     if (!scr || !layout())
         return;
-    layout()->activate();
-    // What the body holds, unscrolled. The outer layout counts the body at the scroll area's own
-    // size hint, which Qt caps at a few hundred pixels, so the content's hint is swapped in.
-    const int wanted = layout()->sizeHint().height() - m_body->sizeHint().height()
-                       + m_bodyContent->sizeHint().height();
-    resize(talq::screenfit::fitClientSize(QSize(width(), wanted), minimumSize(),
+    resize(talq::screenfit::fitClientSize(QSize(800, 640), minimumSize(),
                                           scr->availableGeometry(), frameMarginsForFit()));
 }
 
@@ -636,46 +839,6 @@ void ConversationInfoDialog::keepOnScreen()
         move(to);
 }
 
-void ConversationInfoDialog::showPage(QWidget *page)
-{
-    for (int i = 0; i < m_pages->count(); ++i) {
-        QWidget *w = m_pages->widget(i);
-        w->setSizePolicy(w == page ? QSizePolicy::Preferred : QSizePolicy::Ignored,
-                         w == page ? QSizePolicy::Preferred : QSizePolicy::Ignored);
-    }
-    m_pages->setCurrentWidget(page);
-}
-
-void ConversationInfoDialog::applyAvatarPixmap(const QImage &img)
-{
-    // Center-crop to a square and scale to the 56px disc, so the preview is
-    // never stretched (the old setScaledContents path squished wide photos) and
-    // matches EXACTLY what setRoomAvatar uploads (center-cropped square).
-    if (!m_avatar || img.isNull()) return;
-    if (talq::isGroupConversation(m_roomType)) {
-        // A group's picture is masked HERE, in the pixels. It is NOT verified
-        // that Qt clips a QLabel's pixmap to a stylesheet border-radius (the
-        // radius is only known to round the label's own background), so the
-        // stylesheet below is kept matching but never relied on.
-        // cropToRoundedSquare does the same centre-crop and cover-scale as the
-        // lines below. Rendered at 56 px with no devicePixelRatio, like the
-        // rest of this dialog.
-        const int radius = avatarRadiusPx(m_roomType);
-        m_avatar->setText(QString());
-        m_avatar->setStyleSheet(QStringLiteral("QLabel { border-radius:%1px; }").arg(radius));
-        m_avatar->setPixmap(QPixmap::fromImage(
-            PainterTheme::cropToRoundedSquare(img, kAvatarPx, radius)));
-        return;
-    }
-    const int side = qMin(img.width(), img.height());
-    const QImage sq = img.copy((img.width() - side) / 2, (img.height() - side) / 2, side, side)
-                         .scaled(kAvatarPx, kAvatarPx, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    m_avatar->setText(QString());
-    m_avatar->setStyleSheet(QStringLiteral("QLabel { border-radius:%1px; }")
-                                .arg(avatarRadiusPx(m_roomType)));
-    m_avatar->setPixmap(QPixmap::fromImage(sq));
-}
-
 void ConversationInfoDialog::fetchRoomAvatar()
 {
     // The dialog used to only draw the letter placeholder, so re-opening it never
@@ -688,201 +851,358 @@ void ConversationInfoDialog::fetchRoomAvatar()
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) return;
-        QImage img;
-        if (img.loadFromData(reply->readAll()))
-            applyAvatarPixmap(img);
+        const QByteArray bytes = reply->readAll();
+        // A drawing is what the server makes for a chat without a picture of its own.
+        m_hadPicture = !bytes.trimmed().startsWith('<');
+        m_pictureRead = true;
+        applyAvatarPixmap(decodePicture(bytes, 512));
     });
-}
-
-void ConversationInfoDialog::setAvatarStatus(const QString &text, bool error)
-{
-    if (!m_avatarStatus) return;
-    m_avatarStatus->setText(text);
-    // Shared danger/success roles (AppStyle.cpp), not a one-off hardcoded
-    // red/green — same tokens every other status label in this dialog uses
-    // (m_status below), so failure/success read consistently across themes.
-    // The app-wide RepolishFilter re-runs the QSS selector on this dynamic
-    // property change even though the label is already shown.
-    m_avatarStatus->setProperty("role", error ? "danger" : "success");
-    m_avatarStatus->setVisible(!text.isEmpty());
 }
 
 void ConversationInfoDialog::onChangeAvatar()
 {
     const QString path = QFileDialog::getOpenFileName(
-        this, tr("Choose a group picture"), QString(),
+        this, tr("Choose a picture for this chat"), QString(),
         tr("Images (*.png *.jpg *.jpeg)"));
-    if (path.isEmpty()) return;
-    setAvatarStatus(tr("Uploading picture…"), false);
-    if (m_avatarProgress) m_avatarProgress->setVisible(true);
-    if (m_changeAvatarBtn) m_changeAvatarBtn->setEnabled(false);
-    m_api->setRoomAvatar(m_token, path, this, [this, path](bool ok, const QString &err) {
-        if (m_avatarProgress) m_avatarProgress->setVisible(false);
-        if (m_changeAvatarBtn) m_changeAvatarBtn->setEnabled(true);
+    if (!path.isEmpty()) sendPicture(path);
+}
+
+void ConversationInfoDialog::sendPicture(const QString &path)
+{
+    const QImage before = m_hadPicture ? m_picture : QImage();
+    const bool known = m_pictureRead;      // not yet read, it cannot be put back
+    say(tr("Sending the picture\u2026"));
+    pictureBusy(true);
+    m_api->setRoomAvatar(m_token, path, this, [this, path, before, known](bool ok, const QString &err) {
+        pictureBusy(false);
         if (!ok) {
-            setAvatarStatus(err.isEmpty() ? tr("Couldn't update the picture.")
-                                          : tr("Couldn't update: %1").arg(err), true);
+            // A file that is no picture will not be one the second time: another one then.
+            const bool readable = QImageReader(path).canRead();
+            fail(tr("The picture wasn't changed."), err, [this, path, readable]() { readable ? sendPicture(path) : onChangeAvatar(); });
             return;
         }
-        setAvatarStatus(tr("Picture updated ✓"), false);
-        // Show the new picture immediately, center-cropped EXACTLY like the upload
-        // (no stretch) so the preview matches the result in the header/list.
-        applyAvatarPixmap(QImage(path));
-        emit roomChanged();   // parent refreshes its avatar cache for this room
+        m_hadPicture = true;
+        m_pictureRead = true;
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        applyAvatarPixmap(reader.read());   // turned and cropped exactly as it was sent
+        say(tr("The picture was changed."), false, known ? putBack(before) : nullptr);
+        emit roomChanged();                // parent refreshes its avatar cache for this room
     });
 }
 
-void ConversationInfoDialog::saveName()
+void ConversationInfoDialog::removePicture()
 {
-    const QString n = m_nameEdit->text().trimmed();
-    if (n.isEmpty() || !m_amOwnerOrMod) return;
-    m_status->setText(tr("Saving name\u2026"));
-    m_api->setRoomName(m_token, n, this,
-        [this](bool ok, const QString &err) {
-            m_status->setText(ok ? tr("Name saved.")
-                                 : (err.isEmpty() ? tr("Couldn't rename.") : err));
-            m_status->setProperty("role", ok ? "secondary" : "danger");
-            if (ok) emit roomChanged();
-        });
+    const QImage before = m_picture;
+    say(tr("Removing the picture\u2026"));
+    pictureBusy(true);
+    m_api->deleteRoomAvatar(m_token, this, [this, before](bool ok, const QString &err) {
+        pictureBusy(false);
+        if (!ok) {
+            fail(tr("The picture is still there."), err, [this]() { removePicture(); });
+            return;
+        }
+        m_hadPicture = false;
+        applyAvatarPixmap(QImage());
+        fetchRoomAvatar();                 // what the server draws in its place
+        say(tr("The picture was removed."), false, putBack(before));
+        emit roomChanged();
+    });
 }
 
-void ConversationInfoDialog::saveDescription()
+// Undo for the picture: the one that was there, from the copy this window holds, or none.
+std::function<void()> ConversationInfoDialog::putBack(const QImage &before)
 {
-    if (!m_amOwnerOrMod) return;
-    // Guard against wiping the server-side description when the user just
-    // tabs past the field without typing — editingFinished fires on every
-    // focus loss, and the caller hasn't been passing the current description
-    // so a clean open-and-close would otherwise PUT an empty string.
-    if (!m_descEdit->isModified()) return;
-    const QString d = m_descEdit->text();
-    m_status->setText(tr("Saving description\u2026"));
-    m_api->setRoomDescription(m_token, d, this,
-        [this](bool ok, const QString &err) {
-            m_status->setText(ok ? tr("Description saved.")
-                                 : (err.isEmpty() ? tr("Couldn't save description.") : err));
-            m_status->setProperty("role", ok ? "secondary" : "danger");
-            if (ok) emit roomChanged();
+    if (before.isNull()) return [this]() { removePicture(); };
+    return [this, before]() {
+        const QString old = QDir(m_tempPictures.path()).filePath(QStringLiteral("before.png"));
+        if (before.save(old, "PNG")) sendPicture(old);
+        else                         fail(tr("The earlier picture couldn't be put back."), QString());
+    };
+}
+
+void ConversationInfoDialog::pictureBusy(bool on)
+{
+    m_pictureOnItsWay = on;
+    if (!on && m_closeAsked.isValid()) {                // the window waited for this
+        QTimer::singleShot(0, this, [this]() {
+            const bool well = m_status->property("role").toString() != QLatin1String("danger");
+            m_closeAsked.invalidate();
+            if (well) reject();
         });
+    }
+    m_avatarProgress->setVisible(on);
+    m_changeAvatarBtn->setEnabled(!on);
+    m_removeAvatarBtn->setEnabled(!on);
+}
+
+void ConversationInfoDialog::saveName(const std::function<void(bool)> &then)
+{
+    const auto finish = [then](bool ok) { if (then) then(ok); };
+    if (!m_nameEdit) { finish(true); return; }
+    const QString n = m_nameEdit->text().trimmed();
+    if (n.isEmpty()) m_nameEdit->setText(m_name);          // a chat always has a name
+    if (n.isEmpty() || n == m_name) { finish(true); return; }
+    if (m_nameSaving.text == n && m_nameSaving.running) { m_nameSaving.waiting << finish; return; }
+    m_nameSaving = { n, true, { finish } };
+    say(tr("Saving the name\u2026"));
+    m_api->setRoomName(m_token, n, this, [this, n, before = m_name](bool ok, const QString &err) {
+        if (m_nameSaving.text != n) return;                // a later name is on its way
+        const auto waiting = std::exchange(m_nameSaving, Saving()).waiting;
+        if (ok) {
+            m_name = n;
+            showIdentity();
+            say(tr("The name was saved."), false, [this, before]() { m_nameEdit->setText(before); saveName(); });
+            emit roomChanged();
+        } else {
+            fail(tr("The name wasn't saved."), err, [this]() { saveName(); });
+        }
+        for (const auto &w : waiting) w(ok);
+    });
+}
+
+void ConversationInfoDialog::saveDescription(const std::function<void(bool)> &then)
+{
+    const auto finish = [then](bool ok) { if (then) then(ok); };
+    if (!m_descEdit || m_descEdit->toPlainText() == m_description) { finish(true); return; }
+    const QString d = m_descEdit->toPlainText();
+    if (d.size() > kLongestDescription) {
+        fail(tr("The description wasn't saved."), tr("It is too long by %1 characters.").arg(d.size() - kLongestDescription));
+        finish(false);
+        return;
+    }
+    if (m_descSaving.text == d && m_descSaving.running) { m_descSaving.waiting << finish; return; }
+    m_descSaving = { d, true, { finish } };
+    say(tr("Saving the description\u2026"));
+    m_api->setRoomDescription(m_token, d, this, [this, d, before = m_description](bool ok, const QString &err) {
+        if (m_descSaving.text != d || !m_descSaving.running) return;
+        const auto waiting = std::exchange(m_descSaving, Saving()).waiting;
+        if (ok) {
+            m_description = d;
+            say(tr("The description was saved."), false,
+                [this, before]() { m_descEdit->setPlainText(before); saveDescription(); });
+            emit roomChanged();
+        } else {
+            fail(tr("The description wasn't saved."), err, [this]() { saveDescription(); });
+        }
+        for (const auto &w : waiting) w(ok);
+    });
 }
 
 void ConversationInfoDialog::refreshParticipants()
 {
-    m_memberList->clear();
-    m_status->setText(tr("Loading members\u2026"));
+    if (m_members.isEmpty()) {
+        m_membersNote = tr("Loading members\u2026");
+        showPeople();
+    }
+    const int seq = ++m_membersSeq;
     m_api->fetchRoomParticipants(m_token, this,
-        [this](bool ok, const QVector<RoomParticipant> &items) {
-            if (!ok) {
-                // A channel keeps its member list from everyone but moderators
-                // (the server answers 403), which is not a failure to load.
-                if (talq::isChannelRoom(m_talk25.attributes) && !m_amOwnerOrMod) {
-                    m_memberCount->setText(tr("MEMBERS"));
-                    m_status->setText(tr("Only moderators can see who is in a channel."));
-                } else {
-                    m_status->setText(tr("Couldn't load members."));
-                }
-                return;
-            }
-            populateParticipants(items);
+        [this, seq](bool ok, const QVector<RoomParticipant> &items) {
+            if (seq != m_membersSeq) return;   // a newer reading is on its way
+            if (ok) { populateParticipants(items); return; }
+            if (const auto wanted = std::exchange(m_takeOut, nullptr)) wanted();
+            if (!m_members.isEmpty()) return;  // what is shown is better than nothing
+            // A channel keeps its member list from everyone but moderators
+            // (the server answers 403), which is not a failure to load.
+            m_membersNote = talq::isChannelRoom(m_talk25.attributes) && !m_amOwnerOrMod
+                ? tr("Only moderators can see who is in a channel.")
+                : QString();
+            showPeople();
         });
 }
 
 void ConversationInfoDialog::populateParticipants(const QVector<RoomParticipant> &items)
 {
-    m_memberCount->setText(tr("MEMBERS · %1").arg(items.size()));
-    for (const RoomParticipant &p : items) {
-        const bool isMe = (p.userId == m_api->davUser() && !p.userId.isEmpty());
-        const QString name = p.displayName.isEmpty() ? p.userId : p.displayName;
-        const QString id   = p.userId.isEmpty() ? tr("(guest)") : p.userId;
-        const QString role = roleLabel(p.participantType);
-        const QString canRemove = (m_amOwnerOrMod && !isMe) ? QStringLiteral("   \u00D7") : QString();
-        // Shift state as TEXT rather than a coloured dot. This list has no
-        // delegate -- every row is one flat string -- and a word is both
-        // cheaper here and more accessible than a colour that anyone
-        // red-green colourblind would have to guess at. Same restraint as the
-        // other surfaces: on-shift is the expected case and says nothing, so
-        // only the exceptions add a segment.
-        QString shiftSuffix;
-        bool dimRow = false;
-        if (m_shiftStatus && !p.userId.isEmpty()) {
+    m_members = items;
+    m_membersNote.clear();
+    int groups = 0;
+    for (const RoomParticipant &p : items)
+        groups += p.actorType == QLatin1String("groups") || p.actorType == QLatin1String("circles");
+    const int people = items.size() - groups;
+    const QString who = people == 1 ? tr("1 person") : tr("%1 people").arg(people);
+    m_memberCount->setText(!groups ? who : tr("%1, %2").arg(who, groups == 1 ? tr("1 group") : tr("%1 groups").arg(groups)));
+    // Whoever runs the chat first, then by name.
+    const auto rank = [](const RoomParticipant &p) {
+        return p.participantType == RoomParticipant::Owner ? 0
+             : p.participantType == RoomParticipant::Moderator
+               || p.participantType == RoomParticipant::GuestModerator ? 1 : 2;
+    };
+    std::stable_sort(m_members.begin(), m_members.end(), [&](const RoomParticipant &a, const RoomParticipant &b) {
+        if (rank(a) != rank(b)) return rank(a) < rank(b);
+        return QString::localeAwareCompare(a.displayName.isEmpty() ? a.userId : a.displayName,
+                                           b.displayName.isEmpty() ? b.userId : b.displayName) < 0;
+    });
+    showPeople();
+    applyTalk25State();   // who may leave depends on who else runs it
+    if (const auto wanted = m_takeOut) { m_takeOut = nullptr; wanted(); }
+
+    // Declare the whole member list to the service. This is the only surface that works for a GROUP
+    // room; the rows are written again when statusesChanged lands (setShiftStatus).
+    if (m_shiftStatus) {
+        QStringList uids;
+        for (const RoomParticipant &rp : items)
+            if (!rp.userId.isEmpty() && isPerson(rp.actorType)) uids << rp.userId;
+        m_shiftStatus->observe(uids);
+    }
+}
+
+bool ConversationInfoDialog::canManage(const RoomParticipant &p) const
+{
+    const bool isMe = !p.userId.isEmpty() && isPerson(p.actorType) && p.userId == m_api->davUser();
+    return m_canAdd && !isMe && p.attendeeId != 0 && p.participantType != RoomParticipant::Owner;
+}
+
+void ConversationInfoDialog::showPeople()
+{
+    using Line = talq::LineList::Line;
+    using Kind = talq::LineList::Kind;
+    const QString query = m_find->text().trimmed();
+    QVector<Line> lines;
+    const auto text = [&lines](Kind kind, const QString &title) {
+        Line l;
+        l.kind = kind;
+        l.title = title;
+        lines << l;
+    };
+
+    for (const RoomParticipant &p : std::as_const(m_members)) {
+        const QString name = p.displayName.isEmpty() ? (p.userId.isEmpty() ? tr("Guest") : p.userId) : p.displayName;
+        if (!query.isEmpty() && !name.contains(query, Qt::CaseInsensitive)
+            && !p.userId.contains(query, Qt::CaseInsensitive)) continue;
+        Line l;
+        const bool person = isPerson(p.actorType) && !p.userId.isEmpty();
+        const bool group = p.actorType == QLatin1String("groups"), team = p.actorType == QLatin1String("circles");
+        l.title = person && p.userId == m_api->davUser() ? tr("%1 (you)").arg(name) : name;
+        l.sub = group ? tr("Group") : team ? tr("Team")
+              : p.participantType == RoomParticipant::User ? QString() : roleLabel(p.participantType);   // the usual case says nothing
+        // Being on shift is the expected case and says nothing; only the exceptions add a word.
+        if (m_shiftStatus && person) {
             const talq::ShiftState st = m_shiftStatus->stateFor(p.userId);
             if (talq::shiftMarksExceptionInList(st)) {
                 QString word = m_shiftStatus->labelFor(p.userId);
-                if (word.isEmpty()) {
-                    switch (st) {
-                    case talq::ShiftState::OnBreak:     word = tr("On break");      break;
-                    case talq::ShiftState::OutOfOffice: word = tr("OOO");           break;
-                    default:                            word = tr("Outside hours"); break;
-                    }
-                }
-                word = m_shiftStatus->withBreakEnd(p.userId, word);
-                shiftSuffix = QStringLiteral("  \u00B7  ") + word;
-                dimRow = (st == talq::ShiftState::OffShift || st == talq::ShiftState::OutOfOffice);
+                if (word.isEmpty())
+                    word = st == talq::ShiftState::OnBreak ? tr("On break")
+                         : st == talq::ShiftState::OutOfOffice ? tr("Out of office") : tr("Outside hours");
+                if (word == QLatin1String("OOO")) word = tr("Out of office");
+                if (!l.sub.isEmpty()) l.sub += QStringLiteral("  \u00B7  ");
+                l.sub += m_shiftStatus->withBreakEnd(p.userId, word);
+                l.dim = (st == talq::ShiftState::OffShift || st == talq::ShiftState::OutOfOffice);
             }
         }
-
-        const QString label = QStringLiteral("\U0001F464  %1  \u00B7  %2  \u00B7  %3%4%5")
-                                  .arg(name, id, role, shiftSuffix, canRemove);
-        auto *item = new QListWidgetItem(label, m_memberList);
-        if (dimRow)
-            item->setForeground(palette().color(QPalette::Disabled, QPalette::WindowText));
-        // A long name/id/role combo elides in the list's fixed width with no
-        // way to see the rest -- the other elided text sites in the app all
-        // resolve this via a tooltip; QListWidgetItem never gets one unless
-        // set explicitly.
-        item->setToolTip(label);
-        item->setData(kAttendeeIdRole, p.attendeeId);
-        item->setData(kDisplayNameRole, name);
-        item->setData(kActorIdRole, p.userId);
-        item->setData(kParticipantTypeRole, p.participantType);
+        l.picture = person ? p.userId : QString();
+        l.glyph = group || team ? peopleGlyph() : QStringLiteral("\uE77B");
+        l.id = p.userId;
+        l.tip = person ? tr("Show %1's details").arg(name) : QString();
+        l.menuTip = tr("Manage %1 (right arrow key)").arg(name);
+        l.number = p.attendeeId;
+        l.click = person;          // the person card; a guest or a group has none
+        l.menu = canManage(p);
+        lines << l;
     }
+    if (!m_membersNote.isEmpty() && query.isEmpty()) text(Kind::Note, m_membersNote);
+    if (m_members.isEmpty() && m_membersNote.isEmpty()) lines << retryLine(tr("The members couldn't be loaded"));
 
-    // Declare the whole member list to the service. This is the only surface
-    // that works for a GROUP room, so without it a group's rows would stay
-    // Unknown forever -- the sidebar sweep only ever walks 1:1 conversations.
-    // The rows re-render when statusesChanged lands: setShiftStatus() connects
-    // it to refreshParticipants(). That connection is what makes this comment
-    // true -- it shipped without one in 0.69.3, so the rows were stale.
-    if (m_shiftStatus) {
-        QStringList uids;
-        uids.reserve(items.size());
-        for (const RoomParticipant &rp : items)
-            if (!rp.userId.isEmpty())
-                uids << rp.userId;
-        m_shiftStatus->observe(uids);
+    if (!query.isEmpty()) {
+        const bool any = !lines.isEmpty();
+        if (!m_canAdd) {
+            // While the members are not known, nothing can be said about who is among them.
+            if (!any) text(Kind::Note, m_members.isEmpty() && !m_membersNote.isEmpty() ? m_membersNote : tr("Nobody here by that name."));
+        } else {
+            if (any) {
+                Line here;
+                here.kind = Kind::Heading;
+                here.title = tr("In this chat");
+                lines.prepend(here);
+            }
+            text(Kind::Heading, tr("Add to this chat"));
+            const int before = lines.size();
+            for (const NcUser &u : std::as_const(m_found)) {
+                const bool here = std::any_of(m_members.cbegin(), m_members.cend(), [&u](const RoomParticipant &p) {
+                    return p.userId == u.id && (p.actorType.isEmpty() ? QStringLiteral("users") : p.actorType) == u.source;
+                });
+                if (here) continue;
+                Line l;
+                const bool person = isPerson(u.source);
+                l.title = u.displayName.isEmpty() ? u.id : u.displayName;
+                l.sub = u.source == QLatin1String("groups") ? tr("Group: everyone in it is added")
+                      : u.source == QLatin1String("circles") ? tr("Team: everyone in it is added") : u.id;
+                l.picture = person ? u.id : QString();
+                l.glyph = peopleGlyph();
+                l.id = u.id;
+                l.extra = u.source;
+                l.tip = tr("Not in this chat yet");
+                l.click = m_adding.isEmpty();      // one at a time
+                const QString key = u.source + QLatin1Char('/') + u.id;
+                l.action = m_adding == key ? tr("Adding\u2026") : m_failedAdd == key ? tr("Try again") : tr("Add");
+                if (m_failedAdd == key) { l.sub = tr("Couldn't be added. %1").arg(m_failedWhy).trimmed(); l.bad = true; }
+                lines << l;
+            }
+            if (lines.size() == before && m_foundFailed)
+                lines << retryLine(tr("The search didn't work"), kRetrySearch);
+            else if (lines.size() == before)
+                text(Kind::Note, query.size() < 2 ? tr("Type one more letter to look for people.")
+                                 : !m_foundNote.isEmpty() ? m_foundNote
+                                 : any ? tr("Nobody else by that name.")
+                                 : tr("Nobody by that name on this server. Check the spelling, or try the user name."));
+        }
     }
+    m_people->setLines(lines);
+}
 
-    // Only its own "Loading members..." line. A confirmation set since -- "Added X.", which
-    // onParticipantAdded() writes after starting this reload -- stays on screen.
-    if (m_status->text() == tr("Loading members\u2026"))
-        m_status->clear();
+void ConversationInfoDialog::fetchPicture(const QString &userId)
+{
+    const QString path = talq::avatarpaths::userPath(userId, 128);
+    if (path.isEmpty()) return;
+    QNetworkReply *reply = m_api->getAbsoluteUrl(path, 20'000);
+    if (!reply) return;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, userId]() {
+        if (reply->error() == QNetworkReply::NoError)
+            m_people->setPicture(userId, decodePicture(reply->readAll(), 128));
+    });
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
 }
 
 bool ConversationInfoDialog::eventFilter(QObject *watched, QEvent *event)
 {
-    if (m_avatar && watched == m_avatar && event->type() == QEvent::MouseButtonRelease) {
-        auto *me = static_cast<QMouseEvent *>(event);
-        if (me->button() == Qt::LeftButton && m_avatar->rect().contains(me->position().toPoint())) {
-            showRoomPicture();
+    if (watched == m_descEdit && (event->type() == QEvent::FocusIn || event->type() == QEvent::FocusOut)) {
+        m_descBox->setProperty("editing", event->type() == QEvent::FocusIn);
+        m_descBox->style()->unpolish(m_descBox);
+        m_descBox->style()->polish(m_descBox);
+    }
+    // The description is saved when it is left, like the name.
+    if (watched == m_descEdit && event->type() == QEvent::FocusOut) {
+        const auto reason = static_cast<QFocusEvent *>(event)->reason();
+        if (reason != Qt::PopupFocusReason && reason != Qt::ActiveWindowFocusReason) saveDescription();
+    }
+    if (event->type() == QEvent::KeyPress) {
+        const int key = static_cast<QKeyEvent *>(event)->key();
+        // Esc takes back what was typed; only the next one closes the window.
+        if (key == Qt::Key_Escape && watched == m_nameEdit && !m_nameSaving.running && m_nameEdit->text().trimmed() != m_name) {
+            m_nameEdit->setText(m_name);
             return true;
         }
-    }
-    if (m_memberList && watched == m_memberList->viewport()
-        && event->type() == QEvent::MouseButtonRelease) {
-        auto *me = static_cast<QMouseEvent *>(event);
-        if (me->button() == Qt::LeftButton) {
-            if (QListWidgetItem *item = m_memberList->itemAt(me->position().toPoint())) {
-                const QString actorId = item->data(kActorIdRole).toString();
-                if (!actorId.isEmpty()) {   // a guest has no id to look up
-                    const QRect r = m_memberList->visualItemRect(item);
-                    emit personCardRequested(
-                        actorId, item->data(kDisplayNameRole).toString(),
-                        QRect(m_memberList->viewport()->mapToGlobal(r.topLeft()),
-                              r.size()));
-                }
-            }
+        if (key == Qt::Key_Escape && watched == m_descEdit && !m_descSaving.running && m_descEdit->toPlainText() != m_description) {
+            m_descEdit->setPlainText(m_description);
+            return true;
         }
+        if (key == Qt::Key_Down && watched == m_find) { m_people->focusFirst(); return true; }
+        if ((key == Qt::Key_Down || key == Qt::Key_Return || key == Qt::Key_Enter) && watched == m_findFile) {
+            m_files->focusFirst();
+            return true;
+        }
+        if ((key == Qt::Key_Return || key == Qt::Key_Enter) && watched == m_find) { enterInFind(); return true; }
     }
     return QDialog::eventFilter(watched, event);
+}
+
+void ConversationInfoDialog::viewPicture(const QString &title, const QString &path)
+{
+    if (!m_pictureViewer)
+        m_pictureViewer = new ImageViewerDialog(m_api, nullptr, this);   // a child window: see the header
+    m_pictureViewer->showPicture(title, path);
+    m_pictureViewer->show();
+    m_pictureViewer->raise();
+    m_pictureViewer->activateWindow();
 }
 
 void ConversationInfoDialog::showRoomPicture()
@@ -892,12 +1212,7 @@ void ConversationInfoDialog::showRoomPicture()
     const QString path = talq::avatarpaths::roomPath(m_token, QDateTime::currentSecsSinceEpoch());
     if (path.isEmpty())
         return;                          // not a real token: nothing to ask the server
-    if (!m_pictureViewer)
-        m_pictureViewer = new ImageViewerDialog(m_api, nullptr, this);   // a child window: see the header
-    m_pictureViewer->showPicture(m_nameEdit ? m_nameEdit->text().trimmed() : QString(), path);
-    m_pictureViewer->show();
-    m_pictureViewer->raise();
-    m_pictureViewer->activateWindow();
+    viewPicture(m_name, path);
 }
 
 void ConversationInfoDialog::setShiftStatus(ShiftStatusService *shiftStatus)
@@ -907,114 +1222,148 @@ void ConversationInfoDialog::setShiftStatus(ShiftStatusService *shiftStatus)
     m_shiftStatus = shiftStatus;
     if (!m_shiftStatus)
         return;
-    // Without this the rows show whatever happened to be cached when the
-    // dialog opened, and a first-ever lookup never appears at all. The comment
-    // in populateParticipants() has claimed otherwise since 0.69.3 -- it was
-    // aspirational, and this is what makes it true.
+    // Without this the rows show whatever happened to be cached when the window opened.
     connect(m_shiftStatus, &ShiftStatusService::statusesChanged,
-            this, &ConversationInfoDialog::refreshParticipants,
-            Qt::UniqueConnection);
+            this, &ConversationInfoDialog::showPeople, Qt::UniqueConnection);
 }
 
-void ConversationInfoDialog::onRemoveMember(QListWidgetItem *item)
+void ConversationInfoDialog::memberMenu(qint64 attendeeId, const QPoint &onScreen)
 {
-    if (!item) return;
-    const QString actorId   = item->data(kActorIdRole).toString();
-    const qint64  attendeeId = item->data(kAttendeeIdRole).toLongLong();
-    const int     type       = item->data(kParticipantTypeRole).toInt();
-    if (attendeeId == 0) return;
-    const bool isMe = (actorId == m_api->davUser() && !actorId.isEmpty());
-    const QString displayName =
-        item->text().section(QLatin1Char(' '), 2, 2, QString::SectionSkipEmpty);
+    const auto it = std::find_if(m_members.cbegin(), m_members.cend(),
+                                 [attendeeId](const RoomParticipant &p) { return p.attendeeId == attendeeId; });
+    if (it == m_members.cend() || !canManage(*it)) return;
+    const RoomParticipant who = *it;   // a copy: the list may be read again while the menu is open
+    const QString name = who.displayName.isEmpty() ? who.userId : who.displayName;
+    const bool many = who.actorType == QLatin1String("groups") || who.actorType == QLatin1String("circles");
 
     QMenu menu(this);
-    // QMenu chrome from the app-wide AppStyle sheet (theme-driven).
-
-    const bool canManage = m_amOwnerOrMod && !isMe
-                           && type != RoomParticipant::Owner;
-    if (!canManage) return;  // no actions possible → don't pop an empty menu
-
-    QAction *promote = nullptr;
-    QAction *demote  = nullptr;
-    QAction *remove  = nullptr;
-    if (type == RoomParticipant::Moderator
-        || type == RoomParticipant::GuestModerator) {
-        demote = menu.addAction(QStringLiteral("\u2193  ") + tr("Demote to member"));
-    } else if (type == RoomParticipant::User
-               || type == RoomParticipant::UserSelfJoined
-               || type == RoomParticipant::Guest) {
-        promote = menu.addAction(QStringLiteral("\u2191  ") + tr("Promote to moderator"));
+    menu.setFont(QApplication::font());
+    QAction *promote = nullptr, *demote = nullptr;
+    if (who.participantType == RoomParticipant::Moderator || who.participantType == RoomParticipant::GuestModerator)
+        demote = menu.addAction(tr("Take the moderator role away"));
+    else if (!many)
+        promote = menu.addAction(tr("Make a moderator"));
+    if (promote || demote) {
+        // What the role is, where it is given.
+        QAction *what = menu.addAction(tr("Moderators add and remove people and edit the chat"));
+        what->setEnabled(false);
+        menu.addSeparator();
     }
-    menu.addSeparator();
-    remove = menu.addAction(QStringLiteral("\u00D7  ") + tr("Remove from conversation"));
-
-    QAction *picked = menu.exec(QCursor::pos());
+    QAction *remove = menu.addAction(tr("Remove from this chat"));
+    QAction *picked = menu.exec(onScreen);
     if (!picked) return;
 
-    auto done = [this](bool ok, const QString &err) {
+    if (picked == promote || picked == demote) {
+        setModerator(attendeeId, name, picked == promote);
+        return;
+    }
+    // Somebody who can simply be added again is not asked about: there is "Undo".
+    const bool back = who.participantType == RoomParticipant::User && !who.userId.isEmpty() && !many;
+    if (!back && !confirm(tr("Remove %1?").arg(name),
+                 many ? tr("Everyone who is here only through it goes too.")
+                      : tr("They stop getting this chat's messages. Added again, they are a plain member."), tr("Remove"))) return;
+    const QString source = who.actorType.isEmpty() ? QStringLiteral("users") : who.actorType;
+    removePerson(attendeeId, name, back ? std::function<void()>([this, id = who.userId, source, name]() {
+        addPerson(id, source, name);
+    }) : nullptr);
+}
+
+void ConversationInfoDialog::setModerator(qint64 attendeeId, const QString &name, bool on)
+{
+    say(on ? tr("Making %1 a moderator\u2026").arg(name) : tr("Taking the moderator role from %1\u2026").arg(name));
+    const auto done = [this, attendeeId, name, on](bool ok, const QString &err) {
         if (!ok) {
-            m_status->setProperty("role", "danger");
-            m_status->setText(err.isEmpty() ? tr("Server refused.") : err);
+            fail(on ? tr("%1 is not a moderator.").arg(name) : tr("%1 is still a moderator.").arg(name), err,
+                 [this, attendeeId, name, on]() { setModerator(attendeeId, name, on); });
             return;
         }
+        say(on ? tr("%1 is a moderator now.").arg(name) : tr("%1 is no longer a moderator.").arg(name), false,
+            [this, attendeeId, name, on]() { setModerator(attendeeId, name, !on); });
         refreshParticipants();
         emit roomChanged();
     };
+    if (on) m_api->promoteModerator(m_token, attendeeId, this, done);
+    else    m_api->demoteModerator(m_token, attendeeId, this, done);
+}
 
-    if (picked == promote) {
-        m_status->setText(tr("Promoting\u2026"));
-        m_api->promoteModerator(m_token, attendeeId, this, done);
-    } else if (picked == demote) {
-        m_status->setText(tr("Demoting\u2026"));
-        m_api->demoteModerator(m_token, attendeeId, this, done);
-    } else if (picked == remove) {
-        auto c = QMessageBox::question(this, tr("Remove member?"),
-            tr("Remove %1 from the conversation?").arg(displayName.isEmpty()
-                                                         ? actorId : displayName),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (c == QMessageBox::Yes) {
-            m_status->setText(tr("Removing\u2026"));
-            m_api->removeRoomParticipant(m_token, attendeeId, this, done);
+void ConversationInfoDialog::removePerson(qint64 attendeeId, const QString &name, const std::function<void()> &undo)
+{
+    say(tr("Removing %1\u2026").arg(name));
+    m_api->removeRoomParticipant(m_token, attendeeId, this, [this, attendeeId, name, undo](bool ok, const QString &err) {
+        if (!ok) {
+            fail(tr("%1 is still here.").arg(name), err,
+                 [this, attendeeId, name, undo]() { removePerson(attendeeId, name, undo); });
+            return;
         }
-    }
+        say(tr("%1 was removed.").arg(name), false, undo);
+        refreshParticipants();
+        emit roomChanged();
+    });
 }
 
-void ConversationInfoDialog::onAddMembersToggled()
+// Undoes an add. The person can be removed only once the members, read again after the add, name them: they are
+// read once more when they do not yet.
+void ConversationInfoDialog::takeOut(const QString &id, const QString &source, const QString &name, bool again)
 {
-    const bool opening = m_pages->currentWidget() != m_addPanel;
-    showPage(opening ? m_addPanel : m_overview);
-    // The panel stands in for the whole overview (members, bots and shared files) while the
-    // MEMBERS header stays above it, so the way out is a plain "Back".
-    m_addBtn->setText(opening ? tr("Back") : tr("+ Add people"));
-    ++m_addSearchSeq;   // a search still in flight belongs to the panel as it was
-    if (opening) {
-        m_addSearch->clear();
-        m_addResults->clear();
-        m_addSearch->setFocus();
-    }
-}
-
-void ConversationInfoDialog::onAddSearchChanged()
-{
-    // Any reply still in flight is for text that is no longer in the box (this includes the
-    // box being cleared after an add). The debounced search below starts a new generation.
-    ++m_addSearchSeq;
-    // An empty box (the x, Esc, an add) has nothing to search for, and its old rows must not
-    // stay clickable for the debounce's 250 ms under a box that no longer asks for them.
-    if (m_addSearch->text().isEmpty()) {
-        m_addDebounce->stop();
-        m_addResults->clear();
+    for (const RoomParticipant &p : std::as_const(m_members))
+        if (p.userId == id && (p.actorType.isEmpty() ? QStringLiteral("users") : p.actorType) == source) {
+            removePerson(p.attendeeId, name, nullptr);
+            return;
+        }
+    if (!again) {
+        fail(tr("%1 is not in the list of members.").arg(name), QString(), [this, id, source, name]() { takeOut(id, source, name, true); });
         return;
     }
-    m_addDebounce->start();
+    say(tr("Removing %1\u2026").arg(name));
+    m_takeOut = [this, id, source, name]() { takeOut(id, source, name, false); };
+    refreshParticipants();
+}
+
+void ConversationInfoDialog::onFindChanged()
+{
+    // Any reply still in flight is for text that is no longer in the field, and what it found goes at once:
+    // nobody may be added by a click under a field that no longer asks for them.
+    ++m_addSearchSeq;
+    m_addDebounce->stop();
+    m_found.clear();
+    m_failedAdd.clear();
+    m_foundFailed = false;
+    m_enterWaits = false;
+    m_foundNote.clear();
+    if (m_canAdd && m_find->text().trimmed().size() >= 2) {
+        m_foundNote = tr("Looking for people\u2026");
+        m_addDebounce->start();
+    }
+    showPeople();
+    m_people->scrollToTop();
+}
+
+// Enter in the field adds when nobody here has that name and exactly one person could be added; with more, or for
+// a group (everyone in it comes along), it goes to the list. Pressed too early it waits for the answer.
+void ConversationInfoDialog::enterInFind()
+{
+    QVector<talq::LineList::Line> offers;
+    bool here = false;
+    for (const auto &l : m_people->lines()) {
+        if (l.kind != talq::LineList::Kind::Entry || l.id == kRetry || l.id == kRetrySearch) continue;
+        if (l.action.isEmpty()) here = true;
+        else if (l.click)       offers << l;
+    }
+    if (here && !m_find->text().trimmed().isEmpty())
+        m_people->focusFirst();          // somebody who is here was looked for: nobody is added by that
+    else if (offers.isEmpty())
+        m_enterWaits = m_canAdd && !m_foundNote.isEmpty();
+    else if (offers.size() == 1 && isPerson(offers.first().extra))
+        m_people->onClick(offers.first(), QRect());
+    else
+        m_people->focusFirst(true);
 }
 
 void ConversationInfoDialog::runAddSearch()
 {
-    const QString q = m_addSearch->text().trimmed();
+    const QString q = m_find->text().trimmed();
     const int seq = ++m_addSearchSeq;
-    m_addResults->clear();
-    if (q.size() < 2) return;
+    if (!m_canAdd || q.size() < 2) return;
     m_api->searchNcUsers(q, this,
         [this, seq, q](bool ok, const QVector<NcUser> &users) {
             showAddSearchResults(seq, q, ok, users);
@@ -1024,103 +1373,81 @@ void ConversationInfoDialog::runAddSearch()
 void ConversationInfoDialog::showAddSearchResults(int seq, const QString &query, bool ok,
                                                   const QVector<NcUser> &users)
 {
-    // runAddSearch() captured only `this` until now, so a reply that came back after the box
-    // was cleared or changed filled the list with rows for a query nobody could see, and a
-    // click on one added that person. A reply counts only for the newest search, and only
-    // while the box still holds what it searched for.
-    if (seq != m_addSearchSeq || query != m_addSearch->text().trimmed())
+    // A reply counts only for the newest search, and only while the field still holds what it searched for.
+    if (seq != m_addSearchSeq || query != m_find->text().trimmed())
         return;
-    if (!ok) { m_addResults->addItem(tr("Search failed.")); return; }
-    for (const NcUser &u : users) {
-        // Groups and Teams are added by passing their own `source`;
-        // the server expands them to their members. This used to skip
-        // everything that was not an account, on the mistaken premise
-        // that the participants endpoint took users only - so a
-        // moderator could never add a department group to an existing
-        // room and got no explanation, just no search results.
-        // QString, not QChar: QChar is a single UTF-16 code unit and
-        // every one of these emoji is above the BMP, so a QChar would
-        // silently truncate to a replacement glyph.
-        const QString glyph = u.source == QStringLiteral("groups")
-                                  ? QStringLiteral("\U0001F465")   // busts = group
-                                  : u.source == QStringLiteral("circles")
-                                        ? QStringLiteral("\U0001F310")  // globe = Team
-                                        : QStringLiteral("\U0001F464"); // bust = person
-        const QString label = QStringLiteral("%1  %2  ·  %3")
-                                  .arg(glyph)
-                                  .arg(u.displayName.isEmpty() ? u.id : u.displayName,
-                                       u.id);
-        auto *item = new QListWidgetItem(label, m_addResults);
-        item->setData(kActorIdRole, u.id);
-        item->setData(kUserSourceRole, u.source);
-    }
-    if (m_addResults->count() == 0) m_addResults->addItem(tr("No matches."));
+    m_found = users;
+    m_foundNote.clear();
+    m_foundFailed = !ok;
+    showPeople();
+    if (std::exchange(m_enterWaits, false)) enterInFind();   // pressed before the answer was here
 }
 
-void ConversationInfoDialog::onAddResultClicked(QListWidgetItem *item)
+bool ConversationInfoDialog::rowShown(const QString &id, const QString &source) const
 {
-    if (!item) return;
-    const QString userId = item->data(kActorIdRole).toString();
-    if (userId.isEmpty()) return;
-    const QString source = item->data(kUserSourceRole).toString();
-    const QString queryAtClick = m_addSearch->text();
+    return std::any_of(m_people->lines().cbegin(), m_people->lines().cend(),
+                       [&](const talq::LineList::Line &l) { return !l.action.isEmpty() && l.id == id && l.extra == source; });
+}
 
-    m_status->setText(tr("Adding %1\u2026").arg(userId));
-    m_api->addRoomParticipant(m_token, userId, this,
-        [this, userId, queryAtClick](bool ok, const QString &err) {
-            onParticipantAdded(userId, queryAtClick, ok, err);
+void ConversationInfoDialog::addPerson(const QString &id, const QString &source, const QString &name)
+{
+    if (id.isEmpty() || !m_adding.isEmpty()) return;
+    m_adding = source + QLatin1Char('/') + id;
+    showPeople();
+    say(rowShown(id, source) ? QString() : tr("Adding %1\u2026").arg(name));   // its row says it
+    const QString queryAtClick = m_find->text();
+    m_api->addRoomParticipant(m_token, id, this,
+        [this, id, source, name, queryAtClick](bool ok, const QString &err) {
+            onParticipantAdded(id, source, name, queryAtClick, ok, err);
         }, source);
 }
 
-void ConversationInfoDialog::onParticipantAdded(const QString &userId,
-                                                const QString &queryAtClick, bool ok,
-                                                const QString &err)
+void ConversationInfoDialog::onParticipantAdded(const QString &id, const QString &source, const QString &name,
+                                                const QString &queryAtClick, bool ok, const QString &err)
 {
+    m_adding.clear();
     if (!ok) {
         // The query and the results stay, so the user can try again from where they were.
-        m_status->setProperty("role", "danger");
-        m_status->setText(tr("Couldn't add %1: %2")
-                              .arg(userId, err.isEmpty() ? tr("refused") : err));
+        m_failedAdd = source + QLatin1Char('/') + id;
+        m_failedWhy = err;
+        showPeople();
+        if (rowShown(id, source)) say(QString());
+        else fail(tr("%1 couldn't be added.").arg(name), err, [this, id, source, name]() { addPerson(id, source, name); });
         return;
     }
-    // The reload first: it writes "Loading members..." to the status line, which used to land
-    // on top of the confirmation below in this same call.
     refreshParticipants();
-    m_status->setProperty("role", "secondary");
-    m_status->setText(tr("Added %1.").arg(userId));
-    // Ready for the next person: an empty box with the cursor in it. Only if the box still
-    // holds the search that found this person; if the user has started typing the next name
-    // while the add was in flight, that text is theirs.
-    if (m_addSearch->text() == queryAtClick) {
-        m_addSearch->clear();     // textChanged: a search still in flight is now stale
-        m_addDebounce->stop();    // ...and there is nothing to search for
-        m_addResults->clear();
-    }
-    // The cursor goes back to the box only from the panel itself (the result clicked, the box)
-    // or from nowhere. Anywhere else -- the user has moved on to the name or the description
-    // while the add was in flight -- taking the focus would end that edit, and editingFinished
-    // saves a half-typed name or description to the server.
+    say(tr("%1 was added.").arg(name), false, [this, id, source, name]() { takeOut(id, source, name, true); });
+    // Ready for the next person. Only if the field still holds the search that found this one; if the
+    // next name is being typed already, that text is the user's.
+    if (m_find->text() == queryAtClick) m_find->clear();
+    else                                showPeople();
+    // The cursor goes back only from the list or from nowhere: taken from the name or the description it
+    // would end that edit, which saves it half typed.
     QWidget *focus = focusWidget();
-    if (m_pages->currentWidget() == m_addPanel
-        && (!focus || focus == m_addPanel || m_addPanel->isAncestorOf(focus)))
-        m_addSearch->setFocus();
+    if (m_pages->currentIndex() == Members && (!focus || focus == m_people))
+        m_find->setFocus();
     emit roomChanged();
+}
+
+QString ConversationInfoDialog::leaveMeans() const
+{
+    return m_roomType == 1 ? tr("You stop getting its messages.")
+                           : tr("You stop getting its messages. A moderator can add you again.");
 }
 
 void ConversationInfoDialog::onLeaveClicked()
 {
-    auto reply = QMessageBox::question(this, tr("Leave conversation?"),
-        tr("You'll stop receiving messages from this conversation. You can be re-added by a moderator."),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (reply != QMessageBox::Yes) return;
-    m_status->setText(tr("Leaving\u2026"));
+    if (!confirm(tr("Leave \"%1\"?").arg(m_name), leaveMeans(), tr("Leave"))) return;
+    say(tr("Leaving\u2026"));
+    m_leaveBtn->setEnabled(false);
     m_api->leaveRoom(m_token, this,
         [this](bool ok, const QString &err) {
             if (!ok) {
-                m_status->setProperty("role", "danger");
-                m_status->setText(err.isEmpty() ? tr("Leave refused.") : err);
+                m_leaveBtn->setEnabled(true);
+                fail(tr("You are still in this chat."), err);
                 return;
             }
+            m_gone = true;
             emit roomDeleted();
             accept();
         });
@@ -1128,40 +1455,43 @@ void ConversationInfoDialog::onLeaveClicked()
 
 void ConversationInfoDialog::onClearHistoryClicked()
 {
-    auto reply = QMessageBox::warning(this, tr("Clear chat history?"),
-        tr("This deletes ALL messages in this conversation for EVERYONE, on every "
-           "device, and cannot be undone."),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (reply != QMessageBox::Yes) return;
-    m_status->setText(tr("Clearing history…"));
+    if (!confirm(tr("Clear the history of \"%1\"?").arg(m_name),
+                 tr("Every message in it is deleted, for everybody and on every device. This cannot be undone."),
+                 tr("Clear history"))) return;
+    say(tr("Clearing the history\u2026"));
+    m_clearHistoryBtn->setEnabled(false);
     m_api->clearChatHistory(m_token, this, [this](bool ok, const QString &err) {
         if (!ok) {
-            m_status->setProperty("role", "danger");
-            m_status->setText(err.isEmpty()
-                ? tr("Only moderators can clear the history.") : err);
+            m_clearHistoryBtn->setEnabled(true);
+            fail(tr("The history was not cleared."), err);
             return;
         }
         // The open conversation purges itself when the server's "history_cleared"
         // system message arrives via the poller (here and on every other device).
-        m_status->setText(tr("History cleared."));
-        accept();
+        m_clearHistoryBtn->setEnabled(true);
+        say(tr("The history was cleared."));
+        m_fileLines.clear();
+        m_fileIds.clear();
+        m_filesBefore = m_filesSince = 0;
+        refreshSharedFiles();
     });
 }
 
 void ConversationInfoDialog::onDeleteClicked()
 {
-    auto reply = QMessageBox::warning(this, tr("Delete conversation?"),
-        tr("This cannot be undone. All messages and call history for this conversation will be deleted for everyone."),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (reply != QMessageBox::Yes) return;
-    m_status->setText(tr("Deleting\u2026"));
+    if (!confirm(tr("Delete \"%1\"?").arg(m_name),
+                 tr("The chat, all its messages and its calls are deleted for everybody. This cannot be undone."),
+                 tr("Delete"))) return;
+    say(tr("Deleting\u2026"));
+    m_deleteBtn->setEnabled(false);
     m_api->deleteRoom(m_token, this,
         [this](bool ok, const QString &err) {
             if (!ok) {
-                m_status->setProperty("role", "danger");
-                m_status->setText(err.isEmpty() ? tr("Delete refused.") : err);
+                m_deleteBtn->setEnabled(true);
+                fail(tr("The chat was not deleted."), err);
                 return;
             }
+            m_gone = true;
             emit roomDeleted();
             accept();
         });
@@ -1171,348 +1501,240 @@ void ConversationInfoDialog::onDeleteClicked()
 
 void ConversationInfoDialog::refreshBots()
 {
-    // Clear the bots container.
-    while (auto *item = m_botsLayout->takeAt(0)) {
-        if (auto *w = item->widget()) w->deleteLater();
-        delete item;
-    }
-    // Bump the sequence so any in-flight callback from a previous refresh
-    // (e.g. user clicked Remove twice in quick succession) bails out before
-    // appending stale rows on top of our freshly cleared layout.
+    const auto note = [this](const QString &text) {
+        auto *l = new QLabel(text, m_botsContainer);
+        l->setProperty("role", "rowDesc");
+        l->setContentsMargins(0, 8, 0, 8);
+        m_botsLayout->addWidget(l);
+    };
+    if (m_botsLayout->isEmpty()) note(tr("Loading bots\u2026"));   // read again, the rows stay until the answer
+    // A newer reading makes this one's answer void.
     const int seq = ++m_botsRefreshSeq;
     m_api->fetchEnabledBots(m_token, this,
-        [this, seq](bool ok, const QVector<BotInfo> &bots) {
+        [this, seq, note](bool ok, const QVector<BotInfo> &bots) {
             if (seq != m_botsRefreshSeq) return;
+            // Written again, the switch that had the focus gets it back.
+            const QVariant had = focusWidget() ? focusWidget()->property("bot") : QVariant();
+            if (had.isValid()) m_pages->setFocus();
+            clearRows(m_botsLayout);
             if (!ok) {
-                auto *l = new QLabel(tr("(couldn't load bots)"), m_botsContainer);
-                l->setProperty("role", "secondary");
-                m_botsLayout->addWidget(l);
+                auto *again = new QPushButton(tr("Try again"));
+                again->setAutoDefault(false);
+                again->setProperty("variant", "default");
+                again->setCursor(Qt::PointingHandCursor);
+                connect(again, &QPushButton::clicked, this, [this]() { clearRows(m_botsLayout); refreshBots(); });
+                m_botsLayout->addWidget(new talq::settingsui::Row(tr("The bots couldn't be loaded"),
+                                                                 tr("The server did not answer as expected."), again));
                 return;
             }
-            if (bots.isEmpty()) {
-                auto *l = new QLabel(tr("No bots enabled in this conversation."),
-                                     m_botsContainer);
-                l->setProperty("role", "secondary");
-                m_botsLayout->addWidget(l);
-                return;
+            m_botsHere.clear();
+            for (const BotInfo &b : bots) { m_botsHere.insert(b.id); populateBotRow(b); }
+            if (bots.isEmpty()) note(tr("No bots in this chat."));
+            QWidget *before = m_navButtons[Leave];   // Tab: the bots from the top, then "Add another bot"
+            for (auto *sw : m_botsContainer->findChildren<QCheckBox *>()) {
+                if (sw->isHidden() || !m_botsLayout->parentWidget()->isAncestorOf(sw)) continue;
+                QWidget::setTabOrder(before, sw);
+                before = sw;
+                if (had.isValid() && sw->property("bot") == had) sw->setFocus(Qt::OtherFocusReason);
             }
-            for (const BotInfo &b : bots) populateBotRow(b);
+            if (m_addBotLink->isChecked()) loadServerBots();
         });
 }
 
 // ─── Shared files ─────────────────────────────────────────
 
-void ConversationInfoDialog::refreshSharedFiles()
+// The files are read from the chat itself, a page of messages at a time. One request goes back through a few
+// pages by itself until it finds something new; "Look further back" goes on from there.
+void ConversationInfoDialog::refreshSharedFiles(int pages)
 {
-    m_filesList->clear();
-    auto *loading = new QListWidgetItem(tr("Loading…"), m_filesList);
-    loading->setFlags(Qt::NoItemFlags);
+    m_fileState = FileState::Reading;
+    showFiles();
 
-    // One recent page is enough — this is a quick "what was shared lately"
-    // view, not a full archive crawl.
     QUrlQuery params;
     params.addQueryItem("lookIntoFuture", "0");
     params.addQueryItem("limit", "200");
-    // Browsing the shared-files panel must NOT mark the conversation read — the
+    // Browsing the shared files must NOT mark the conversation read — the
     // NC server marks read by default when setReadMarker is absent on a /chat GET.
     params.addQueryItem("setReadMarker", "0");
+    if (m_filesBefore > 0) params.addQueryItem("lastKnownMessageId", QString::number(m_filesBefore));
 
     QPointer<ConversationInfoDialog> guard(this);
     m_api->getArray("apps/spreed/api/v1/chat/" + m_token, params,
-        [guard](bool ok, const QJsonArray &data, int) {
+        [guard, this, pages](bool ok, const QJsonArray &data, int status) {
         if (!guard) return;
-        ConversationInfoDialog *self = guard;
-        self->m_filesList->clear();
-
-        if (!ok) {
-            auto *it = new QListWidgetItem(tr("(couldn't load shared files)"),
-                                           self->m_filesList);
-            it->setFlags(Qt::NoItemFlags);
+        // 304: nothing before this, the beginning of the chat.
+        const bool beginning = status == 304 || (ok && data.isEmpty());
+        if (!ok && !beginning) {
+            m_fileState = FileState::Failed;
+            showFiles();
             return;
         }
-
-        auto humanSize = [](qint64 b) -> QString {
-            if (b <= 0) return QString();
-            static const char *u[] = { "B", "KB", "MB", "GB", "TB" };
-            double s = b;
-            int i = 0;
-            while (s >= 1024.0 && i < 4) { s /= 1024.0; ++i; }
-            return (i == 0) ? QString("%1 B").arg(b)
-                            : QString::number(s, 'f', s < 10 ? 1 : 0) + ' ' + u[i];
-        };
-        auto glyph = [](const QString &mime) -> QString {
-            if (mime.startsWith("image/")) return QString::fromUtf8("\xF0\x9F\x96\xBC");
-            if (mime.startsWith("video/")) return QString::fromUtf8("\xF0\x9F\x8E\xAC");
-            if (mime.startsWith("audio/")) return QString::fromUtf8("\xF0\x9F\x8E\xB5");
-            if (mime == "application/pdf") return QString::fromUtf8("\xF0\x9F\x93\x95");
-            return QString::fromUtf8("\xF0\x9F\x93\x84");
-        };
-
-        QSet<QString> seen;
-        int shown = 0;
+        const int had = m_fileLines.size();
+        const qint64 wasBefore = m_filesBefore;
         for (const QJsonValue &mv : data) {
-            const QJsonObject mp = mv.toObject()
-                                      .value("messageParameters").toObject();
+            const QJsonObject message = mv.toObject();
+            const qint64 when = message.value("timestamp").toVariant().toLongLong();
+            const qint64 messageId = message.value("id").toVariant().toLongLong();
+            if (messageId > 0 && (m_filesBefore == 0 || messageId < m_filesBefore)) {
+                m_filesBefore = messageId;
+                m_filesSince = when;
+            }
+            const QJsonObject mp = message.value("messageParameters").toObject();
             for (auto it = mp.begin(); it != mp.end(); ++it) {
                 const QJsonObject f = it.value().toObject();
                 if (f.value("type").toString() != "file") continue;
-
-                const QString id = f.value("id").toString();
-                if (!id.isEmpty() && seen.contains(id)) continue;
-                if (!id.isEmpty()) seen.insert(id);
-
-                const QString name = f.value("name").toString();
-                const QString link = f.value("link").toString();
+                const QString id = f.value("id").toVariant().toString();
+                if (!id.isEmpty() && m_fileIds.contains(id)) continue;
+                if (!id.isEmpty()) m_fileIds.insert(id);
+                talq::LineList::Line l;
+                l.title = f.value("name").toString();
+                if (l.title.isEmpty()) continue;
                 const QString mime = f.value("mimetype").toString();
-                const qint64  size = f.value("size").toVariant().toLongLong();
-                if (name.isEmpty()) continue;
-
-                const QString sz = humanSize(size);
-                const QString label = sz.isEmpty()
-                    ? QString("%1  %2").arg(glyph(mime), name)
-                    : QString("%1  %2   ·   %3").arg(glyph(mime), name, sz);
-                auto *row = new QListWidgetItem(label, self->m_filesList);
-                if (!link.isEmpty()) {
-                    row->setData(Qt::UserRole, link);
-                    row->setToolTip(tr("Open in browser"));
-                } else {
-                    row->setFlags(Qt::NoItemFlags);
-                }
-                ++shown;
+                const bool picture = mime.startsWith("image/");
+                l.glyph = picture                   ? QStringLiteral("\uE8B9")
+                        : mime.startsWith("video/") ? QStringLiteral("\uE714")
+                        : mime.startsWith("audio/") ? QStringLiteral("\uE8D6") : QStringLiteral("\uE8A5");
+                QStringList parts;
+                parts << message.value("actorDisplayName").toString() << PainterTheme::formatRelativeTime(when);
+                if (const qint64 size = f.value("size").toVariant().toLongLong(); size > 0)
+                    parts << QLocale().formattedDataSize(size, 0, QLocale::DataSizeTraditionalFormat);
+                parts.removeAll(QString());
+                l.sub = parts.join(QStringLiteral("  \u00B7  "));
+                l.id = f.value("link").toString();
+                if (picture) l.number = id.toLongLong();   // shown here; anything else opens in the browser
+                l.click = l.number > 0 || !l.id.isEmpty();
+                l.tip = l.number > 0 ? tr("View %1").arg(l.title) : tr("Open %1 in the browser").arg(l.title);
+                m_fileLines << l;
             }
         }
-
-        if (shown == 0) {
-            auto *it = new QListWidgetItem(
-                tr("No files shared in recent messages."), self->m_filesList);
-            it->setFlags(Qt::NoItemFlags);
-        }
+        // An answer that goes no further back ends it too, whatever the server means by it.
+        if (beginning || m_filesBefore == wasBefore) m_fileState = FileState::All;
+        else if (m_fileLines.size() == had && pages > 1) { refreshSharedFiles(pages - 1); return; }
+        else m_fileState = FileState::More;
+        showFiles();
     });
+}
+
+void ConversationInfoDialog::showFiles()
+{
+    using Line = talq::LineList::Line;
+    const QString query = m_findFile->text().trimmed();
+    QVector<Line> lines;
+    for (const Line &l : std::as_const(m_fileLines))
+        if (query.isEmpty() || l.title.contains(query, Qt::CaseInsensitive) || l.sub.contains(query, Qt::CaseInsensitive))
+            lines << l;
+    const QString since = m_filesSince > 0 ? QDateTime::fromSecsSinceEpoch(m_filesSince).toString(QStringLiteral("d MMMM yyyy")) : QString();
+    const bool none = lines.isEmpty();
+    const QString nothing = query.isEmpty() ? tr("Nothing shared") : tr("No file with that name");
+
+    if (m_fileState == FileState::All) {
+        if (none) {
+            Line l;
+            l.kind = talq::LineList::Kind::Note;
+            l.title = query.isEmpty() ? tr("Nothing has been shared in this chat.") : tr("No file with that name in this chat.");
+            lines << l;
+        }
+    } else {
+        // One row for all that can still come, always with the same id: the keyboard stays on it.
+        Line l;
+        l.id = kFurther;
+        l.glyph = QStringLiteral("\uE81C");
+        l.title = none && !since.isEmpty() ? tr("%1 since %2").arg(nothing, since) : tr("Older files");
+        l.sub = !none && !since.isEmpty() ? tr("Looked back to %1").arg(since) : QString();
+        l.click = m_fileState != FileState::Reading;
+        l.action = m_fileState == FileState::Failed ? tr("Try again") : tr("Look further back");
+        if (m_fileState == FileState::Reading) {
+            l.title = m_fileLines.isEmpty() && since.isEmpty() ? tr("Loading files\u2026") : l.title;
+            l.action = since.isEmpty() ? QString() : tr("Looking\u2026");
+        } else if (m_fileState == FileState::Failed) {
+            if (m_fileLines.isEmpty()) l.title = tr("The files couldn't be loaded");
+            l.sub = tr("The server did not answer as expected.");
+            l.bad = true;
+        }
+        lines << l;
+    }
+    m_files->setLines(lines);
 }
 
 void ConversationInfoDialog::populateBotRow(const BotInfo &bot)
 {
-    auto *row = new QWidget(m_botsContainer);
-    row->setStyleSheet("background: transparent;");
-    auto *lay = new QHBoxLayout(row);
-    lay->setContentsMargins(8, 6, 8, 6);
-    lay->setSpacing(10);
-
-    auto *iconLbl = new QLabel(row);
-    iconLbl->setPixmap(makeBotIcon(28));
-    iconLbl->setFixedSize(28, 28);
-    iconLbl->setStyleSheet("background: transparent;");
-    lay->addWidget(iconLbl);
-
-    auto *label = new QLabel(bot.name, row);
-    label->setStyleSheet("background: transparent; font-weight: 500;");
-    if (!bot.description.isEmpty()) label->setToolTip(bot.description);
-    lay->addWidget(label, 1);
-
-    if (bot.state == 3 && !bot.errorMessage.isEmpty()) {
-        auto *err = new QLabel(bot.errorMessage, row);
-        err->setProperty("role", "danger");
-        err->setToolTip(bot.errorMessage);
-        lay->addWidget(err);
-    } else if (!bot.isEnabled()) {
-        auto *note = new QLabel(tr("disabled"), row);
-        note->setProperty("role", "secondary");
-        lay->addWidget(note);
-    }
-
-    if (m_amOwnerOrMod) {
-        const int botId = bot.id;
-        const QString botName = bot.name;
-        const bool errored = (bot.state == 3);
-        if (bot.isEnabled() || errored) {
-            // Installed & active here \u2192 moderators can disable it.
-            auto *removeBtn = new QPushButton(tr("Remove"), row);
-            removeBtn->setProperty("variant", "danger");
-            removeBtn->setCursor(Qt::PointingHandCursor);
-            connect(removeBtn, &QPushButton::clicked, this, [this, botId, botName]() {
-                auto reply = QMessageBox::question(
-                    this, tr("Remove bot"),
-                    tr("Remove %1 from this conversation?").arg(botName),
-                    QMessageBox::Yes | QMessageBox::No);
-                if (reply != QMessageBox::Yes) return;
-                m_status->setProperty("role", "secondary");
-                m_status->setText(tr("Removing bot\u2026"));
-                m_api->setBotEnabled(m_token, botId, false, this,
-                    [this](bool ok, int httpStatus) {
-                        if (!ok) {
-                            m_status->setProperty("role", "danger");
-                            m_status->setText(tr("Couldn't remove (HTTP %1).").arg(httpStatus));
-                        } else {
-                            m_status->setText(tr("Bot removed."));
-                            refreshBots();
-                        }
-                    });
-            });
-            lay->addWidget(removeBtn);
-        } else {
-            // Disabled here \u2192 any moderator can enable it (no admin/CLI
-            // needed) provided the bot wasn't installed with --no-setup.
-            auto *enableBtn = new QPushButton(tr("Enable"), row);
-            // Explicit, self-contained style (theme-tokenized): set directly on
-            // the button so it wins over the selector-less `background` on
-            // m_botsContainer that would otherwise leak in and make #primary
-            // unreadable here.
-            enableBtn->setStyleSheet(primaryButtonStyle());
-            enableBtn->setCursor(Qt::PointingHandCursor);
-            connect(enableBtn, &QPushButton::clicked, this, [this, botId]() {
-                m_status->setProperty("role", "secondary");
-                m_status->setText(tr("Enabling bot\u2026"));
-                m_api->setBotEnabled(m_token, botId, true, this,
-                    [this](bool ok, int httpStatus) {
-                        if (!ok) {
-                            m_status->setProperty("role", "danger");
-                            m_status->setText((httpStatus == 400 || httpStatus == 403)
-                                ? tr("Server blocked it \u2014 this bot was installed "
-                                     "with --no-setup (admin-only via occ).")
-                                : tr("Couldn't enable (HTTP %1).").arg(httpStatus));
-                        } else {
-                            m_status->setText(tr("Bot enabled."));
-                            refreshBots();
-                        }
-                    });
-            });
-            lay->addWidget(enableBtn);
-        }
-    }
-
-    m_botsLayout->addWidget(row);
+    const bool errored = (bot.state == 3);
+    m_botsLayout->addWidget(botRow(bot, bot.isEnabled() || errored,
+        errored && !bot.errorMessage.isEmpty() ? tr("Not working: %1").arg(bot.errorMessage) : bot.description));
 }
 
-void ConversationInfoDialog::onAddBotClicked()
+// A bot and its switch. Any moderator can turn one on (no admin needed) unless it was installed with --no-setup.
+QWidget *ConversationInfoDialog::botRow(const BotInfo &bot, bool on, const QString &about)
 {
-    // Build a small modal: admin gets the full server list with Enable
-    // buttons; non-admin moderators get a "Bot ID" input (admin still
-    // needs to share that ID out-of-band \u2014 the /bot/admin endpoint is
-    // admin-only).
-    auto *dlg = new QDialog(this);
-    dlg->setWindowTitle(tr("Add bot"));
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->resize(420, 360);
-    dlg->setStyleSheet(this->styleSheet());
+    talq::settingsui::Switch *sw = nullptr;
+    if (m_amOwnerOrMod) {
+        sw = new talq::settingsui::Switch;
+        sw->setChecked(on);
+        sw->setProperty("bot", bot.id);
+        connect(sw, &QCheckBox::clicked, this, [this, sw, id = bot.id, name = bot.name](bool now) {
+            // One at a time; the rows are written again when the server has answered.
+            if (m_botsBusy) { sw->setChecked(!now); say(tr("One moment, the other bot is still being changed.")); return; }
+            m_botsBusy = true;
+            switchBot(id, name, now);
+        });
+    }
+    return new talq::settingsui::Row(bot.name, sw || on ? about : about.isEmpty() ? tr("Off") : tr("Off. %1").arg(about), sw);
+}
 
-    auto *lay = new QVBoxLayout(dlg);
-    lay->setContentsMargins(20, 16, 20, 16);
+void ConversationInfoDialog::switchBot(int botId, const QString &name, bool on)
+{
+    say(on ? tr("Turning %1 on\u2026").arg(name) : tr("Turning %1 off\u2026").arg(name));
+    m_api->setBotEnabled(m_token, botId, on, this, [this, botId, name, on](bool ok, int httpStatus) {
+        m_botsBusy = false;
+        if (ok && m_botNumber->text().toInt() == botId) m_botNumber->clear();   // a refused one stays to be corrected
+        const auto same = [this, botId, name, on]() { switchBot(botId, name, on); };
+        if (ok)
+            say(on ? tr("%1 is on.").arg(name) : tr("%1 is off.").arg(name), false,
+                [this, botId, name, on]() { switchBot(botId, name, !on); });
+        else if (on && (httpStatus == 400 || httpStatus == 403))
+            fail(tr("%1 was not turned on.").arg(name), tr("Only the server's administrator can do that."));
+        else if (httpStatus == 404)
+            fail(on ? tr("%1 was not turned on.").arg(name) : tr("%1 was not turned off.").arg(name), tr("This server has no such bot."));
+        else
+            fail(on ? tr("%1 was not turned on.").arg(name) : tr("%1 is still on.").arg(name),
+                 httpStatus ? tr("The server refused it.") : tr("The server does not answer."), same);
+        refreshBots();   // also after a refusal: the switch goes back to what is true
+    });
+}
 
-    auto *info = new QLabel(tr("Select a server-installed bot to enable in this "
-                               "conversation. If the list is empty, you may not "
-                               "have admin permission \u2014 enter a bot ID below."),
-                            dlg);
-    info->setWordWrap(true);
-    info->setProperty("role", "secondary");
-    lay->addWidget(info);
+void ConversationInfoDialog::clearRows(QVBoxLayout *rows)
+{
+    while (auto *item = rows->takeAt(0)) {
+        if (auto *w = item->widget()) { w->hide(); w->deleteLater(); }
+        delete item;
+    }
+}
 
-    auto *list = new QListWidget(dlg);
-    list->setSelectionMode(QAbstractItemView::NoSelection);
-    lay->addWidget(list, 1);
-
-    auto *idRow = new QHBoxLayout;
-    auto *idLabel = new QLabel(tr("Bot ID:"), dlg);
-    auto *idEdit = new QLineEdit(dlg);
-    idEdit->setPlaceholderText(tr("e.g. 3"));
-    auto *idBtn = new QPushButton(tr("Enable"), dlg);
-    idBtn->setProperty("variant", "primary");
-    idBtn->setCursor(Qt::PointingHandCursor);
-    idRow->addWidget(idLabel);
-    idRow->addWidget(idEdit, 1);
-    idRow->addWidget(idBtn);
-    lay->addLayout(idRow);
-
-    auto *status = new QLabel(QString(), dlg);
-    status->setProperty("role", "secondary");
-    lay->addWidget(status);
-
-    // Populate the list with server bots (admin only)
-    list->addItem(tr("Loading\u2026"));
-    m_api->fetchAllBots(dlg, [this, list, status, dlg](bool ok, const QVector<BotInfo> &bots) {
-        list->clear();
-        if (!ok) {
-            auto *it = new QListWidgetItem(tr("(error loading bot list)"));
-            it->setFlags(Qt::NoItemFlags);
-            list->addItem(it);
+void ConversationInfoDialog::loadServerBots()
+{
+    const auto note = [this](const QString &text) {
+        clearRows(m_serverBots);
+        auto *l = new QLabel(text);
+        l->setProperty("role", "rowDesc");
+        l->setWordWrap(true);
+        l->setContentsMargins(0, 8, 0, 8);
+        m_serverBots->addWidget(l);
+    };
+    if (m_serverBots->isEmpty()) note(tr("Looking for the server's other bots\u2026"));
+    m_api->fetchAllBots(this, [this, note](bool ok, const QVector<BotInfo> &bots) {
+        const bool others = std::any_of(bots.cbegin(), bots.cend(), [this](const BotInfo &b) { return !m_botsHere.contains(b.id); });
+        if (!ok || !others) {
+            note(ok && !bots.isEmpty() ? tr("Every bot of this server is in the list above.")
+                 : ok ? tr("This server has no other bots.")
+                      : tr("The server did not list its other bots; usually only its administrator sees them. With a bot's number you can add it here."));
             return;
         }
-        if (bots.isEmpty()) {
-            auto *it = new QListWidgetItem(tr("(no bots visible \u2014 admin only; "
-                                              "use the Bot ID input below)"));
-            it->setFlags(Qt::NoItemFlags);
-            list->addItem(it);
-            return;
-        }
+        clearRows(m_serverBots);
         for (const BotInfo &b : bots) {
-            auto *row = new QWidget;
-            auto *rl = new QHBoxLayout(row);
-            rl->setContentsMargins(8, 6, 8, 6);
-            rl->setSpacing(10);
-            auto *icon2 = new QLabel(row);
-            icon2->setPixmap(makeBotIcon(28));
-            icon2->setFixedSize(28, 28);
-            rl->addWidget(icon2);
-            auto *txt = new QLabel(b.name + QStringLiteral("  ·  #")
-                                  + QString::number(b.id), row);
-            txt->setStyleSheet("font-weight: 500;");
-            rl->addWidget(txt, 1);
-            auto *enableBtn = new QPushButton(tr("Enable"), row);
-            // Explicit style (not #primary), theme-tokenized: self-contained so
-            // it survives both the inherited dialog QSS and the early sizeHint
-            // pass. Extra min-height keeps the styled button from being clipped.
-            enableBtn->setStyleSheet(primaryButtonStyle("min-height: 18px;"));
-            enableBtn->setCursor(Qt::PointingHandCursor);
-            const int botId = b.id;
-            connect(enableBtn, &QPushButton::clicked, dlg, [this, botId, status, dlg]() {
-                status->setText(tr("Enabling\u2026"));
-                m_api->setBotEnabled(m_token, botId, true, dlg,
-                    [this, status, dlg](bool ok, int httpStatus) {
-                        if (ok) {
-                            refreshBots();
-                            dlg->accept();
-                        } else {
-                            status->setProperty("role", "danger");
-                            status->setText(tr("Failed (HTTP %1).").arg(httpStatus));
-                        }
-                    });
-            });
-            rl->addWidget(enableBtn);
-            auto *item = new QListWidgetItem(list);
-            // Fixed, generous height: row->sizeHint() here is computed before
-            // the inherited stylesheet is polished, so it under-reports and the
-            // styled Enable button gets clipped to a thin line.
-            const QSize sh = row->sizeHint();
-            item->setSizeHint(QSize(qMax(260, sh.width()), 44));
-            item->setFlags(Qt::NoItemFlags);
-            list->setItemWidget(item, row);
+            if (m_botsHere.contains(b.id)) continue;
+            m_serverBots->addWidget(botRow(b, false, b.description));
         }
     });
-
-    // Manual ID input
-    connect(idBtn, &QPushButton::clicked, dlg, [this, idEdit, status, dlg]() {
-        bool ok = false;
-        const int botId = idEdit->text().trimmed().toInt(&ok);
-        if (!ok || botId <= 0) {
-            status->setProperty("role", "danger");
-            status->setText(tr("Enter a positive integer."));
-            return;
-        }
-        status->setProperty("role", "secondary");
-        status->setText(tr("Enabling\u2026"));
-        m_api->setBotEnabled(m_token, botId, true, dlg,
-            [this, status, dlg](bool apiOk, int httpStatus) {
-                if (apiOk) {
-                    refreshBots();
-                    dlg->accept();
-                } else {
-                    status->setProperty("role", "danger");
-                    status->setText(tr("Failed (HTTP %1) \u2014 bot may not exist or "
-                                       "you lack permission.").arg(httpStatus));
-                }
-            });
-    });
-
-    dlg->open();
 }
 
 void ConversationInfoDialog::setSipInfo(int sipEnabled, const QString &pin)
@@ -1526,7 +1748,7 @@ void ConversationInfoDialog::setSipInfo(int sipEnabled, const QString &pin)
     // there would be a lie. Selectable text rather than a button: the useful
     // action is reading the code out to somebody on another phone.
     m_sipLabel->setText(pin.isEmpty() || sipEnabled == 2
-        ? tr("You can dial in to this conversation by phone.")
+        ? tr("You can dial in to this chat by phone.")
         : tr("You can dial in by phone. Your PIN is %1.").arg(pin));
     m_sipLabel->setVisible(true);
 }
@@ -1557,7 +1779,7 @@ void ConversationInfoDialog::applyTalk25State()
                       "is notified of every message by default.");
         break;
     case talq::RoomKind::Classified:
-        kindText = tr("This is a classified conversation. Guests, phone dial-in, "
+        kindText = tr("This is a classified chat. Guests, phone dial-in, "
                       "recordings and bots are turned off, and message text stays "
                       "out of lists and notifications.");
         break;
@@ -1576,17 +1798,11 @@ void ConversationInfoDialog::applyTalk25State()
         const QSignalBlocker block(m_preserveCheck);
         m_preserveCheck->setChecked(preserved);
     }
-    m_preserveCheck->setVisible(showPreserve);
-    if (showPreserve) {
-        m_preserveHint->setText(
-            tr("While it is preserved the conversation cannot be deleted, its chat "
-               "history cannot be cleared, and its public link and listing cannot "
-               "be changed. Only the owner can turn this on or off."));
-        m_preserveHint->setVisible(true);
-    } else if (preserved) {
+    m_preserveRow->setVisible(showPreserve);
+    if (!showPreserve && preserved) {
         // Not the owner, but the greyed-out Delete still needs its reason.
         m_preserveHint->setText(
-            tr("This conversation is preserved: it cannot be deleted and its chat "
+            tr("This chat is preserved: it cannot be deleted and its chat "
                "history cannot be cleared."));
         m_preserveHint->setVisible(true);
     } else {
@@ -1602,18 +1818,18 @@ void ConversationInfoDialog::applyTalk25State()
         const QString when = QLocale().toString(
             QDateTime::fromSecsSinceEpoch(m_talk25.classifiedDeleteAt).date(),
             QLocale::LongFormat);
-        keepText = tr("A call has taken place here, so this conversation is queued for "
+        keepText = tr("A call has taken place here, so this chat is queued for "
                       "automatic deletion: from about %1, unless someone writes in it "
                       "before then. A moderator can keep it for good.").arg(when);
     } else if (queued) {
-        keepText = tr("A call has taken place here, so this conversation is queued for "
+        keepText = tr("A call has taken place here, so this chat is queued for "
                       "automatic deletion after a period without activity. A moderator "
                       "can keep it for good.");
     } else if (kept) {
-        keepText = tr("A moderator has kept this conversation. It will not be deleted "
+        keepText = tr("A moderator has kept this chat. It will not be deleted "
                       "automatically.");
     } else if (kind == talq::RoomKind::Classified && m_talk25.classifiedRetentionDays > 0) {
-        keepText = tr("Once a call has ended here, this conversation is deleted "
+        keepText = tr("Once a call has ended here, this chat is deleted "
                       "automatically after %n day(s) without activity, unless a "
                       "moderator keeps it.", nullptr, m_talk25.classifiedRetentionDays);
     }
@@ -1625,24 +1841,22 @@ void ConversationInfoDialog::applyTalk25State()
     m_keepBtn->setVisible(queued && m_talk25.canKeep && m_amOwnerOrMod);
     m_keepRow->setVisible(!keepText.isEmpty());
 
-    m_kindBox->setVisible(!kindText.isEmpty() || showPreserve || preserved || !keepText.isEmpty());
+    m_kindBox->setVisible(!kindText.isEmpty() || (preserved && !showPreserve) || !keepText.isEmpty());
 
-    // Leave: the server has said whether it will accept it.
-    switch (talq::leaveBlock(attrs, m_talk25.canLeave)) {
-    case talq::LeaveBlock::None:
-        m_leaveBtn->setEnabled(true);
-        m_leaveBtn->setToolTip(QString());
-        break;
-    case talq::LeaveBlock::Announcement:
-        m_leaveBtn->setEnabled(false);
-        m_leaveBtn->setToolTip(tr("An announcement cannot be left. Ask a moderator to "
-                                  "remove you."));
-        break;
-    case talq::LeaveBlock::Refused:
-        m_leaveBtn->setEnabled(false);
-        m_leaveBtn->setToolTip(tr("This conversation cannot be left."));
-        break;
-    }
+    // Leave: the server has said whether it will accept it. A refused action says why in its own line.
+    const talq::LeaveBlock stay = talq::leaveBlock(attrs, m_talk25.canLeave);
+    // The server keeps the last moderator of a chat with others in it.
+    const int running = int(std::count_if(m_members.cbegin(), m_members.cend(), [](const RoomParticipant &p) {
+        return p.participantType == RoomParticipant::Owner || p.participantType == RoomParticipant::Moderator; }));
+    const bool last = m_amOwnerOrMod && m_roomType != 1 && m_members.size() > 1 && running == 1;
+    m_leaveBtn->setEnabled(stay == talq::LeaveBlock::None && !last);
+    m_leaveRow->setDesc(last && stay == talq::LeaveBlock::None
+                            ? tr("You are its only moderator. Make somebody else a moderator first.")
+                        : stay == talq::LeaveBlock::Announcement
+                            ? tr("An announcement cannot be left. Ask a moderator to remove you.")
+                        : stay == talq::LeaveBlock::Refused
+                            ? m_roomType == kNoteToSelf ? tr("These are your own notes: there is nobody to leave.") : tr("This chat cannot be left.")
+                            : leaveMeans());
 
     // Delete and Clear history. Only the PRESERVED case is acted on: the
     // server's bare canDeleteConversation=false also covers rooms where TalQ has
@@ -1650,11 +1864,16 @@ void ConversationInfoDialog::applyTalk25State()
     const bool blocked = (talq::deleteBlock(attrs, m_talk25.canDelete)
                           == talq::DeleteBlock::Preserved);
     m_deleteBtn->setEnabled(!blocked);
-    m_deleteBtn->setToolTip(blocked
-        ? tr("This conversation is preserved. Turn off \"Preserve\" first.") : QString());
+    m_deleteRow->setDesc(blocked
+        ? m_myType == RoomParticipant::Owner ? tr("Turn off \"Preserve this chat\" first.") : tr("This chat is preserved.")
+        : tr("The chat, its messages and its calls are gone. This cannot be undone."));
     m_clearHistoryBtn->setEnabled(!blocked);
-    m_clearHistoryBtn->setToolTip(blocked
-        ? tr("The chat history of a preserved conversation cannot be cleared.") : QString());
+    m_clearRow->setDesc(blocked
+        ? (m_myType == RoomParticipant::Owner ? tr("Turn off \"Preserve this chat\" first.") : tr("This chat is preserved."))
+        : tr("All its messages are deleted, on every device. The chat stays. This cannot be undone."));
+
+    // Something that will remove the chat is what to see first.
+    if (queued && !m_keepSeen) { m_keepSeen = true; openPage(About); }
 }
 
 namespace {
@@ -1664,11 +1883,11 @@ QString talk25ErrorText(const QString &code)
     if (code == QLatin1String("permissions"))
         return QObject::tr("Only the owner can do that.");
     if (code == QLatin1String("preserved"))
-        return QObject::tr("This conversation is preserved.");
+        return QObject::tr("This chat is preserved.");
     if (code == QLatin1String("object-type"))
-        return QObject::tr("This conversation is not queued for deletion, so there is "
+        return QObject::tr("This chat is not queued for deletion, so there is "
                            "nothing to keep.");
-    return QObject::tr("The server refused that.");
+    return code.isEmpty() ? QObject::tr("The server does not answer.") : QObject::tr("The server refused it.");
 }
 } // namespace
 
@@ -1676,21 +1895,22 @@ void ConversationInfoDialog::onPreserveToggled(bool checked)
 {
     // The box has already flipped under the click. Hold it still until the
     // server answers, then settle on what is TRUE rather than what was asked.
-    m_preserveCheck->setEnabled(false);
-    m_status->setProperty("role", "secondary");
-    m_status->setText(checked ? tr("Preserving…") : tr("Turning preserve off…"));
+    // (It is not disabled for that: Qt would move the focus to the next button, which clears the history.)
+    if (m_preserving) { m_preserveCheck->setChecked(!checked); return; }
+    m_preserving = true;
+    say(checked ? tr("Preserving…") : tr("Turning preserve off…"));
     m_api->setRoomPreserved(m_token, checked, this,
         [this, checked](bool ok, int, const QString &code) {
-            m_preserveCheck->setEnabled(true);
+            m_preserving = false;
             if (!ok) {
-                m_status->setProperty("role", "danger");
-                m_status->setText(talk25ErrorText(code));
+                fail(checked ? tr("The chat is not preserved.") : tr("The chat is still preserved."), talk25ErrorText(code),
+                     [this, checked]() { onPreserveToggled(checked); });
                 applyTalk25State();   // back to what the server still says
                 return;
             }
             if (checked) m_talk25.attributes |= talq::AttributePreserve;
             else         m_talk25.attributes &= ~talq::AttributePreserve;
-            m_status->setText(checked ? tr("Preserved.") : tr("No longer preserved."));
+            say(checked ? tr("Preserved.") : tr("No longer preserved."));
             applyTalk25State();
             emit roomChanged();   // the list re-reads the room
         });
@@ -1699,18 +1919,16 @@ void ConversationInfoDialog::onPreserveToggled(bool checked)
 void ConversationInfoDialog::onKeepClicked()
 {
     m_keepBtn->setEnabled(false);
-    m_status->setProperty("role", "secondary");
-    m_status->setText(tr("Keeping this conversation…"));
+    say(tr("Keeping this chat…"));
     m_api->keepClassifiedRoom(m_token, this,
         [this](bool ok, const QString &code) {
             m_keepBtn->setEnabled(true);
             if (!ok) {
-                m_status->setProperty("role", "danger");
-                m_status->setText(talk25ErrorText(code));
+                fail(tr("The chat may still be deleted automatically."), talk25ErrorText(code), [this]() { onKeepClicked(); });
                 return;
             }
             m_talk25.objectType = QStringLiteral("classified_persist");
-            m_status->setText(tr("Kept. It will not be deleted automatically."));
+            say(tr("Kept. It will not be deleted automatically."));
             applyTalk25State();
             emit roomChanged();
         });

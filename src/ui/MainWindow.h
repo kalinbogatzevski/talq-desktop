@@ -44,6 +44,7 @@ class DebugLogSender;
 class QActionGroup;
 
 namespace talq {
+class HomeScene;
 enum class FolderSyncSwitchEvent;   // core/FolderSyncUiLogic.h
 }
 
@@ -406,8 +407,7 @@ private:
     // The one picture/image viewer, created on first use.
     ImageViewerDialog *ensureImageViewer();
     void createNewTopic();
-    void buildWelcomeContent();    // (re)build Mission Control content; theme-aware
-    void showWelcome();            // rebuild-if-dirty, then show + refresh
+    void showWelcome();            // home
     void restyleChrome();          // re-apply theme tokens to QSS-styled chrome
     // Talk 25. Re-derives, from the open room's fields, whether the composer may
     // post (and why not) and whether the classified auto-deletion bar shows.
@@ -425,7 +425,6 @@ private:
     // showToast is connected as a member-function pointer (the image viewer's
     // copyAnnouncement), which a second parameter would break.
     void showToastFor(const QString &text, int ms);
-    void refreshWelcomeStatus();   // repaint Mission Control telemetry/LEDs/pill
 
     // Decides whether the connection-health strip is shown, and what it says.
     // Cheap and idempotent, so it is safe to call from every signal that could
@@ -574,15 +573,15 @@ private:
     QString m_settingsSyncRefusal;
     // "Send debug log" (#193). A child of this window; Settings only shows it (pushDebugLogUi).
     DebugLogSender *m_debugLog = nullptr;
-    QWidget *m_welcomeWidget = nullptr;     // persistent host (shown/hidden)
-    QScrollArea *m_welcomeScroll = nullptr; // vertical overflow for the board
-    QWidget *m_welcomeContent = nullptr;    // themed content, rebuilt on theme change
-    bool m_welcomeDirty = false;            // theme changed while welcome hidden → rebuild on next show
+    talq::HomeScene *m_home = nullptr;      // on screen while no chat is open
+    QTimer m_homeTimer;
+    bool m_homeListKnown = false;
+    QElapsedTimer m_homeCallsDown, m_homePushDown, m_homePhoneDown;   // since when each has been away
+    void refreshHome();                     // the planets, the greeting and the chats that wait
+    void refreshHomeChats();
+    void showReleaseNotes(const QString &markdown);
     QLabel *m_toast = nullptr;              // transient confirmation pill (showToast)
     QTimer *m_toastHideTimer = nullptr;     // restarted per toast, so a new one gets its full time
-    QLabel *m_welcomeNameLabel = nullptr;
-    QPointer<QLabel> m_orgTag;       // organisation name in the command bar (generic build)
-    QPointer<QLabel> m_greetLogo;    // organisation logo beside the greeting
     void updateWindowTitle();
     void runPeopleSearch();
     void startChatWith(const QString &userId);
@@ -590,27 +589,6 @@ private:
     QTimer m_peopleTimer;
     quint64 m_peopleGen = 0;
     void applyOrgLook();
-    QLabel *m_welcomeServerLabel = nullptr;     // Mission Control tile values
-    QLabel *m_welcomeNcLabel = nullptr;
-    QLabel *m_welcomeTalkLabel = nullptr;
-    QLabel *m_welcomeSignalingLabel = nullptr;
-    QLabel *m_welcomePushLabel = nullptr;
-    QLabel *m_welcomeGpuLabel = nullptr;
-    QLabel *m_welcomePhoneLabel = nullptr;   // PHONE tile (only when configured)
-    QLabel *m_wcStatusPill = nullptr;           // "ALL SYSTEMS NOMINAL" pill
-    QLabel *m_wcSignalLed = nullptr;            // status LEDs for live subsystems
-    QLabel *m_wcPushLed = nullptr;
-    QLabel *m_wcGpuLed = nullptr;
-    QLabel *m_wcPhoneLed = nullptr;
-
-    // Mission Control telemetry tiles, kept so the grid can REFLOW on resize.
-    // A fixed 4-column grid needs ~1400px; the panel is often far narrower,
-    // and the surplus columns were simply clipped off the right edge -- which
-    // is why SIGNALING, PUSH and GPU were invisible on a 1453px window.
-    struct WcTile { QWidget *w = nullptr; int span = 1; };
-    QVector<WcTile> m_wcTiles;
-    QGridLayout *m_wcGrid = nullptr;
-    int m_wcGridCols = 0;              // last applied column count
     // The ONE implementation of forwarding a message. Both entry points (the
     // selection bar and the right-click menu) call this; they were separate
     // copies and fixing only one is exactly how 0.68.1 shipped a fix that did
@@ -632,7 +610,6 @@ private:
     void addTranscriptLanguageActions(QMenu *menu, const QString &token, int messageId,
                                       int fileId, bool again);
     void pickTranscriptLanguage(const QString &token, int messageId, int fileId, bool again);
-    void relayoutWelcomeTiles();       // recompute columns from the panel width
 
     // Connection-status strip — a quiet, compact "Connecting…" bar
     // shown whenever ApiClient reports the Nextcloud server unreachable (REST

@@ -10,7 +10,7 @@ Your team chat as a real desktop app: instant open, near-zero idle, built to be 
 
 For your phone: **[TalQ for Android on Google Play](https://play.google.com/store/apps/details?id=io.github.kalinbogatzevski.talq)**, the same design with chat, topics, files, notifications and calls ([source](https://github.com/kalinbogatzevski/talq-android)).
 
-<sub>Current lines (odd minor = beta, even = stable): **Koleda** — **1.10.x**, stable, and **1.11.x**, beta, Bulgarian Christmas. Earlier lines: **S Levski Do Kraia** (1.6, "with Levski to the end"), **Ignazhden** (1.5), **UNICEF Day** (1.4), **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
+<sub>Current lines (odd minor = beta, even = stable): **Koleda** — **1.12.x**, stable, Bulgarian Christmas. Earlier lines: **S Levski Do Kraia** (1.6, "with Levski to the end"), **Ignazhden** (1.5), **UNICEF Day** (1.4), **Human Rights Day** (1.3), **St Anna** (1.2), **Student Day** (1.1), **ONE** (1.0), **1984** (0.84), **Andreevden** (0.82), **Friday 13th** (0.81), **Arhangelovden** (0.80), **Vsi Svetii** (0.78), **Buditeli** (0.76), **Ravnodenstvie** (0.74), **Nezavisimost** (0.73), **First School Day** (0.72), **Slivnitsa** (0.70), **Saedinenie** (0.69, the person card), **Blue Fiesta** (0.68 stable, 0.60), **July Morning** (0.56, clean calls) and **Bafana Bafana** (0.52) 🔵</sub>
 
 </div>
 
@@ -57,10 +57,12 @@ eventually you rebuild the part that's between you and the work.
 
 ## What it is
 
+- **Home page** — a painted night with the chats that wait for you and, as five
+  planets, how the server, calls, notifications and video are doing.
 - **Conversation list** — unread badges, mentions, favorites grouped on
   top, plus sort (recent / unread / name) and filter (all / unread /
   favorites / direct / groups).
-- **Topics** — in the 1.11 beta they stand in a column beside the chat list, with
+- **Topics** — they stand in a column beside the chat list, with
   the last message, the unread number and a search (Ctrl+T), while the chat list
   shrinks to icons and counters to make room. Or choose a bar above the messages.
   An emoji at the start of a topic's name is its icon.

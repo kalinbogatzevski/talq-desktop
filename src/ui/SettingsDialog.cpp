@@ -61,10 +61,7 @@
 #include <QPaintEvent>
 #include <QScreen>
 
-#ifdef Q_OS_WIN
-#include <windows.h>
-#include <dwmapi.h>
-#endif
+#include "TitleBarTint.h"
 
 #include "CodenameBlurb.h"   // codenameBlurb() — shared with MainWindow's codename pill
 
@@ -418,7 +415,9 @@ void SettingsDialog::restyle()
         "QLineEdit { background: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 0 10px;"
         "  font-size: 13px; }"
         "QLineEdit:focus { border-color: %4; }")
-        .arg(hx(t.bgSurface), hx(t.textPrimary), hx(t.divider), hx(t.accent)));
+        .arg(hx(t.bgSurface), hx(t.textPrimary), hx(t.textMuted), hx(t.accent))
+        + talq::settingsui::controlSheet(t));
+    m_scroll->setStyleSheet(talq::settingsui::controlSheet(t));
     talq::searchclear::retint(m_find, t);
     m_bgBlurStrengthSlider->setStyleSheet(QStringLiteral(
         "QSlider { min-height: 24px; }"
@@ -426,16 +425,7 @@ void SettingsDialog::restyle()
         "QSlider::sub-page:horizontal { height: 4px; border-radius: 2px; background: %2; }"
         "QSlider::handle:horizontal { width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; background: %2; }")
         .arg(hx(t.divider), hx(t.accent)));
-#ifdef Q_OS_WIN
-    // The title bar in the theme's colours: Windows 11 takes the colour, Windows 10 dark or light.
-    const HWND hwnd = reinterpret_cast<HWND>(winId());
-    const BOOL dark = t.theme != PainterTheme::Theme::Paper;
-    DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
-    const COLORREF ground = RGB(t.bgSidebar.red(), t.bgSidebar.green(), t.bgSidebar.blue());
-    const COLORREF ink = RGB(t.textPrimary.red(), t.textPrimary.green(), t.textPrimary.blue());
-    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &ground, sizeof(ground));
-    DwmSetWindowAttribute(hwnd, 36 /*DWMWA_TEXT_COLOR*/, &ink, sizeof(ink));
-#endif
+    talq::tintTitleBar(this, t);
 }
 
 void SettingsDialog::resizeEvent(QResizeEvent *event)
@@ -458,6 +448,7 @@ void SettingsDialog::layoutNav()
 
 void SettingsDialog::selectBackground() { openPage(Page::Camera); }
 void SettingsDialog::selectPhone() { openPage(Page::Phone); }
+void SettingsDialog::selectNotifications() { openPage(Page::Notifications); }
 
 void SettingsDialog::setUpdateNowStatus(const QString &text)
 {

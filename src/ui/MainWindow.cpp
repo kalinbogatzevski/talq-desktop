@@ -28,6 +28,10 @@
 #include "core/TopicOpenPolicy.h"
 #include "core/UnreadToggleLogic.h"
 #include "core/VoiceRecorder.h"
+#include "ui/HomeScene.h"
+#include "core/ConversationKind.h"
+#include <QImageReader>
+#include <QBuffer>
 #include <QMouseEvent>
 #include <QDir>
 #include <QFileInfo>
@@ -1688,43 +1692,67 @@ void MainWindow::buildChatPage()
         m_callManager->startCall(m_messages->conversationToken(), true);
     });
 
-    // ── Mission Control home: persistent host; content rebuilt per theme ──
-    m_welcomeWidget = new QWidget(chatCol);
-    m_welcomeWidget->setObjectName("welcomeHost");
-    auto *welcomeHostLayout = new QVBoxLayout(m_welcomeWidget);
-    welcomeHostLayout->setContentsMargins(0, 0, 0, 0);
-    welcomeHostLayout->setSpacing(0);
-    // The board has to fit whatever window it is given. On a short or narrow
-    // one the tiles reflow onto more rows than the column has height for, and
-    // a QVBoxLayout answers that by squeezing every child below its minimum --
-    // which reads as tiles overlapping and their second line sliced off, not
-    // as "there is more below". Scrolling is the honest answer: nothing is
-    // hidden, it is just further down.
-    m_welcomeScroll = new QScrollArea(m_welcomeWidget);
-    m_welcomeScroll->setWidgetResizable(true);          // root tracks viewport width
-    m_welcomeScroll->setFrameShape(QFrame::NoFrame);
-    // As needed, not off: at a large interface zoom the board's narrowest
-    // layout can be wider than the window, and its right side must stay
-    // reachable (Kalin, 1.3.4 zoom test).
-    m_welcomeScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    m_welcomeScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    welcomeHostLayout->addWidget(m_welcomeScroll);
-    chatLayout->addWidget(m_welcomeWidget, 1);
-    // Telemetry stays live across theme rebuilds (UniqueConnection keeps a
-    // single connection; refreshWelcomeStatus guards on the rebuilt labels).
+    // ── Home: the painted night with what waits and how things are (HomeScene) ──
+    m_home = new talq::HomeScene(chatCol);
+    chatLayout->addWidget(m_home, 1);
     connect(m_signaling, &SignalingClient::connectedChanged, this,
-            &MainWindow::refreshWelcomeStatus, Qt::UniqueConnection);
+            &MainWindow::refreshHome, Qt::UniqueConnection);
     connect(m_push, &PushClient::connectedChanged, this,
-            &MainWindow::refreshWelcomeStatus, Qt::UniqueConnection);
-    // The SIGNALING tile's RTT otherwise only ever painted once (at connect);
-    // signalingRttChanged fires on every ~25s keepalive pong so it stays live.
-    // Qt::UniqueConnection requires a pointer-to-member-function slot (a lambda
-    // trips a debug-build assert and aborts) -- connect straight to the member.
+            &MainWindow::refreshHome, Qt::UniqueConnection);
     connect(m_signaling, &SignalingClient::signalingRttChanged, this,
-            &MainWindow::refreshWelcomeStatus, Qt::UniqueConnection);
+            &MainWindow::refreshHome, Qt::UniqueConnection);
     connect(m_signaling, &SignalingClient::connectedChanged, this,
             &MainWindow::refreshConnectionHealth, Qt::UniqueConnection);
-    buildWelcomeContent();
+    // The list changes in bursts; home follows once it rests.
+    m_homeTimer.setSingleShot(true);
+    m_homeTimer.setInterval(150);
+    connect(&m_homeTimer, &QTimer::timeout, this, &MainWindow::refreshHomeChats);
+    const auto listChanged = [this]() { if (m_home->isVisible()) m_homeTimer.start(); };
+    connect(m_conversations, &QAbstractItemModel::dataChanged, this, listChanged);
+    connect(m_conversations, &QAbstractItemModel::modelReset, this, listChanged);
+    connect(m_conversations, &QAbstractItemModel::rowsInserted, this, listChanged);
+    connect(m_conversations, &QAbstractItemModel::rowsRemoved, this, listChanged);
+    connect(m_conversations, &ConversationListModel::countChanged, this, [this]() { m_homeListKnown = true; });
+    m_home->onOpenChat = [this](const QString &token) { openConversation(token); };
+    m_home->onShown = [this]() { refreshHome(); };
+    m_home->onShowUnread = [this]() {
+        if (m_sidebar->filterMode() != SidebarPainter::FilterUnread) toggleUnreadView();
+        m_sidebar->setFocus();   // the list shows them now, or did already
+    };
+    m_home->onAbout = [this]() { (new CodenameAboutDialog(PainterTheme(m_themeId, m_fontScale), this))->show(); };
+    m_home->onWhatsNew = [this]() {
+        QFile f(QStringLiteral(":/docs/CHANGELOG.md"));
+        showReleaseNotes(f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : tr("Release notes unavailable."));
+    };
+    m_home->onPlanetAction = [this](int planet) {
+        if (planet == talq::HomeScene::Server) m_conversations->refresh();   // asks the server at once
+        else if (planet == talq::HomeScene::Notifications) {
+            openSettings();
+            m_settingsDialog->selectNotifications();
+            m_settingsDialog->exec();
+            refreshHome();
+        }
+        else if (planet == talq::HomeScene::Fifth && !CtiService::serverUrl().isEmpty()) openSettingsToPhone();
+        else if (planet == talq::HomeScene::Fifth)                                   m_home->onWhatsNew();
+    };
+    m_home->onPictureNeeded = [this](const QString &token) {
+        const QString path = talq::avatarpaths::roomPath(token, QDateTime::currentSecsSinceEpoch());
+        if (path.isEmpty()) return;
+        QNetworkReply *reply = m_api->getAbsoluteUrl(path, 20'000);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, token]() {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) { m_home->pictureFailed(token); return; }
+            QBuffer buffer;
+            buffer.setData(reply->readAll());
+            buffer.open(QIODevice::ReadOnly);
+            QImageReader reader(&buffer);
+            if (reader.format().startsWith("svg"))
+                reader.setScaledSize(talq::avatarpaths::rasterSizeForVector(reader.size(), 128));
+            m_home->setPicture(token, reader.read());
+        });
+    };
+    applyOrgLook();
+    refreshHome();
 
     // Give MessageListModel access to ConversationListModel so it can snapshot
     // the per-user lastReadMessage on conversation switch (for the unread divider).
@@ -3305,16 +3333,7 @@ void MainWindow::buildChatPage()
     connect(m_auth, &AuthManager::serverInfoChanged, this, [this]() {
         if (m_chatPainter && m_auth->isLoggedIn())
             m_chatPainter->transcripts()->refreshAvailability(true);
-        if (m_welcomeNcLabel) {
-            QString ncVer = m_auth->nextcloudVersion();
-            m_welcomeNcLabel->setText(ncVer.isEmpty() ? QStringLiteral("Nextcloud")
-                                                      : QStringLiteral("Nextcloud ") + ncVer);
-        }
-        if (m_welcomeTalkLabel) {
-            QString talkVer = m_auth->talkVersion();
-            m_welcomeTalkLabel->setText(talkVer.isEmpty() ? QStringLiteral("Talk")
-                                                          : QStringLiteral("Talk ") + talkVer);
-        }
+        refreshHome();
         // 0.65.3 — tell the topic model whether it may use the server's own
         // thread list. Same reason as the tag fetch below: this signal is the
         // first moment the capability set is known, and the model must not
@@ -3384,7 +3403,7 @@ void MainWindow::buildChatPage()
     // (UniqueConnection needs a pointer-to-member slot -- a lambda trips a
     // debug-build assert.)
     connect(m_cti, &CtiService::statusChanged, this,
-            &MainWindow::refreshWelcomeStatus, Qt::UniqueConnection);
+            &MainWindow::refreshHome, Qt::UniqueConnection);
     connect(m_cti, &CtiService::statusChanged, this,
             &MainWindow::refreshConnectionHealth, Qt::UniqueConnection);
     m_cti->start();
@@ -3580,68 +3599,7 @@ void MainWindow::buildChatPage()
         m_updateBanner->hide();
         m_updateChecker->deferUpdate();
     });
-    connect(m_updateWhatsNewBtn, &QPushButton::clicked, this, [this]() {
-        PainterTheme t(m_themeId, m_fontScale);
-        auto hx = [](const QColor &c){ return c.name(QColor::HexRgb); };
-
-        auto *dlg = new QDialog(this);
-        dlg->setWindowTitle(tr("What's new"));
-        dlg->setAttribute(Qt::WA_DeleteOnClose);
-        dlg->resize(640, 560);
-        dlg->setStyleSheet(QString(
-            "QDialog{background:%1;}"
-            "QPushButton{background:%2;color:%3;border:none;border-radius:8px;"
-            "padding:8px 18px;font-size:13px;font-weight:600;}"
-            "QPushButton:hover{background:%4;}")
-            .arg(hx(t.bgPrimary), hx(t.bgSurface), hx(t.textPrimary),
-                 hx(t.bgSecondary)));
-
-        auto *lay = new QVBoxLayout(dlg);
-        lay->setContentsMargins(0, 0, 0, 0);
-        lay->setSpacing(0);
-
-        auto *hdr = new QLabel(QStringLiteral("●  WHAT'S NEW"), dlg);
-        hdr->setStyleSheet(QString(
-            "color:%1;font-size:10px;font-weight:bold;letter-spacing:2px;"
-            "padding:16px 26px;border-bottom:1px solid %2;background:%3;")
-            .arg(hx(t.textTime), hx(t.divider), hx(t.bgSurface)));
-        lay->addWidget(hdr);
-
-        auto *tb = new QTextBrowser(dlg);
-        tb->setFrameShape(QFrame::NoFrame);
-        tb->setOpenExternalLinks(true);
-        tb->setStyleSheet(QString(
-            "QTextBrowser{background:%1;color:%2;border:none;"
-            "padding:6px 26px 24px;font-size:13px;}")
-            .arg(hx(t.bgPrimary), hx(t.textPrimary)));
-        // Markdown -> QTextDocument uses minimal default CSS (cramped headings,
-        // no theme color). A document style sheet, set BEFORE setMarkdown,
-        // gives the release notes real hierarchy and on-theme colors.
-        tb->document()->setDefaultStyleSheet(QString(
-            "h1{font-size:21px;font-weight:700;color:%1;margin:18px 0 8px;}"
-            "h2{font-size:17px;font-weight:700;color:%1;margin:22px 0 8px;}"
-            "h3{font-size:13px;font-weight:700;color:%2;margin:16px 0 4px;}"
-            "p{color:%1;margin:7px 0;}"
-            "li{color:%1;margin:5px 0;}"
-            "strong,b{color:%3;font-weight:700;}"
-            "code{color:%3;}"
-            "a{color:%3;text-decoration:none;}")
-            .arg(hx(t.textPrimary), hx(t.textSecondary), hx(t.accentText)));
-        tb->setMarkdown(m_pendingUpdateNotes);
-        tb->setReadOnly(true);
-        lay->addWidget(tb, 1);
-
-        auto *footer = new QHBoxLayout();
-        footer->setContentsMargins(26, 14, 26, 18);
-        footer->addStretch();
-        auto *closeBtn = new QPushButton(tr("Close"), dlg);
-        closeBtn->setCursor(Qt::PointingHandCursor);
-        connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::accept);
-        footer->addWidget(closeBtn);
-        lay->addLayout(footer);
-
-        dlg->show();
-    });
+    connect(m_updateWhatsNewBtn, &QPushButton::clicked, this, [this]() { showReleaseNotes(m_pendingUpdateNotes); });
 
     m_updateChecker->start();
     // A minute in, once the installer that relaunched this session has exited and let go of its
@@ -4657,7 +4615,7 @@ void MainWindow::onConversationSelected(const QString &token, const QString &nam
     // user-initiated action and is unaffected by this.)
 
     // Switch from welcome to chat
-    m_welcomeWidget->hide();
+    m_home->hide();
     m_header->show();
     m_chatPainter->show();
     m_composer->show();
@@ -4915,77 +4873,68 @@ void MainWindow::switchToChat()
 }
 
 
-// Reflow the Mission Control tiles for the width we actually have.
-//
-// The grid used to be hardcoded to four columns, which needs roughly 1400px.
-// On a narrower window the surplus columns were simply clipped off the right
-// edge -- so SIGNALING, PUSH and GPU were invisible and nobody noticed,
-// because a clipped tile looks exactly like a tile that was never added.
-// Floor for a telemetry tile: below this it reads as a label, not a readout.
-// relayoutWelcomeTiles() raises it per tile when the text needs more room.
-static constexpr int kWcTileMinHeight = 92;
-
-void MainWindow::relayoutWelcomeTiles()
+void MainWindow::showReleaseNotes(const QString &markdown)
 {
-    if (!m_wcGrid || m_wcTiles.isEmpty()) return;
+    PainterTheme t(m_themeId, m_fontScale);
+    auto hx = [](const QColor &c){ return c.name(QColor::HexRgb); };
 
-    // Width available to the grid, falling back to the host while the layout
-    // is still settling.
-    // m_welcomeWidget is a plain child of the chat column with no scroll area,
-    // so its width is genuinely what the user can see. The GRID's geometry is
-    // not: when the tiles cannot shrink it reports its own minimum, which is
-    // wider than the panel -- the very situation this function exists to fix.
-    int avail = m_welcomeWidget ? m_welcomeWidget->width() : 0;
-    if (avail <= 0 && m_welcomeContent) avail = m_welcomeContent->width();
-    if (avail <= 0) return;
-    avail -= 72;   // the welcome layout's left+right margins
-    // Always reserve the scrollbar, even while it is hidden. Measuring the
-    // live viewport instead oscillates: the bar appears, the viewport narrows,
-    // the column count drops, the content gets taller, and the bar is now
-    // permanent -- or it flickers between the two states forever.
-    if (m_welcomeScroll)
-        avail -= m_welcomeScroll->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+    auto *dlg = new QDialog(this);
+    dlg->setWindowTitle(tr("What's new"));
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->resize(640, 560);
+    dlg->setStyleSheet(QString(
+        "QDialog{background:%1;}"
+        "QPushButton{background:%2;color:%3;border:none;border-radius:8px;"
+        "padding:8px 18px;font-size:13px;font-weight:600;}"
+        "QPushButton:hover{background:%4;}")
+        .arg(hx(t.bgPrimary), hx(t.bgSurface), hx(t.textPrimary),
+             hx(t.bgSecondary)));
 
-    // A tile stops being readable below roughly this width; better to drop to
-    // fewer columns than to squeeze every tile into illegibility.
-    constexpr int kMinTileWidth = 210;
-    int cols = avail / kMinTileWidth;
-    cols = qBound(1, cols, 4);
-    // Now give every tile a minimum height that actually fits its own text at
-    // the width it is about to get. A grid row is only as tall as the tallest
-    // minimum in it, and a QLabel's word wrap does NOT feed back into that:
-    // the row stays one line tall and the wrapped remainder is clipped away
-    // inside the frame. Asking the tile's own layout what it needs at that
-    // width is the only answer that stays right as the text changes -- a
-    // hand-tuned constant per column count is wrong the moment a GPU has a
-    // longer name.
-    const int spacing = m_wcGrid->spacing();
-    const int colWidth = (avail - spacing * (cols - 1)) / cols;
-    for (const WcTile &t : m_wcTiles) {
-        if (!t.w || !t.w->layout()) continue;
-        const int span  = qMin(t.span, cols);
-        const int width = colWidth * span + spacing * (span - 1);
-        const int need  = t.w->layout()->totalHeightForWidth(width);
-        t.w->setMinimumHeight(qMax(kWcTileMinHeight, need));
-    }
+    auto *lay = new QVBoxLayout(dlg);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(0);
 
-    if (cols == m_wcGridCols) return;      // column count unchanged
-    m_wcGridCols = cols;
+    auto *hdr = new QLabel(tr("What's new"), dlg);
+    hdr->setStyleSheet(QString(
+        "color:%1;font-size:17px;font-weight:600;"
+        "padding:16px 26px;border-bottom:1px solid %2;background:%3;")
+        .arg(hx(t.textPrimary), hx(t.divider), hx(t.bgSurface)));
+    lay->addWidget(hdr);
 
-    for (const WcTile &t : m_wcTiles)
-        if (t.w) m_wcGrid->removeWidget(t.w);
+    auto *tb = new QTextBrowser(dlg);
+    tb->setFrameShape(QFrame::NoFrame);
+    tb->setOpenExternalLinks(true);
+    tb->setStyleSheet(QString(
+        "QTextBrowser{background:%1;color:%2;border:none;"
+        "padding:6px 26px 24px;font-size:13px;}")
+        .arg(hx(t.bgPrimary), hx(t.textPrimary)));
+    // Markdown -> QTextDocument uses minimal default CSS (cramped headings,
+    // no theme color). A document style sheet, set BEFORE setMarkdown,
+    // gives the release notes real hierarchy and on-theme colors.
+    tb->document()->setDefaultStyleSheet(QString(
+        "h1{font-size:21px;font-weight:700;color:%1;margin:18px 0 8px;}"
+        "h2{font-size:17px;font-weight:700;color:%1;margin:22px 0 8px;}"
+        "h3{font-size:13px;font-weight:700;color:%2;margin:16px 0 4px;}"
+        "p{color:%1;margin:7px 0;}"
+        "li{color:%1;margin:5px 0;}"
+        "strong,b{color:%3;font-weight:700;}"
+        "code{color:%3;}"
+        "a{color:%3;text-decoration:none;}")
+        .arg(hx(t.textPrimary), hx(t.textSecondary), hx(t.accentText)));
+    tb->setMarkdown(markdown);
+    tb->setReadOnly(true);
+    lay->addWidget(tb, 1);
 
-    int row = 0, col = 0;
-    for (const WcTile &t : m_wcTiles) {
-        if (!t.w) continue;
-        const int span = qMin(t.span, cols);
-        if (col + span > cols) { ++row; col = 0; }   // does not fit: next row
-        m_wcGrid->addWidget(t.w, row, col, 1, span);
-        col += span;
-        if (col >= cols) { ++row; col = 0; }
-    }
-    for (int c = 0; c < 4; ++c)
-        m_wcGrid->setColumnStretch(c, c < cols ? 1 : 0);
+    auto *footer = new QHBoxLayout();
+    footer->setContentsMargins(26, 14, 26, 18);
+    footer->addStretch();
+    auto *closeBtn = new QPushButton(tr("Close"), dlg);
+    closeBtn->setCursor(Qt::PointingHandCursor);
+    connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::accept);
+    footer->addWidget(closeBtn);
+    lay->addLayout(footer);
+
+    dlg->show();
 }
 
 void MainWindow::setEntryController(EntryController *entries)
@@ -4993,142 +4942,168 @@ void MainWindow::setEntryController(EntryController *entries)
     // Called once, from main(), right after the window is built.
     m_entries = entries;
     if (entries)
-        connect(entries, &EntryController::statusChanged, this, &MainWindow::refreshWelcomeStatus);
+        connect(entries, &EntryController::statusChanged, this, &MainWindow::refreshHome);
     if (m_settingsDialog)
         m_settingsDialog->setEntryController(entries);
-    refreshWelcomeStatus();
+    refreshHome();
 }
 
-// Repaint the Mission Control board: tile values, status LEDs, system pill.
-// Called on entry to the chat page and whenever signaling/push flip.
-void MainWindow::refreshWelcomeStatus()
+// What home says about the things TalQ stands on, in words for the person at the desk; the technical facts are one
+// click away. Called when home is shown and whenever a connection changes.
+void MainWindow::refreshHome()
 {
-    if (!m_welcomeNameLabel) return;   // welcome screen not built yet
-    // Don't do off-screen work: while a chat is open the welcome host is
-    // hidden, and signaling/push churn must not touch its widgets.
-    if (m_welcomeWidget && !m_welcomeWidget->isVisible()) return;
-    PainterTheme th(m_themeId, m_fontScale);
-    auto hx = [](const QColor &c){ return c.name(QColor::HexRgb); };
-    const QString mono = QStringLiteral("'Consolas','Cascadia Mono',monospace");
+    if (!m_home || !m_home->isVisible()) return;
+    using Scene = talq::HomeScene;
+    using State = Scene::State;
+    QVector<Scene::PlanetInfo> planets(Scene::PlanetCount);
 
-    const bool sigOn  = m_signaling && m_signaling->isConnected();
-    const bool pushOn = m_push && m_push->isConnected();
-    const QString gpu = m_callManager ? m_callManager->gpuAccelStatus()
-                                      : tr("Software only");
-    const bool gpuOn  = (gpu != QLatin1String("Software only"));
-    // Show ALL real GPUs (a 2-GPU laptop should read "NVIDIA RTX 3070 + Intel
-    // UHD"), with the hardware-accel codec on the sub-line. Falls back to the
-    // accel string if adapter enumeration is unavailable.
-    const QStringList gpuNames = talq::gpuAdapterNames();
-    const QString gpuBig = gpuNames.isEmpty() ? gpu
-                                              : gpuNames.join(QStringLiteral(" + "));
+    m_home->setGreeting(m_auth ? m_auth->displayName().section(QLatin1Char(' '), 0, 0) : QString());
 
     QString url = m_auth ? m_auth->serverUrl() : QString();
     url.remove(QRegularExpression(QStringLiteral("^https?://")));
-    // The tile keeps the account's own address and shows nothing new (#185, spec 5.15
-    // rule 27: "Connected through" lives in Settings only). Its tooltip is diagnostics:
-    // every way in with its last check, and empty for an account without doors.
-
-    auto val = [&](const QString &big, const QString &sub) {
-        return QString(
-            "<span style='font-size:18px;font-weight:600;color:%1'>%2</span>"
-            "<br><span style='font-family:%3;font-size:11px;color:%4'>%5</span>")
-            .arg(hx(th.textPrimary), big.toHtmlEscaped(), mono,
-                 hx(th.textSecondary), sub.toHtmlEscaped());
-    };
-
-    // Real reachability — not just "a URL is configured". The ApiClient
-    // tracks whether REST calls are actually landing on the server.
-    const bool srvOn = !url.isEmpty() && (!m_api || m_api->isServerReachable());
-
-    // One tr() with a placeholder, not a concatenation. Built as
-    // QStringLiteral("Welcome back, ") + name until 0.65.3, which is
-    // untranslatable twice over: the string never reached the .ts catalogue at
-    // all, and even wrapped it would have forced every language to put the
-    // name last — which is wrong in plenty of them.
-    m_welcomeNameLabel->setText(
-        tr("Welcome back, %1").arg(m_auth ? m_auth->displayName() : QString()));
-    const QString serverSub = url.isEmpty() ? QStringLiteral("not connected")
-                            : srvOn       ? QStringLiteral("reachable")
-                                          : QStringLiteral("unreachable");
-    m_welcomeServerLabel->setText(val(url.isEmpty() ? QStringLiteral("offline") : url, serverSub));
-    m_welcomeServerLabel->setToolTip(m_entries ? m_entries->statusLines().join(QLatin1Char('\n')) : QString());
-    m_welcomeNcLabel->setText(val(m_auth ? m_auth->nextcloudVersion() : QStringLiteral("?"),
-                                  QStringLiteral("core api")));
-    m_welcomeTalkLabel->setText(val(m_auth ? m_auth->talkVersion() : QStringLiteral("?"),
-                                    QStringLiteral("capabilities")));
-    // Subtitle shows the ACTUALLY-selected HPB (the nearest-server probe may have
-    // moved us off the Nextcloud-assigned one) + its measured RTT, so the home
-    // screen reflects where realtime traffic is really going. Falls back to a
-    // plain label if the host/RTT aren't known yet.
-    QString sigSub = QStringLiteral("offline");
-    if (sigOn) {
-        const QString hpb = m_callManager ? m_callManager->selectedSignalingLabel() : QString();
-        const int rtt     = m_callManager ? m_callManager->selectedSignalingRttMs() : -1;
-        sigSub = hpb.isEmpty() ? tr("HPB realtime")
-               : (rtt >= 0 ? QStringLiteral("%1 · %2 ms").arg(hpb).arg(rtt) : hpb);
+    const bool serverOn = !url.isEmpty() && (!m_api || m_api->isServerReachable());
+    auto &server = planets[Scene::Server];
+    server.name = tr("Server");
+    server.word = serverOn ? tr("Connected") : tr("No answer");
+    server.meaning = serverOn ? tr("Your messages and chats come from here")
+                              : tr("The server does not answer. TalQ keeps trying");
+    server.state = serverOn ? State::Well : State::Trouble;
+    server.help = tr("Check that this computer is online. If other pages open, the server itself may be down.");
+    if (!serverOn) server.action = tr("Try again");
+    server.facts = { { tr("Address"), url } };
+    if (m_auth) {
+        server.facts.append({ QStringLiteral("Nextcloud"), m_auth->nextcloudVersion() });
+        server.facts.append({ QStringLiteral("Talk"), m_auth->talkVersion() });
     }
-    m_welcomeSignalingLabel->setText(val(sigOn ? tr("Connected")
-                                                : tr("Disconnected"),
-                                         sigSub));
-    m_welcomePushLabel->setText(val(pushOn ? tr("Real-time")
-                                           : tr("Polling"),
-                                    pushOn ? QStringLiteral("websocket up")
-                                           : QStringLiteral("fallback")));
-    // Encode-load cap (same rule PublishPipeline applies, via EncodeTier.h): on
-    // a weak/iGPU/software encoder TalQ caps the camera SEND resolution so it
-    // can't saturate the GPU. Surface it on the GPU tile so the user knows why
-    // their outgoing video is limited; the full reason is the tooltip.
-    const talq::EncodeTierCap encCap = talq::encodeTierCap(
-        m_callManager ? m_callManager->gpuClass() : talq::GpuClass::Software);
-    QString gpuSub = gpuOn ? QStringLiteral("hardware accelerated · %1").arg(gpu)
-                           : QStringLiteral("software only");
-    if (encCap.maxSendHeight > 0)
-        gpuSub += QStringLiteral(" · camera ≤%1p").arg(encCap.maxSendHeight);
-    m_welcomeGpuLabel->setText(val(gpuBig, gpuSub));
-    m_welcomeGpuLabel->setToolTip(encCap.homeText);   // empty = no tooltip
+    // Diagnostics of an account with several ways in: each with its last check.
+    if (m_entries)
+        for (const QString &line : m_entries->statusLines()) server.facts.append({ tr("Route"), line });
 
-    auto setLed = [&](QLabel *led, bool ok) {
-        if (led) led->setStyleSheet(QString("color:%1;font-size:9px;")
-                                    .arg(hx(ok ? th.online : th.amber)));
-    };
-    setLed(m_wcSignalLed, sigOn);
-    setLed(m_wcPushLed, pushOn);
-
-    // PHONE: three states worth telling apart. "Paired but not connected" is
-    // the one that matters -- it looks identical to working until a call comes
-    // in and nothing happens, so it gets the warning LED rather than silence.
-    if (m_welcomePhoneLabel) {
-        const bool paired    = !CtiService::token().isEmpty();
-        const bool connected = m_cti && m_cti->isConnected();
-        const QString ext    = m_cti ? m_cti->extension() : QString();
-        QString big, sub;
-        if (!paired) {
-            big = tr("not linked");
-            sub = tr("set up in settings");
-        } else if (connected) {
-            big = ext.isEmpty() ? tr("linked") : tr("ext %1").arg(ext);
-            sub = tr("screen-pop ready");
-        } else {
-            big = tr("linked");
-            sub = tr("reconnecting");
+    // The media pieces calls are made of; one that is missing is why a call fails.
+    QStringList missing;
+    for (const char *name : { "webrtc", "opus", "vpx", "srtp", "dtls", "nice", "wasapi2" }) {
+        if (GstPlugin *plugin = gst_registry_find_plugin(gst_registry_get(), name)) gst_object_unref(plugin);
+        else missing << QString::fromLatin1(name);
+    }
+    const bool callsOn = m_signaling && m_signaling->isConnected();
+    // Something that has only just gone is connecting, not in trouble: at the start, after signing in, in a short gap.
+    const auto downFor = [this](QElapsedTimer &since, bool up) {
+        constexpr int kPatience = 20'000;
+        if (up) { since.invalidate(); return false; }
+        if (!since.isValid()) {
+            since.start();
+            QTimer::singleShot(kPatience + 300, this, &MainWindow::refreshHome);
         }
-        m_welcomePhoneLabel->setText(val(big, sub));
-        setLed(m_wcPhoneLed, connected);
+        return since.elapsed() >= kPatience;
+    };
+    const bool callsGone = downFor(m_homeCallsDown, callsOn);
+    auto &calls = planets[Scene::Calls];
+    calls.name = tr("Calls");
+    calls.word = !missing.isEmpty() ? tr("Incomplete") : callsOn ? tr("Ready") : callsGone ? tr("Not ready") : tr("Connecting");
+    calls.meaning = !missing.isEmpty() ? tr("Parts for calls are missing. Install TalQ again")
+                  : callsOn ? tr("You can call and be called")
+                            : tr("Calls cannot start right now. TalQ is connecting");
+    calls.state = !missing.isEmpty() || callsGone ? State::Trouble : callsOn ? State::Well : State::Connecting;
+    calls.help = tr("If this lasts, restart TalQ, or tell whoever looks after your server.");
+    if (m_callManager && callsOn) {
+        if (const QString host = m_callManager->selectedSignalingLabel(); !host.isEmpty())
+            calls.facts.append({ tr("Connected through"), host });
+        if (const int ms = m_callManager->selectedSignalingRttMs(); ms >= 0)
+            calls.facts.append({ tr("Delay"), tr("%1 ms").arg(ms) });
     }
-    setLed(m_wcGpuLed, gpuOn);
+    if (!missing.isEmpty()) calls.facts.append({ tr("Missing"), missing.join(QStringLiteral(", ")) });
 
-    if (m_wcStatusPill) {
-        const bool nominal = srvOn && sigOn && pushOn && gpuOn;
-        const QColor c = nominal ? th.online : th.amber;
-        m_wcStatusPill->setText(nominal
-            ? QStringLiteral("●  ALL SYSTEMS NOMINAL")
-            : QStringLiteral("●  DEGRADED"));
-        m_wcStatusPill->setStyleSheet(QString(
-            "color:%1;font-size:11px;font-weight:bold;letter-spacing:1px;"
-            "border:1px solid %1;border-radius:999px;padding:6px 13px;")
-            .arg(hx(c)));
+    const bool pushOn = m_push && m_push->isConnected();
+    const bool newsGone = downFor(m_homePushDown, pushOn);
+    auto &news = planets[Scene::Notifications];
+    news.name = tr("Notifications");
+    news.word = pushOn ? tr("Instant") : newsGone ? tr("A little later") : tr("Connecting");
+    news.meaning = pushOn ? tr("New messages arrive the moment they are sent")
+                          : tr("New messages may arrive a little later than usual");
+    news.state = pushOn ? State::Well : newsGone ? State::Trouble : State::Connecting;
+    news.help = tr("Nothing is lost. If this lasts, tell whoever looks after your server.");
+    if (!pushOn && serverOn && m_auth && !m_auth->capabilities().hasNotifyPush()) {
+        // This server has no service for it: nothing is broken, TalQ asks by itself.
+        news.word = tr("On");
+        news.meaning = tr("TalQ asks the server for new messages every few seconds");
+        news.state = State::Well;
     }
+    if (m_notifications && !m_notifications->isNotificationsEnabled()) {
+        news.word = tr("Off");
+        news.meaning = tr("You have turned notifications off. New messages still arrive");
+        news.state = State::Off;
+        news.action = tr("Settings");
+    }
+    news.facts = { { tr("How"), pushOn ? tr("Live connection") : tr("TalQ asks the server now and then") } };
+
+    const QString accel = m_callManager ? m_callManager->gpuAccelStatus() : tr("Software only");
+    const bool accelerated = accel != QLatin1String("Software only");
+    const talq::EncodeTierCap cap = talq::encodeTierCap(m_callManager ? m_callManager->gpuClass() : talq::GpuClass::Software);
+    auto &video = planets[Scene::Video];
+    video.name = tr("Video");
+    video.word = accelerated ? tr("Fast") : tr("Basic");
+    video.meaning = accelerated ? tr("The graphics card helps with video, so the computer stays quick in calls")
+                                : tr("The processor does the video work. Calls work, but the computer has more to do");
+    video.state = accelerated ? State::Well : State::Off;
+    if (const QStringList cards = talq::gpuAdapterNames(); !cards.isEmpty())
+        video.facts.append({ tr("Graphics"), cards.join(QStringLiteral(" + ")) });
+    video.facts.append({ tr("Method"), accel });
+    if (cap.maxSendHeight > 0) {
+        video.facts.append({ tr("Your camera"), tr("up to %1p").arg(cap.maxSendHeight) });
+        if (!cap.homeText.isEmpty()) video.facts.append({ tr("Why"), cap.homeText });
+    }
+
+    auto &fifth = planets[Scene::Fifth];
+    if (!CtiService::serverUrl().isEmpty()) {
+        // The desk phone. Linked but not connected looks like working until somebody rings, so that is trouble.
+        const bool linked = !CtiService::token().isEmpty();
+        const bool on = m_cti && m_cti->isConnected();
+        const bool phoneGone = downFor(m_homePhoneDown, on || !linked);
+        const QString ext = m_cti ? m_cti->extension() : QString();
+        fifth.name = tr("Desk phone");
+        fifth.word = !linked ? tr("Not linked") : on ? (ext.isEmpty() ? tr("Linked") : tr("Extension %1").arg(ext)) : tr("Connecting");
+        fifth.meaning = !linked ? tr("Link your desk phone, and a card shows who is calling while it rings")
+                      : on ? tr("When it rings, a card shows who is calling")
+                           : tr("Your desk phone is not connected, so no card shows who is calling");
+        fifth.state = !linked ? State::Off : phoneGone ? State::Trouble : on ? State::Well : State::Connecting;
+        fifth.help = tr("If this lasts, link the phone again in Settings.");
+        fifth.action = linked ? tr("Settings") : tr("Set up");
+    } else {
+        fifth.name = tr("Version");
+        fifth.word = QApplication::applicationVersion();
+        fifth.meaning = m_updateBannerActive ? tr("A newer version is ready to install") : tr("The TalQ you are using");
+        fifth.action = tr("What's new");
+    }
+    m_home->setPlanets(planets);
+    refreshHomeChats();
+}
+
+// The chats with something unread, newest first; the archived ones stay out, as in the list.
+void MainWindow::refreshHomeChats()
+{
+    if (!m_home || !m_home->isVisible()) return;
+    using Model = ConversationListModel;
+    QVector<QPair<qint64, talq::HomeScene::Waiting>> found;
+    for (int i = 0; i < m_conversations->rowCount(); ++i) {
+        const QModelIndex x = m_conversations->index(i, 0);
+        const int count = x.data(Model::UnreadCountRole).toInt();
+        const bool mention = x.data(Model::UnreadMentionRole).toBool();
+        if ((count <= 0 && !mention) || x.data(Model::ArchivedRole).toBool()) continue;
+        talq::HomeScene::Waiting w;
+        w.token = x.data(Model::TokenRole).toString();
+        w.title = x.data(Model::DisplayNameRole).toString();
+        w.preview = PainterTheme::formatPreviewText(x.data(Model::LastAuthorRole).toString(), x.data(Model::LastMessageRole).toString());
+        const qint64 when = x.data(Model::LastActivityRole).toLongLong();
+        w.time = PainterTheme::formatRelativeTime(when);
+        w.count = qMax(1, count);
+        w.mention = mention;
+        w.group = talq::isGroupConversation(x.data(Model::TypeRole).toInt());
+        found.append({ when, w });
+    }
+    std::stable_sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    QVector<talq::HomeScene::Waiting> chats;
+    for (const auto &f : found) chats << f.second;
+    m_home->setWaiting(chats, m_homeListKnown || m_conversations->rowCount() > 0);
 }
 
 // React to the REST layer's reachability verdict the common chat-app way: just show or
@@ -5171,7 +5146,7 @@ void MainWindow::onServerReachabilityChanged(bool online)
         if (!m_offlineAnimTimer.isActive()) m_offlineAnimTimer.start();
     }
 
-    refreshWelcomeStatus();   // update the Home "server" tile + status pill
+    refreshHome();   // update the Home "server" tile + status pill
     refreshConnectionHealth();
 }
 
@@ -5395,399 +5370,12 @@ void MainWindow::refreshConnectionHealth()
     m_healthBanner->raise();   // keep above sibling painter widgets
 }
 
-// Builds (or rebuilds, on theme change) the Mission Control content inside
-// the persistent welcome host. Deleting and recreating the content widget
-// keeps every themed stylesheet correct without chasing individual widgets.
-void MainWindow::buildWelcomeContent()
-{
-    if (!m_welcomeWidget) return;
-    m_welcomeDirty = false;
-    if (m_welcomeContent) {
-        // Detach first: QScrollArea::setWidget deletes whatever it still holds,
-        // so deleting behind its back leaves it with a dangling pointer.
-        if (m_welcomeScroll) m_welcomeScroll->takeWidget();
-        delete m_welcomeContent;
-        m_welcomeContent = nullptr;
-    }
-
-    PainterTheme wt(m_themeId, m_fontScale);
-    auto wcss = [](const QColor &c){ return c.name(QColor::HexRgb); };
-    const QString wmono = QStringLiteral("'Consolas','Cascadia Mono',monospace");
-
-    auto *root = new QWidget;
-    m_welcomeContent = root;
-    root->setObjectName("welcomeRoot");
-    root->setStyleSheet(QString(
-        "QWidget#welcomeRoot{background:%1;} QLabel{background:transparent;}")
-        .arg(wcss(wt.bgPrimary)));
-    // The viewport and the scroll area itself must carry the page colour too,
-    // or the theme stops at the content's edge and the surround stays default.
-    if (m_welcomeScroll)
-        m_welcomeScroll->setStyleSheet(QString(
-            "QScrollArea{background:%1;border:none;}"
-            "QScrollArea > QWidget > QWidget{background:%1;}")
-            .arg(wcss(wt.bgPrimary)));
-    // root is handed to the scroll area at the END of this function:
-    // QScrollArea::setWidget wants a widget that already has its layout.
-    auto *welcomeLayout = new QVBoxLayout(root);
-    welcomeLayout->setContentsMargins(34, 26, 38, 22);
-    welcomeLayout->setSpacing(15);
-
-    // Command bar: wordmark, build tags, system-status pill.
-    auto *cmdBar = new QHBoxLayout();
-    cmdBar->setSpacing(10);
-    auto *brand = new QLabel(QString(
-        "<span style='font-size:19px;font-weight:700;color:%1;'>Tal</span>"
-        "<span style='font-size:19px;font-weight:700;color:%2;'>Q</span>")
-        .arg(wcss(wt.textPrimary), wcss(wt.accent)), root);
-    cmdBar->addWidget(brand);
-    auto makeTag = [&](const QString &t) {
-        auto *l = new QLabel(t, root);
-        l->setStyleSheet(QString(
-            "color:%1;font-family:%2;font-size:10px;font-weight:bold;"
-            "letter-spacing:1px;border:1px solid %3;border-radius:6px;padding:4px 8px;")
-            .arg(wcss(wt.textTime), wmono, wcss(wt.divider)));
-        return l;
-    };
-    cmdBar->addWidget(makeTag("BUILD " + QApplication::applicationVersion()));
-#ifdef TALQ_PRERELEASE
-    // Pre-release marker on the board itself. The title bar has carried this
-    // since 0.43.x, but the title bar is not where anyone looks -- the home
-    // screen is, and a beta was indistinguishable from a stable release on it.
-    //
-    // FILLED amber, where the codename beside it is OUTLINED amber: same hue
-    // family so it does not introduce a fourth colour into the command bar,
-    // different weight so the two never read as the same kind of thing. The
-    // accent stays reserved for "needs you", and danger would overstate what
-    // is a deliberate opt-in.
-    //
-    // inkOn() picks the contrast-safe ink for that fill; the pair is already
-    // pinned by theme_conformance_test ("inkOn(amber) on amber").
-    {
-        auto *pre = new QLabel(QStringLiteral("PRE-RELEASE"), root);
-        pre->setToolTip(tr("A test build, ahead of the stable release.\n"
-                           "Turn off Pre-release updates in Settings to go back."));
-        pre->setStyleSheet(QString(
-            "color:%1;background:%2;font-family:%3;font-size:10px;font-weight:bold;"
-            "letter-spacing:1px;border:1px solid %2;border-radius:6px;padding:4px 8px;")
-            .arg(wcss(wt.inkOn(wt.amber)), wcss(wt.amber), wmono));
-        cmdBar->addWidget(pre);
-    }
-#endif
-    m_orgTag = makeTag(QString());   // the organisation's name; set by applyOrgLook()
-    m_orgTag->hide();
-    cmdBar->addWidget(m_orgTag);
-    // Per-release codename pill. A celebratory moment, so it wears the warm
-    // amber (secondary), not the accent (the accent stays the one "needs
-    // you" signal). Hidden when no codename is set for the release.
-    const QString verName = QString::fromLatin1(talq::codename());
-    if (!verName.isEmpty()) {
-        // A button that looks like the pill: it opens "About this release" (the splash, the
-        // codename's story, the credits and the project's links).
-        auto *codename = new QPushButton(QStringLiteral("✦ ") + verName.toUpper(), root);
-        codename->setToolTip(tr("About this release: the story behind \"%1\"").arg(verName));
-        codename->setAccessibleName(tr("About this release, codename %1").arg(verName));
-        codename->setCursor(Qt::PointingHandCursor);
-        codename->setFocusPolicy(Qt::TabFocus);
-        codename->setStyleSheet(QString(
-            "QPushButton{color:%1;background:transparent;font-family:%2;font-size:10px;font-weight:bold;"
-            "letter-spacing:1px;border:1px solid %1;border-radius:6px;padding:4px 8px;}"
-            "QPushButton:hover{background:%3;}")
-            .arg(wcss(wt.amber), wmono, QStringLiteral("rgba(%1,%2,%3,0.15)").arg(wt.amber.red()).arg(wt.amber.green()).arg(wt.amber.blue())));
-        connect(codename, &QPushButton::clicked, this, [this]() {
-            auto *about = new CodenameAboutDialog(PainterTheme(m_themeId, m_fontScale), this);
-            about->show();
-        });
-        cmdBar->addWidget(codename);
-    }
-    cmdBar->addStretch();
-    m_wcStatusPill = new QLabel(QStringLiteral("●  ALL SYSTEMS NOMINAL"), root);
-    m_wcStatusPill->setStyleSheet(QString(
-        "color:%1;font-size:11px;font-weight:bold;letter-spacing:1px;"
-        "border:1px solid %1;border-radius:999px;padding:6px 13px;")
-        .arg(wcss(wt.online)));
-    cmdBar->addWidget(m_wcStatusPill);
-    welcomeLayout->addLayout(cmdBar);
-
-    // Greeting (still the empty state: who you are, what to do next). The logo
-    // (the organisation's, else TalQ's) fills the top-right free space beside the
-    // two-line greeting, just below the status pill.
-    auto *greetRow = new QHBoxLayout();
-    greetRow->setSpacing(16);
-    auto *greetCol = new QVBoxLayout();
-    greetCol->setSpacing(4);
-    m_welcomeNameLabel = new QLabel(root);
-    {
-        QFont wf = m_welcomeNameLabel->font();
-        wf.setPixelSize(25);
-        wf.setWeight(QFont::DemiBold);
-        m_welcomeNameLabel->setFont(wf);
-    }
-    m_welcomeNameLabel->setStyleSheet(QString("color:%1;").arg(wcss(wt.textPrimary)));
-    greetCol->addWidget(m_welcomeNameLabel);
-    auto *subLine = new QLabel(QStringLiteral(
-        "No conversation selected. Pick one from the sidebar to jump back in."),
-        root);
-    subLine->setStyleSheet(QString("font-size:14px;color:%1;").arg(wcss(wt.textSecondary)));
-    greetCol->addWidget(subLine);
-    greetRow->addLayout(greetCol);
-    greetRow->addStretch();
-    {
-        Organisation *org = Organisation::instance();
-        QPixmap lp = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
-        if (!lp.isNull()) {
-            auto *brandLogo = new QLabel(root);
-            // Match the two-line greeting height (25px name + 14px sub + gap).
-            brandLogo->setPixmap(lp.scaledToHeight(56, Qt::SmoothTransformation));
-            greetRow->addWidget(brandLogo, 0, Qt::AlignRight | Qt::AlignVCenter);
-            m_greetLogo = brandLogo;
-        }
-    }
-    welcomeLayout->addLayout(greetRow);
-    applyOrgLook();
-
-    // ── Phone screen-pop: configured, but this device was never paired ──────
-    // The question is "is a call service configured that we have no credential
-    // for", which is true for any organisation that ships its own defaults, and
-    // false for a plain install that has no URL. Without
-    // this the feature is invisible: nothing rings, nothing pops, and there is
-    // no hint that anything was ever meant to.
-    if (!CtiService::serverUrl().isEmpty() && CtiService::token().isEmpty()) {
-        auto *pairCard = new QWidget(root);
-        pairCard->setObjectName("ctiPairCard");
-        pairCard->setStyleSheet(QString(
-            "QWidget#ctiPairCard{background:%1;border:1px solid %2;border-radius:10px;}")
-            .arg(wcss(wt.bgSurface), wcss(wt.accent)));
-        auto *pc = new QHBoxLayout(pairCard);
-        pc->setContentsMargins(16, 12, 14, 12);
-        pc->setSpacing(12);
-
-        auto *txt = new QVBoxLayout();
-        txt->setSpacing(2);
-        auto *ph = new QLabel(tr("See who is calling"), pairCard);
-        ph->setStyleSheet(QString("color:%1;font-size:14px;font-weight:600;")
-                              .arg(wcss(wt.textPrimary)));
-        auto *pb = new QLabel(
-            tr("Link this computer to your desk phone and a card will appear "
-               "with the caller's details while it rings."), pairCard);
-        pb->setWordWrap(true);
-        pb->setStyleSheet(QString("color:%1;font-size:12px;")
-                              .arg(wcss(wt.textSecondary)));
-        txt->addWidget(ph);
-        txt->addWidget(pb);
-        pc->addLayout(txt, 1);
-
-        auto *pairBtn = new QPushButton(tr("Set up"), pairCard);
-        pairBtn->setProperty("variant", "primary");   // opt-in filled look
-        pairBtn->setCursor(Qt::PointingHandCursor);
-        connect(pairBtn, &QPushButton::clicked, this, &MainWindow::openSettingsToPhone);
-        pc->addWidget(pairBtn, 0, Qt::AlignVCenter);
-
-        welcomeLayout->addWidget(pairCard);
-    }
-
-    // Telemetry grid: SERVER (wide) / SIGNALING / PUSH / NEXTCLOUD / TALK / GPU.
-    auto *grid = new QGridLayout();
-    grid->setSpacing(11);
-    auto makeTile = [&](const QString &key, QLabel **valOut, QLabel **ledOut) {
-        auto *tile = new QFrame(root);
-        tile->setObjectName("mcTile");
-        tile->setStyleSheet(QString(
-            "QFrame#mcTile{background:%1;border:1px solid %2;border-radius:13px;}")
-            .arg(wcss(wt.bgSurface), wcss(wt.divider)));
-        tile->setMinimumHeight(kWcTileMinHeight);
-        tile->setMinimumWidth(150);
-        QSizePolicy tsp = tile->sizePolicy();
-        tsp.setHeightForWidth(true);
-        tsp.setVerticalPolicy(QSizePolicy::MinimumExpanding);
-        tile->setSizePolicy(tsp);
-        auto *tl = new QVBoxLayout(tile);
-        tl->setContentsMargins(15, 13, 16, 14);
-        tl->setSpacing(6);
-        auto *kRow = new QHBoxLayout();
-        kRow->setSpacing(7);
-        auto *led = new QLabel(QStringLiteral("●"), tile);
-        led->setStyleSheet(QString("color:%1;font-size:9px;").arg(wcss(wt.online)));
-        kRow->addWidget(led);
-        auto *kl = new QLabel(key, tile);
-        kl->setStyleSheet(QString(
-            "color:%1;font-size:10px;font-weight:bold;letter-spacing:2px;")
-            .arg(wcss(wt.textTime)));
-        kRow->addWidget(kl);
-        kRow->addStretch();
-        tl->addLayout(kRow);
-        tl->addStretch();
-        auto *val = new QLabel(tile);
-        val->setTextFormat(Qt::RichText);
-        // Wrap, or the label pins a minimum width around its longest line and
-        // the tile can never narrow -- which is what pushed half the grid off
-        // the right edge in the first place.
-        val->setWordWrap(true);
-        // Wrapping alone is not enough: QLabel does NOT turn on the size
-        // policy's heightForWidth when word wrap is enabled, so a layout
-        // still reserves one line's worth of height and the second line
-        // paints straight over the tile below. Ask for it explicitly, on the
-        // label and on the frame, or the grid never propagates the question.
-        QSizePolicy vsp = val->sizePolicy();
-        vsp.setHeightForWidth(true);
-        vsp.setVerticalPolicy(QSizePolicy::MinimumExpanding);
-        val->setSizePolicy(vsp);
-        val->setStyleSheet(QString("color:%1;").arg(wcss(wt.textPrimary)));
-        tl->addWidget(val);
-        if (valOut) *valOut = val;
-        if (ledOut) *ledOut = led;
-        return tile;
-    };
-    // Registered in reading order with a preferred span; relayoutWelcomeTiles()
-    // decides the actual grid positions from the available width.
-    m_wcTiles.clear();
-    m_wcTiles.append({ makeTile(QStringLiteral("SERVER"),    &m_welcomeServerLabel,    nullptr),        2 });
-    m_wcTiles.append({ makeTile(QStringLiteral("SIGNALING"), &m_welcomeSignalingLabel, &m_wcSignalLed), 1 });
-    m_wcTiles.append({ makeTile(QStringLiteral("PUSH"),      &m_welcomePushLabel,      &m_wcPushLed),   1 });
-    m_wcTiles.append({ makeTile(QStringLiteral("NEXTCLOUD"), &m_welcomeNcLabel,        nullptr),        1 });
-    m_wcTiles.append({ makeTile(QStringLiteral("TALK"),      &m_welcomeTalkLabel,      nullptr),        1 });
-    // PHONE only exists where a call service is configured. On a plain build
-    // with no URL there is nothing to report, and an empty tile would just be
-    // a question the user cannot answer.
-    m_welcomePhoneLabel = nullptr;
-    m_wcPhoneLed = nullptr;
-    m_wcTiles.append({ makeTile(QStringLiteral("GPU"), &m_welcomeGpuLabel, &m_wcGpuLed), 1 });
-    if (!CtiService::serverUrl().isEmpty()) {
-        m_wcTiles.append({ makeTile(QStringLiteral("PHONE"),
-                                    &m_welcomePhoneLabel, &m_wcPhoneLed), 1 });
-    }
-
-    // Place them for the width we actually have, not a fixed four columns.
-    m_wcGrid = grid;
-    m_wcGridCols = 0;
-    relayoutWelcomeTiles();
-    welcomeLayout->addLayout(grid);
-
-    // Subsystems strip: GStreamer codec/transport availability.
-    {
-        auto *strip = new QFrame(root);
-        strip->setObjectName("mcStrip");
-        strip->setStyleSheet(QString(
-            "QFrame#mcStrip{background:%1;border:1px solid %2;border-radius:13px;}")
-            .arg(wcss(wt.bgSurface), wcss(wt.divider)));
-        // Wraps onto a second line instead of widening the page past the window.
-        auto *sl = new FlowLayout(strip, 13, 8);
-        sl->setContentsMargins(16, 12, 16, 12);
-        auto *sk = new QLabel(QStringLiteral("SUBSYSTEMS"), strip);
-        sk->setStyleSheet(QString(
-            "color:%1;font-size:10px;font-weight:bold;letter-spacing:2px;")
-            .arg(wcss(wt.textTime)));
-        sl->addWidget(sk);
-        static const char *pluginNames[] = {
-            "webrtc", "opus", "vpx", "d3d11", "nvcodec",
-            "srtp", "dtls", "nice", "wasapi2", "mediafoundation",
-            "winscreencap", nullptr
-        };
-        for (int i = 0; pluginNames[i]; ++i) {
-            GstPlugin *plugin = gst_registry_find_plugin(gst_registry_get(), pluginNames[i]);
-            bool ok = (plugin != nullptr);
-            if (plugin) gst_object_unref(plugin);
-            auto *chip = new QLabel(QString::fromLatin1(pluginNames[i]), strip);
-            chip->setStyleSheet(QString(
-                "QLabel{color:%1;font-family:%2;font-size:10px;font-weight:bold;"
-                "border:1px solid %3;border-radius:6px;padding:3px 8px;}")
-                .arg(wcss(ok ? wt.online : wt.danger), wmono,
-                     wcss(ok ? wt.online : wt.danger)));
-            sl->addWidget(chip);
-        }
-        welcomeLayout->addWidget(strip);
-    }
-
-    // Flight log: the changelog, framed as the mission log (fills height).
-    auto *flightPanel = new QFrame(root);
-    flightPanel->setObjectName("mcPanel");
-    flightPanel->setStyleSheet(QString(
-        "QFrame#mcPanel{background:%1;border:1px solid %2;border-radius:%3px;}")
-        .arg(wcss(wt.bgSurface), wcss(wt.divider))
-        .arg(PainterTheme::radiusCard));
-    auto *flightLayout = new QVBoxLayout(flightPanel);
-    flightLayout->setContentsMargins(0, 0, 0, 0);
-    flightLayout->setSpacing(0);
-    auto *flightHdr = new QLabel(QStringLiteral("●  FLIGHT LOG · WHAT'S NEW"), flightPanel);
-    flightHdr->setStyleSheet(QString(
-        "color:%1;font-size:10px;font-weight:bold;letter-spacing:2px;"
-        "padding:13px 17px;border-bottom:1px solid %2;")
-        .arg(wcss(wt.textTime), wcss(wt.divider)));
-    flightLayout->addWidget(flightHdr);
-    auto *changelog = new QTextBrowser(flightPanel);
-    changelog->setFrameShape(QFrame::NoFrame);
-    changelog->setStyleSheet(QString(
-        "QTextBrowser{background:transparent;color:%1;border:none;"
-        "padding:14px 18px;font-size:13px;}")
-        .arg(wcss(wt.textPrimary)));
-    {
-        // Read the changelog resource once per process; rebuilds reuse it.
-        static QString s_changelogMd;
-        static bool s_changelogTried = false;
-        if (!s_changelogTried) {
-            s_changelogTried = true;
-            QFile f(QStringLiteral(":/docs/CHANGELOG.md"));
-            if (f.open(QIODevice::ReadOnly))
-                s_changelogMd = QString::fromUtf8(f.readAll());
-            else
-                qWarning() << "welcome: :/docs/CHANGELOG.md missing:" << f.errorString();
-        }
-        // Give the markdown real hierarchy/spacing — Qt's built-in
-        // markdown CSS is cramped and ignores the theme. Must precede
-        // setMarkdown() to take effect.
-        changelog->document()->setDefaultStyleSheet(QString(
-            "h1{font-size:20px;font-weight:700;color:%1;margin:16px 0 8px;}"
-            "h2{font-size:16px;font-weight:700;color:%1;margin:20px 0 8px;}"
-            "h3{font-size:12px;font-weight:700;color:%2;margin:14px 0 4px;}"
-            "p{color:%1;margin:6px 0;}"
-            "li{color:%1;margin:5px 0;}"
-            "strong,b{color:%3;font-weight:700;}"
-            "code{color:%3;}"
-            "a{color:%3;text-decoration:none;}")
-            .arg(wcss(wt.textPrimary), wcss(wt.textSecondary), wcss(wt.accentText)));
-        if (!s_changelogMd.isEmpty())
-            changelog->setMarkdown(s_changelogMd);
-        else
-            changelog->setPlainText(tr("Release notes unavailable."));
-    }
-    changelog->setReadOnly(true);
-    changelog->setOpenExternalLinks(true);
-    flightLayout->addWidget(changelog, 1);
-    welcomeLayout->addWidget(flightPanel, 1);
-
-    // Footer readout.
-    {
-        auto *foot = new QLabel(QString(
-            "<span style='color:%1'>SESSION</span> %2    "
-            "<span style='color:%1'>RENDERER</span> QPainter    "
-            "<span style='color:%1'>TalQ</span> v%3")
-            .arg(wcss(wt.textSecondary),
-                 (m_auth ? m_auth->displayName() : QStringLiteral("local")),
-                 QApplication::applicationVersion()), root);
-        foot->setStyleSheet(QString(
-            "color:%1;font-family:%2;font-size:11px;letter-spacing:.4px;")
-            .arg(wcss(wt.textTime), wmono));
-        welcomeLayout->addWidget(foot);
-    }
-
-    if (m_welcomeScroll)
-        m_welcomeScroll->setWidget(root);        // now that root has its layout
-    else
-        m_welcomeWidget->layout()->addWidget(root);
-
-    refreshWelcomeStatus();
-}
-
-// Make the welcome host visible. Rebuild its content only if a theme change
-// happened while it was hidden (deferred from applyThemeId), so opening a
-// chat and cycling themes mid-chat stay cheap.
 void MainWindow::showWelcome()
 {
-    if (!m_welcomeWidget) return;
-    if (m_welcomeDirty || !m_welcomeContent)
-        buildWelcomeContent();
-    m_welcomeWidget->show();
-    refreshWelcomeStatus();
+    if (!m_home) return;
+    if (m_header) m_header->hide();   // no chat, no chat header (also at the start)
+    m_home->show();
+    refreshHome();
 }
 
 void MainWindow::showThemeToast(const QString &name)
@@ -6234,6 +5822,7 @@ void MainWindow::changeEvent(QEvent *event)
             if (m_sidebar)     m_sidebar->invalidateAvatars();
             if (m_header)      m_header->invalidateAvatars();
             if (m_chatPainter) m_chatPainter->invalidateAvatars();
+        if (m_home)        m_home->forgetPictures();
             // Re-check the server the moment the user returns (laptop wake,
             // network change): an active /status.php probe confirms reachability
             // without waiting for one of the refreshes above to fail/succeed.
@@ -6562,13 +6151,6 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     if (m_cti) m_cti->setTheme(t);
     applyDarkPalette();
     restyleChrome();          // search field, sidebar icons, profile, splitter
-    // Re-tint the Mission Control home. Rebuilding it (delete + recreate ~30
-    // widgets + re-parse the full CHANGELOG markdown) is expensive, so only do
-    // it when the user is actually looking at it; otherwise defer to next show.
-    if (m_welcomeWidget && m_welcomeWidget->isVisible())
-        buildWelcomeContent();
-    else
-        m_welcomeDirty = true;
     // A theme another device chose is applied quietly (the change itself is the sign); a pick here
     // (Settings, Ctrl+D, the sidebar swatch) is a local change for settings sync.
     if (!fromSync) {
@@ -6858,10 +6440,6 @@ void MainWindow::resizeEvent(QResizeEvent *e)
 {
     QMainWindow::resizeEvent(e);
     m_saveGeometryTimer.start();
-    // Reflow the Mission Control tiles for the new width. Cheap: it returns
-    // immediately unless the column count actually changed, so dragging a
-    // window edge does not rebuild the grid on every pixel.
-    relayoutWelcomeTiles();
     // After the layout has given the splitter its new width.
     if (!m_topicViewPending) {
         m_topicViewPending = true;
@@ -9457,6 +9035,7 @@ void MainWindow::openConversationInfo()
         if (m_sidebar)     m_sidebar->invalidateAvatars();
         if (m_header)      m_header->invalidateAvatars();
         if (m_chatPainter) m_chatPainter->invalidateAvatars();
+        if (m_home)        m_home->forgetPictures();
     });
     connect(dlg, &ConversationInfoDialog::roomDeleted, this,
             [this, infoToken = m_activeConvToken]() {
@@ -9674,11 +9253,7 @@ void MainWindow::openSettingsToPhone()
     openSettings();
     m_settingsDialog->selectPhone();
     m_settingsDialog->exec();
-    // Pairing may have just happened, which changes whether the prompt below
-    // belongs on the home board at all.
-    m_welcomeDirty = true;
-    if (m_welcomeWidget && m_welcomeWidget->isVisible())
-        buildWelcomeContent();
+    refreshHome();   // it may be linked now
 }
 
 void MainWindow::updateWindowTitle()
@@ -9699,13 +9274,15 @@ void MainWindow::applyOrgLook()
     updateWindowTitle();
     Organisation *org = Organisation::instance();
     const bool active = org && org->isActive();
-    if (m_orgTag) {
-        m_orgTag->setText(active ? org->displayName() : QString());
-        m_orgTag->setVisible(active);
-    }
-    if (m_greetLogo) {
-        const QPixmap lp = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
-        m_greetLogo->setPixmap(lp.scaledToHeight(56, Qt::SmoothTransformation));
+    if (m_home) {
+        const QString codename = QString::fromLatin1(talq::codename());
+#ifdef TALQ_PRERELEASE
+        const QString version = tr("TalQ %1 beta").arg(QApplication::applicationVersion());
+#else
+        const QString version = tr("TalQ %1").arg(QApplication::applicationVersion());
+#endif
+        m_home->setIdentity(org ? org->logo() : QPixmap(QStringLiteral(":/logo.png")), active ? org->displayName() : QString(),
+                            codename.isEmpty() ? version : version + QStringLiteral(" \u201C") + codename + QStringLiteral("\u201D"));
     }
 }
 

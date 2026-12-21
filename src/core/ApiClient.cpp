@@ -9,6 +9,7 @@
 #include <QHttpMultiPart>
 #include <QHttpPart>
 #include <QImage>
+#include <QImageReader>
 #include <QNetworkCookieJar>
 #include <QNetworkRequest>
 #include <QPointer>
@@ -1685,6 +1686,62 @@ void ApiClient::ringAttendee(const QString &token, int attendeeId, QObject *cont
     });
 }
 
+// Why the server refused a change to a room, as one sentence for the user. Talk answers with a machine word in
+// data.error and usually an empty meta.message; the word itself is never shown.
+static QString roomRefusal(const QJsonObject &ocs, int httpStatus);
+void ApiClient::deleteRoomAvatar(const QString &token, QObject *context,
+                                 std::function<void(bool, const QString &)> callback)
+{
+    auto req = makeRequest(QStringLiteral("apps/spreed/api/v1/room/") + token + QStringLiteral("/avatar"));
+    QNetworkReply *reply = m_nam.sendCustomRequest(req, "DELETE");
+    trackReply(reply);
+    bindReplyLifetime(reply, context);
+    connect(reply, &QNetworkReply::finished, context ? context : this, [reply, callback]() {
+        reply->deleteLater();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
+        if (s >= 200 && s < 300) { callback(true, QString()); return; }
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
+    });
+}
+
+static QString roomRefusal(const QJsonObject &ocs, int httpStatus)
+{
+    const QString code = ocs.value(QStringLiteral("data")).toObject().value(QStringLiteral("error")).toString();
+    if (code == QLatin1String("ban"))
+        return ApiClient::tr("They are banned from this chat.");
+    if (code == QLatin1String("new-participant") || code == QLatin1String("cloud-id") || code == QLatin1String("email"))
+        return ApiClient::tr("The server does not know them any more.");
+    if (code == QLatin1String("participant"))
+        return ApiClient::tr("They are not in this chat any more.");
+    if (code == QLatin1String("last-moderator"))
+        return ApiClient::tr("The last moderator cannot go. Make somebody else a moderator first.");
+    if (code == QLatin1String("moderator") || code == QLatin1String("owner"))
+        return ApiClient::tr("That is not possible for somebody who runs the chat.");
+    if (code == QLatin1String("permissions"))
+        return ApiClient::tr("Only the owner can do that.");
+    if (code == QLatin1String("preserved"))
+        return ApiClient::tr("This chat is preserved.");
+    if (code == QLatin1String("room-type") || code == QLatin1String("type"))
+        return ApiClient::tr("That is not possible in this kind of chat.");
+    if (code == QLatin1String("value"))
+        return ApiClient::tr("The text is too long or empty.");
+    if (code == QLatin1String("reach-remote"))
+        return ApiClient::tr("Their server does not answer.");
+    if (const QString said = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("message")).toString();
+        !said.isEmpty() && said != QLatin1String("OK"))
+        return said;
+    switch (httpStatus) {
+    case 0:   return ApiClient::tr("The server does not answer.");
+    case 403: return ApiClient::tr("You are not allowed to do that here.");
+    case 404: return ApiClient::tr("It is not there any more.");
+    case 429: return ApiClient::tr("Too many tries. Wait a minute.");
+    default:  return httpStatus >= 500 ? ApiClient::tr("The server has a problem right now.")
+                                       : ApiClient::tr("The server refused it.");
+    }
+}
+
 void ApiClient::addRoomParticipant(const QString &token, const QString &userId,
                                    QObject *context,
                                    std::function<void(bool, const QString &)> callback,
@@ -1703,12 +1760,11 @@ void ApiClient::addRoomParticipant(const QString &token, const QString &userId,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
-                              .value(QStringLiteral("ocs")).toObject();
-        QJsonObject meta = ocs.value(QStringLiteral("meta")).toObject();
-        const int ocsStatus = meta.value(QStringLiteral("statuscode")).toInt();
-        if (ocsStatus >= 200 && ocsStatus < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
+        if (s >= 200 && s < 300) { callback(true, QString()); return; }
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -1725,12 +1781,11 @@ void ApiClient::setRoomName(const QString &token, const QString &name,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -1742,9 +1797,11 @@ void ApiClient::setRoomAvatar(const QString &token, const QString &imagePath,
     // else with HTTP 400 ("image is not square"). Users pick arbitrary photos,
     // so do what every Talk/Nextcloud client does: center-crop to the largest
     // centered square and scale to a sane size, then upload the result.
-    QImage img(imagePath);
+    QImageReader reader(imagePath);
+    reader.setAutoTransform(true);   // a phone's photo says which way is up
+    const QImage img = reader.read();
     if (img.isNull()) {
-        if (callback) callback(false, QStringLiteral("Couldn't read the selected image."));
+        if (callback) callback(false, tr("That file is not a picture TalQ can read. Pick another one."));
         return;
     }
     const int side = qMin(img.width(), img.height());
@@ -1813,7 +1870,7 @@ void ApiClient::setRoomAvatar(const QString &token, const QString &imagePath,
         qInfo().nospace() << "ApiClient: setRoomAvatar HTTP " << http << " ocs " << s
                           << " metaMsg=\"" << metaMsg << "\" dataMsg=\"" << dataMsg
                           << "\" body=" << QString::fromUtf8(body.left(400));
-        const QString err = !dataMsg.isEmpty() ? dataMsg : metaMsg;
+        const QString err = !dataMsg.isEmpty() ? dataMsg : roomRefusal(ocs, http);
         if (s >= 200 && s < 300) { if (callback) callback(true, QString()); return; }
         if (callback) callback(false, err);
     });
@@ -1832,12 +1889,11 @@ void ApiClient::setRoomDescription(const QString &token, const QString &descript
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -1851,12 +1907,11 @@ void ApiClient::deleteRoom(const QString &token, QObject *context,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -1873,12 +1928,11 @@ void ApiClient::clearChatHistory(const QString &token, QObject *context,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -1923,12 +1977,11 @@ void ApiClient::leaveRoom(const QString &token, QObject *context,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -1955,6 +2008,7 @@ void ApiClient::fetchRoomParticipants(const QString &token, QObject *context,
             QJsonObject o = v.toObject();
             RoomParticipant p;
             p.userId          = o.value(QStringLiteral("actorId")).toString();
+            p.actorType       = o.value(QStringLiteral("actorType")).toString();
             p.displayName     = o.value(QStringLiteral("displayName")).toString();
             p.participantType = o.value(QStringLiteral("participantType")).toInt();
             p.attendeeId      = o.value(QStringLiteral("attendeeId")).toVariant().toLongLong();
@@ -1978,12 +2032,11 @@ void ApiClient::removeRoomParticipant(const QString &token, qint64 attendeeId,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -2000,12 +2053,11 @@ void ApiClient::promoteModerator(const QString &token, qint64 attendeeId,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 
@@ -2022,12 +2074,11 @@ void ApiClient::demoteModerator(const QString &token, qint64 attendeeId,
     connect(reply, &QNetworkReply::finished, context ? context : this,
             [reply, callback]() {
         reply->deleteLater();
-        QJsonObject meta = QJsonDocument::fromJson(reply->readAll()).object()
-                               .value(QStringLiteral("ocs")).toObject()
-                               .value(QStringLiteral("meta")).toObject();
-        const int s = meta.value(QStringLiteral("statuscode")).toInt();
+        const QJsonObject ocs = QJsonDocument::fromJson(reply->readAll()).object()
+                                    .value(QStringLiteral("ocs")).toObject();
+        const int s = ocs.value(QStringLiteral("meta")).toObject().value(QStringLiteral("statuscode")).toInt();
         if (s >= 200 && s < 300) { callback(true, QString()); return; }
-        callback(false, meta.value(QStringLiteral("message")).toString());
+        callback(false, roomRefusal(ocs, ApiClient::httpStatusOf(reply)));
     });
 }
 

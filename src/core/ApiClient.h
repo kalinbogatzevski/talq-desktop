@@ -550,6 +550,9 @@ public:
     void setRoomAvatar(const QString &token, const QString &imagePath,
                        QObject *context,
                        std::function<void(bool ok, const QString &error)> callback);
+    // Back to the picture the server draws itself.
+    void deleteRoomAvatar(const QString &token, QObject *context,
+                          std::function<void(bool ok, const QString &error)> callback);
     void deleteRoom(const QString &token, QObject *context,
                     std::function<void(bool ok, const QString &error)> callback);
     void leaveRoom(const QString &token, QObject *context,
