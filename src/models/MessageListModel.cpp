@@ -3306,13 +3306,14 @@ void MessageListModel::sendFilesWithCaption(const QStringList &filePaths, const 
     enqueueFileSends(batch);
 }
 
-QString MessageListModel::sendFileQuietly(const QString &filePath, const QString &token)
+QString MessageListModel::sendFileQuietly(const QString &filePath, const QString &token, const QString &caption)
 {
     if (token.isEmpty() || filePath.isEmpty()) return QString();
     FileSend fs;
     fs.path = filePath;
     fs.token = token;
     fs.quiet = true;
+    fs.share.caption = caption;
     // Named here: the queue may start it before enqueueFileSends returns.
     fs.holdId = QUuid::createUuid().toString(QUuid::Id128);
     enqueueFileSends({fs});

@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.11.10 "Koleda" — BETA (2026-12-21)
+
+### Fixed
+* **The camera and microphone switch off when a call ends.** On some computers the camera light stayed on after a call,
+  and the camera could not be used by other apps, until TalQ was closed. They are now stopped first when you hang up.
+
+### New
+* **Say what went wrong with the debug log**: Settings has a field above "Send debug log". What you write is sent with
+  the file, so the people who read it know what to look for.
+
 ## v1.11.9 "Koleda" — BETA (2026-12-21)
 
 ### Fixed

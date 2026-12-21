@@ -8693,6 +8693,7 @@ void MainWindow::pushDebugLogUi()
     ui.visible = m_debugLog->available();
     ui.busy = m_debugLog->isSending();
     ui.status = m_debugLog->statusText();
+    ui.sent = !ui.busy && m_debugLog->lastSent();
     m_settingsDialog->setDebugLogUi(ui);
 }
 
@@ -9637,7 +9638,7 @@ void MainWindow::ensureSettingsDialog()
         pushSettingsSyncUi();
     });
     // "Send debug log" (#193): the click goes to the sender, which says what to show.
-    connect(m_settingsDialog, &SettingsDialog::sendDebugLogRequested, m_debugLog, &DebugLogSender::send);
+    connect(m_settingsDialog, &SettingsDialog::sendDebugLogRequested, m_debugLog, [this](const QString &note) { m_debugLog->send(note); });
     pushDebugLogUi();
     // The incoming ringtone has one writer, the Settings combo.
     connect(m_settingsDialog, &SettingsDialog::incomingRingtoneChanged, this,

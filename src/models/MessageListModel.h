@@ -231,7 +231,7 @@ public:
     // any attachment, into `token`, with no caption. Nothing on screen shows it (no upload bar, no
     // error box) and the room is not taken out of the archive (no userSentTo). Returns the send's
     // id; its outcome comes back once as quietFileSendFinished. The file is never removed here.
-    QString sendFileQuietly(const QString &filePath, const QString &token);
+    QString sendFileQuietly(const QString &filePath, const QString &token, const QString &caption = QString());
     // The upload in flight is such a send: the upload bar stays hidden.
     bool uploadIsQuiet() const { return m_fileQueueRunning && m_uploadQuiet; }
     // Where the upload in flight stands within its batch (1-based; both 0 when nothing is queued).

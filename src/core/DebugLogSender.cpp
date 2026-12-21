@@ -232,12 +232,14 @@ void DebugLogSender::forgetToken()
     pushHideRule();
 }
 
-void DebugLogSender::send()
+void DebugLogSender::send(const QString &note)
 {
     if (m_sending || !available()) {
         emit changed();   // the dialog disabled its button on the click
         return;
     }
+    m_note = note.trimmed().left(2000);
+    m_lastSent = false;
     m_sending = true;
     m_status = tr("Sending…");
     const quint64 gen = ++m_gen;
@@ -395,7 +397,7 @@ void DebugLogSender::buildAndUpload(const QString &token, quint64 gen)
             return;
         }
         m_filePath = path;
-        m_uploadId = m_messages->sendFileQuietly(path, token);
+        m_uploadId = m_messages->sendFileQuietly(path, token, m_note);
         if (m_uploadId.isEmpty())
             fail(tr("the file could not be sent"));
     });
@@ -418,6 +420,7 @@ void DebugLogSender::onUploadFinished(const QString &id, bool ok, const QString 
 void DebugLogSender::succeed()
 {
     stop();
+    m_lastSent = true;
     m_status = tr("Sent.");
     qInfo() << "DebugLog: sent";
     emit changed();

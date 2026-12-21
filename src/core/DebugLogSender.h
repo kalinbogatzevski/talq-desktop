@@ -38,14 +38,19 @@ public:
     // "" until there is something to say, then "Sending…", "Sent." or "Couldn't send: <reason>".
     QString statusText() const { return m_status; }
 
-    // Ignored while a send runs, or when not available.
-    void send();
+    // Ignored while a send runs, or when not available. `note`: the user's own words on why (optional), posted as
+    // the file's caption, so the receivers know what to look for; trimmed and cut to 2000 characters.
+    void send(const QString &note = QString());
+    // The last send ended with the file in the room (the note can be cleared).
+    bool lastSent() const { return m_lastSent; }
 
 signals:
     // available(), isSending() or statusText() may have changed.
     void changed();
 
 private:
+    QString m_note;
+    bool m_lastSent = false;
     const talq::org::BrandPayload *payload() const;
     // The account is the organisation's and its brand file names receivers: the one test behind
     // both the button and the hiding.

@@ -110,6 +110,7 @@ public:
         bool visible = false;      // an organisation account whose brand file names receivers
         bool busy = false;         // a send runs: the button is disabled
         QString status;            // "", "Sending…", "Sent." or "Couldn't send: <reason>"
+        bool sent = false;         // the last send arrived: the note is cleared
     };
     void setDebugLogUi(const DebugLogUi &ui);
 
@@ -162,7 +163,7 @@ signals:
     // The user pressed "Sync now" under the settings-sync row.
     void settingsSyncNowRequested();
     // The user pressed "Send debug log" (the button is disabled until the next setDebugLogUi).
-    void sendDebugLogRequested();
+    void sendDebugLogRequested(const QString &note);
     // The incoming-call ringtone was picked (already saved under Calls/incomingRingtone).
     void incomingRingtoneChanged(const QString &id);
     // #20 — fires when any Talk/Backgrounds/* QSetting is changed via
@@ -325,6 +326,7 @@ private:
     QWidget *m_debugLogRow = nullptr;
     talq::settingsui::Row *m_debugLogHost = nullptr;
     QPushButton *m_debugLogSend = nullptr;
+    QLineEdit *m_debugLogNote = nullptr;
     QLabel *m_debugLogStatus = nullptr;
     QComboBox *m_themeCombo = nullptr;
     talq::settingsui::ThemeCards *m_themeCards = nullptr;

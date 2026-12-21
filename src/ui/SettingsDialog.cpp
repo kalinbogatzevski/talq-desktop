@@ -1852,10 +1852,21 @@ void SettingsDialog::buildHelp()
 
         // "Send debug log" (#193), under the log buttons: one status line beside it, empty
         // until there is something to say. Shown only by setDebugLogUi().
+        // The user's own words on why go with the file (its caption), so the receivers know what to look for.
         m_debugLogRow = new QWidget;
-        auto *sendRowLayout = new QHBoxLayout(m_debugLogRow);
+        auto *sendColumn = new QVBoxLayout(m_debugLogRow);
+        sendColumn->setContentsMargins(0, 0, 0, 0);
+        sendColumn->setSpacing(6);
+        m_debugLogNote = new QLineEdit;
+        m_debugLogNote->setPlaceholderText(tr("What went wrong? (optional)"));
+        m_debugLogNote->setAccessibleName(tr("What went wrong"));
+        m_debugLogNote->setMaxLength(2000);
+        m_debugLogNote->setClearButtonEnabled(true);
+        sendColumn->addWidget(m_debugLogNote);
+        auto *sendRowLayout = new QHBoxLayout;
         sendRowLayout->setContentsMargins(0, 0, 0, 0);
         sendRowLayout->setSpacing(8);
+        sendColumn->addLayout(sendRowLayout);
         m_debugLogStatus = new QLabel;
         m_debugLogStatus->setProperty("role", "rowDesc");
         m_debugLogStatus->setTextFormat(Qt::PlainText);   // produced elsewhere: never read as markup
@@ -1867,7 +1878,11 @@ void SettingsDialog::buildHelp()
         m_debugLogSend->setCursor(Qt::PointingHandCursor);
         connect(m_debugLogSend, &QPushButton::clicked, this, [this]() {
             m_debugLogSend->setEnabled(false);   // a second click while sending does nothing
-            emit sendDebugLogRequested();
+            emit sendDebugLogRequested(m_debugLogNote->text());
+        });
+        // Enter in the note sends, as the button would.
+        connect(m_debugLogNote, &QLineEdit::returnPressed, m_debugLogSend, [this]() {
+            if (m_debugLogSend->isEnabled()) m_debugLogSend->click();
         });
         sendRowLayout->addWidget(m_debugLogSend);
         m_debugLogHost = help->add(tr("Send the log"), tr("To the people who run TalQ for you."), m_debugLogRow, tr("debug report"));
@@ -2365,6 +2380,10 @@ void SettingsDialog::setDebugLogUi(const DebugLogUi &ui)
         return;
     m_debugLogHost->setAvailable(ui.visible);
     m_debugLogSend->setEnabled(ui.visible && !ui.busy);
+    if (m_debugLogNote) {
+        m_debugLogNote->setReadOnly(ui.busy);
+        if (ui.sent) m_debugLogNote->clear();   // it went with the file; a failed send keeps it for the retry
+    }
     m_debugLogStatus->setText(ui.status);
     // The label cannot take focus; the button carries the same words for a screen reader.
     m_debugLogSend->setAccessibleDescription(ui.status);

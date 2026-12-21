@@ -1,3 +1,4 @@
+#include <vector>
 #include "core/PublishPipeline.h"
 #include "core/MediaProxy.h"
 #include "core/TurnList.h"
@@ -1896,9 +1897,28 @@ void PublishPipeline::cleanup()
         // ref and unrefs after the state transition.
         GstElement *pipe = m_pipeline;
         m_pipeline = nullptr;
-        qDebug() << "PublishPipeline::cleanup() — scheduling pipeline NULL+unref on worker";
-        std::thread([pipe]() {
+        // The capture sources are stopped FIRST, each on its own: a bin changes its children from the sinks up, so
+        // when anything downstream never finishes its NULL change, the sources are never reached and the camera
+        // light, the camera itself and the microphone stay on for good (2026-12-21: a hang-up whose NULL change
+        // never completed; the call's media and data channel were still alive 13 minutes later, and the camera
+        // was "not available" to anything else). Locked so the pipeline's own change does not touch them again.
+        std::vector<GstElement *> sources;
+        if (m_cameraSrc) sources.push_back(GST_ELEMENT(gst_object_ref(m_cameraSrc)));
+        for (const char *name : {"pub-audiosrc", "pub-aec-ref"})
+            if (GstElement *e = gst_bin_get_by_name(GST_BIN(pipe), name)) sources.push_back(e);
+        qDebug() << "PublishPipeline::cleanup() — scheduling pipeline NULL+unref on worker (sources first:"
+                 << sources.size() << ")";
+        std::thread([pipe, sources]() {
+            QElapsedTimer t;
+            t.start();
+            for (GstElement *src : sources) {
+                gst_element_set_locked_state(src, TRUE);
+                gst_element_set_state(src, GST_STATE_NULL);
+                gst_object_unref(src);
+            }
+            qInfo() << "PublishPipeline: capture sources stopped in" << t.elapsed() << "ms";
             gst_element_set_state(pipe, GST_STATE_NULL);
+            qInfo() << "PublishPipeline: pipeline stopped (NULL) in" << t.elapsed() << "ms";
             gst_object_unref(pipe);
         }).detach();
     }
