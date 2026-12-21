@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.11.11 "Koleda" — BETA (2026-12-21)
+
+### Improved
+* **A chat you open from "Unread" stays in the list while you read it.** It used to vanish as soon as it was read; now
+  it leaves only when you open another chat.
+
 ## v1.11.10 "Koleda" — BETA (2026-12-21)
 
 ### Fixed

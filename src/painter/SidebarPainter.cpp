@@ -192,6 +192,7 @@ void SidebarPainter::setFilterMode(int mode)
 {
     if (m_filterMode == mode) return;
     m_filterMode = mode;
+    m_keptUnreadToken.clear();   // a chat read before "Unread" was picked does not come in with it
     rebuildLayouts();
 }
 
@@ -317,7 +318,13 @@ void SidebarPainter::rebuildLayouts()
         switch (m_filterMode) {
         // Any unread badge on the row, the grey (muted) count too: news in a muted chat is still
         // unread, only quieter (owner, 2026-12-06). "Unread first" keeps the coloured number.
-        case FilterUnread:    modeOk = cl.unreadCount > 0 || cl.mutedCount > 0; break;
+        case FilterUnread: {
+            const bool unread = cl.unreadCount > 0 || cl.mutedCount > 0;
+            const bool open = !prevSelectedToken.isEmpty() && cl.token == prevSelectedToken;
+            if (open && unread) m_keptUnreadToken = cl.token;
+            modeOk = unread || (open && cl.token == m_keptUnreadToken);
+            break;
+        }
         case FilterFavorites: modeOk = cl.isFavorite;               break;
         case FilterDirect:    modeOk = cl.conversationType == 1;    break;  // OneToOne
         case FilterGroups:    modeOk = cl.conversationType == 2
@@ -1278,6 +1285,8 @@ void SidebarPainter::mouseReleaseEvent(QMouseEvent *event)
         // The topics of the chat left stay where they are until those of this one come (setTopics): nothing moves
         // from under the pointer, for a second click either.
         m_selectedToken = cl.token;
+        // Opened from "Unread": it stays listed while it is open, also once it is read.
+        if (m_filterMode == FilterUnread && (cl.unreadCount > 0 || cl.mutedCount > 0)) m_keptUnreadToken = cl.token;
         emit selectedIndexChanged();
         emit conversationClicked(cl.token, cl.displayName, cl.participantUserId,
                                  cl.conversationType, cl.userStatus,

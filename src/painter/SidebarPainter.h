@@ -403,6 +403,9 @@ private:
     QString m_filterText;
     int m_sortMode = SortRecent;
     int m_filterMode = FilterAll;
+    // "Unread": the open chat that had unread when it was opened stays listed while it is the open one, also once it
+    // is read (owner, 2026-12-21: it must not vanish under the reader; it goes when another chat is opened).
+    QString m_keptUnreadToken;
     QString m_tagFilterId;   // Talk 24; empty = no tag filter
     QString m_tagFilterName; // display name of the above, for the empty state
     qreal m_scrollY = 0;
