@@ -896,7 +896,7 @@ void CallStage::paintEvent(QPaintEvent *)
         && remotes > 0
         && !m_tiles.isEmpty();
 
-    if (state == CallManager::Incoming || state == CallManager::Outgoing
+    if (state == CallManager::Outgoing
         || (!mediaPhase && state != CallManager::Idle)) {
         paintCentered(p, th);
     } else if (mediaPhase) {
@@ -1492,16 +1492,15 @@ void CallStage::paintCentered(QPainter &p, const PainterTheme &th)
     // facing sub-line. They were useful when this surface doubled as a
     // dev console, but now the Mission Control telemetry chips + log
     // panel carry diagnostics. Sub-line stays a calm, friendly phrase.
-    QString sub = state == CallManager::Incoming ? tr("Incoming call")
-                : state == CallManager::Outgoing ? tr("Calling…")
+    QString sub = state == CallManager::Outgoing ? tr("Calling…")
                 : state == CallManager::Connecting ? tr("Connecting…")
                                                    : tr("Waiting for others to join");
     p.setPen(th.textSecondary); p.setFont(th.systemFont());
     p.drawText(QRectF(0, height()/2.0+30, width(), 22), Qt::AlignHCenter, sub);
 
     // Whether this colleague is actually working, on its own line rather than
-    // appended to the sub-line above -- that line is about the CALL ("Incoming
-    // call", "Connecting..."), and mixing a fact about the person into it
+    // appended to the sub-line above -- that line is about the CALL
+    // ("Calling...", "Connecting..."), and mixing a fact about the person into it
     // reads as though it were part of the call's state.
     //
     // 1:1 only. remotePeerId() is empty in a group call, and a per-tile uid is
@@ -1550,91 +1549,34 @@ void CallStage::paintCentered(QPainter &p, const PainterTheme &th)
         }
     }
 
-    // Incoming → Accept / Decline. Else → status pill + control bar.
-    if (state == CallManager::Incoming) {
-        m_buttons.clear();
-        const qreal bw = 132, bh = 46, gap = 16, cy = height()/2.0 + 84;
-        p.setFont(th.nameFont());
-        if (m_call->callHasVideo()) {
-            // Video call → let the callee choose: answer WITH video, answer
-            // audio-only, or decline. Three buttons centered.
-            const qreal total = bw*3 + gap*2;
-            qreal x = width()/2.0 - total/2.0;
-            QRectF vid(x, cy, bw, bh);             x += bw + gap;
-            QRectF aud(x, cy, bw, bh);             x += bw + gap;
-            QRectF dec(x, cy, bw, bh);
-            p.setBrush(th.accent); p.setPen(Qt::NoPen);
-            p.drawRoundedRect(vid, 10, 10);
-            // inkOn(accent), not controlInk: this label sits on the accent
-            // fill drawn immediately above, and on the light theme the
-            // controlInk pairing is 3.68:1 — on the incoming-call accept
-            // button, which is the worst possible place to be unreadable.
-            p.setPen(th.inkOn(th.accent)); p.drawText(vid, Qt::AlignCenter, tr("Video"));
-            p.setBrush(Qt::NoBrush); p.setPen(QPen(th.accent, 1.3));
-            p.drawRoundedRect(aud, 10, 10);
-            p.setPen(th.accentText); p.drawText(aud, Qt::AlignCenter, tr("Audio"));
-            p.setBrush(Qt::NoBrush); p.setPen(QPen(th.danger, 1.3));
-            p.drawRoundedRect(dec, 10, 10);
-            p.setPen(th.danger); p.drawText(dec, Qt::AlignCenter, tr("Decline"));
-            m_buttons.push_back({QStringLiteral("accept-video"), vid, {}, tr("Video"), false, false});
-            m_buttons.push_back({QStringLiteral("accept"),       aud, {}, tr("Audio"), false, false});
-            m_buttons.push_back({QStringLiteral("decline"),      dec, {}, tr("Decline"), false, true});
-        } else {
-            QRectF acc(width()/2.0-bw-gap/2, cy, bw, bh);
-            QRectF dec(width()/2.0+gap/2, cy, bw, bh);
-            p.setBrush(th.accent); p.setPen(Qt::NoPen);
-            p.drawRoundedRect(acc, 10, 10);
-            p.setPen(th.controlInk);
-            p.drawText(acc, Qt::AlignCenter, tr("Accept"));
-            p.setBrush(Qt::NoBrush); p.setPen(QPen(th.danger, 1.3));
-            p.drawRoundedRect(dec, 10, 10);
-            p.setPen(th.danger);
-            p.drawText(dec, Qt::AlignCenter, tr("Decline"));
-            m_buttons.push_back({QStringLiteral("accept"), acc, {}, tr("Accept"), false, false});
-            m_buttons.push_back({QStringLiteral("decline"), dec, {}, tr("Decline"), false, true});
-        }
-        // #13: pre-answer self-preview. CallManager starts a standalone
-        // camera→appsink pipeline for incoming VIDEO calls and feeds frames
-        // into the self participant's camera provider. Paint it as the PiP
-        // (same rect the media-phase PiP uses) so the callee can see
-        // themselves before answering.
-        if (auto *self = m_call->selfParticipant();
-            self && self->camera() && !m_pipRect.isNull()) {
-            Tile s; s.p = self; s.rect = m_pipRect;
-            paintTile(p, s, th, false);
-        }
-    } else {
-        // Self-preview PiP shown immediately while calling/connecting, in
-        // the exact corner it keeps once connected (no jump on transition).
-        // Hidden entirely if the camera is off — on the calling screen an
-        // empty "Camera off" box is just noise, so toggling cam off here
-        // dismisses the PiP (the ~30fps tick repaints within a frame).
-        if (m_call->isCameraOn() && !m_pipRect.isNull()
-            && m_call->selfParticipant()) {
-            Tile s; s.p = m_call->selfParticipant(); s.rect = m_pipRect;
-            paintTile(p, s, th, false);
-        }
-        paintStatusPill(p, th);
-        // Top info chips also belong here so the user can read the
-        // negotiated codec / quality / RX as soon as media starts to
-        // arrive — even before the stage flips into the multi-tile
-        // mediaPhase layout. They share the chromeAlpha fade with the
-        // control bar so they auto-hide together.
-        if (m_chromeAlpha > 1e-3) {
-            p.save();
-            p.setOpacity(m_chromeAlpha);
-            paintInfoPills(p, th);
-            paintControlBar(p, th);
-            p.restore();
-        }
+    // Self-preview PiP shown immediately while calling/connecting, in
+    // the exact corner it keeps once connected (no jump on transition).
+    // Hidden entirely if the camera is off — on the calling screen an
+    // empty "Camera off" box is just noise, so toggling cam off here
+    // dismisses the PiP (the ~30fps tick repaints within a frame).
+    if (m_call->isCameraOn() && !m_pipRect.isNull()
+        && m_call->selfParticipant()) {
+        Tile s; s.p = m_call->selfParticipant(); s.rect = m_pipRect;
+        paintTile(p, s, th, false);
+    }
+    paintStatusPill(p, th);
+    // Top info chips also belong here so the user can read the
+    // negotiated codec / quality / RX as soon as media starts to
+    // arrive — even before the stage flips into the multi-tile
+    // mediaPhase layout. They share the chromeAlpha fade with the
+    // control bar so they auto-hide together.
+    if (m_chromeAlpha > 1e-3) {
+        p.save();
+        p.setOpacity(m_chromeAlpha);
+        paintInfoPills(p, th);
+        paintControlBar(p, th);
+        p.restore();
     }
 }
 
 void CallStage::buildButtons()
 {
     m_buttons.clear();
-    if (m_call->state() == CallManager::Incoming) return;
-
     // Only surface controls that mean something *right now*. Before the
     // call connects there is nothing to share into, no telemetry yet, and
     // no roster; the roster is also pointless in a 1:1/P2P call (it'd just
@@ -3003,9 +2945,6 @@ void CallStage::mousePressEvent(QMouseEvent *e)
         }
         else if (id=="full")  emit requestToggleFullscreen();
         else if (id=="end")   m_call->hangUp();
-        else if (id=="accept-video") m_call->acceptCall(true);
-        else if (id=="accept")  m_call->acceptCall(false);
-        else if (id=="decline") m_call->declineCall();
         return;
     }
     if (!m_pipRect.isNull() && m_pipRect.contains(e->position())) {

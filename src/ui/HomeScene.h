@@ -115,7 +115,7 @@ private:
     bool m_head = true;                           // the logo has room
     bool m_named = true;                          // the planets' words have room
     bool m_low = false;                           // the chats stand at the foot, under the line of light
-    QRect m_lowGround;
+    QRect m_ground;                               // see-through, behind the waiting chats and the line over them
     QRectF m_words[PlanetCount];                  // where each planet's two lines stand
     QPointer<QFrame> m_details;
     int m_detailsOf = -1;

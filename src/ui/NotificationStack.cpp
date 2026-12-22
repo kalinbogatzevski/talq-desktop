@@ -96,6 +96,13 @@ void NotificationStack::notify(const QString &title, const QString &message,
     reposition();
 }
 
+void NotificationStack::setBottomInset(int px)
+{
+    if (m_bottomInset == px) return;
+    m_bottomInset = px;
+    reposition();
+}
+
 void NotificationStack::reposition()
 {
     QScreen *screen = QApplication::primaryScreen();
@@ -103,7 +110,7 @@ void NotificationStack::reposition()
     QRect geom = screen->availableGeometry();
 
     // Stack bottom-up: most recent at the bottom.
-    int y = geom.bottom() - kEdgeMargin;
+    int y = geom.bottom() - kEdgeMargin - m_bottomInset;
     for (int i = m_stack.size() - 1; i >= 0; --i) {
         NotificationPopup *p = m_stack[i].popup;
         if (!p) continue;

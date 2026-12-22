@@ -55,6 +55,7 @@ class TopicListPanel;
 class ComposerWidget;
 class LoginWidget;
 class CallWindow;
+class IncomingCallCard;
 class SettingsDialog;
 class StatusPopover;
 class StatusDot;
@@ -84,6 +85,7 @@ public:
     // so an agent who never opens Settings is told nothing at all and simply
     // stops getting call pop-ups.
     class CtiService *ctiService() const { return m_cti; }
+    IncomingCallCard *incomingCallCard() const { return m_ringCard; }
     class ShiftStatusService *shiftStatus() const { return m_shiftStatus; }
 
     explicit MainWindow(
@@ -872,6 +874,9 @@ private:
     // model-reset churn and a redundant fetch on every message you send.
     QTimer m_topicUnreadDebounce;
     CallWindow *m_callWindow = nullptr;
+    IncomingCallCard *m_ringCard = nullptr;   // parentless, as the call window
+    void followRing();                        // the card is up while a call rings
+    void fetchRingPicture(const QString &token);
     SettingsDialog *m_settingsDialog = nullptr;
     QPointer<ImageViewerDialog> m_imageViewer;
     // Shared by the chat's "Copy image" and the viewer's Copy (see ImageClipboard.h).

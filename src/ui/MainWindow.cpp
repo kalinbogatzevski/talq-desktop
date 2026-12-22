@@ -3,6 +3,7 @@
 #include "core/InstanceProfile.h"
 #include "core/Organisation.h"
 #include "CallWindow.h"
+#include "IncomingCallCard.h"
 #include "SettingsDialog.h"
 #include "CodenameBlurb.h"
 #include "CodenameAboutDialog.h"
@@ -420,6 +421,8 @@ MainWindow::~MainWindow()
     // taskbar button); it has no QObject parent to auto-delete it.
     delete m_callWindow;
     m_callWindow = nullptr;
+    delete m_ringCard;   // parentless too
+    m_ringCard = nullptr;
     // m_imageViewer is likewise constructed with a null parent (own top-level
     // window) — same reasoning, same fix.
     delete m_imageViewer;
@@ -3278,6 +3281,12 @@ void MainWindow::buildChatPage()
     // it is deleted in ~MainWindow.
     m_callWindow = new CallWindow(m_callManager, m_api, nullptr);
     m_callWindow->setShiftStatus(m_shiftStatus);
+    // While a call rings only this small card is up; the call window opens on the answer.
+    m_ringCard = new IncomingCallCard;
+    m_ringCard->setTheme(m_themeId);
+    connect(m_callManager, &CallManager::stateChanged, this, &MainWindow::followRing);
+    connect(m_ringCard, &IncomingCallCard::answered, m_callManager, &CallManager::acceptCall);
+    connect(m_ringCard, &IncomingCallCard::declined, m_callManager, &CallManager::declineCall);
 
     // 0.40.15 — "Open background settings…" entry on the in-call
     // BACKGROUND dropdown jumps to Settings → Audio & Video (tab 0,
@@ -5974,6 +5983,42 @@ void MainWindow::restoreFromTray()
     activateWindow();
 }
 
+void MainWindow::followRing()
+{
+    if (m_callManager->state() != CallManager::Incoming) {
+        m_ringCard->hide();
+        return;
+    }
+    if (m_ringCard->isVisible()) return;
+    const QString token = m_callManager->callToken();
+    const bool group = m_conversations->conversationTypeForToken(token) != 1;
+    const QString caller = m_callManager->remotePeerName(), room = m_conversations->displayNameForToken(token);
+    m_ringCard->ring(group && !room.isEmpty() ? room : caller, token, group, caller, m_callManager->callHasVideo());
+    m_callManager->setUserActionReady();
+    fetchRingPicture(token);
+    if (!isActiveWindow()) QApplication::alert(this);
+}
+
+void MainWindow::fetchRingPicture(const QString &token)
+{
+    const QString path = talq::avatarpaths::roomPath(token, QDateTime::currentSecsSinceEpoch());
+    if (path.isEmpty()) return;
+    QNetworkReply *reply = m_api->getAbsoluteUrl(path, 20'000);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, token]() {
+        reply->deleteLater();
+        // Another call may ring by now.
+        if (reply->error() != QNetworkReply::NoError || !m_ringCard->isVisible() || m_callManager->callToken() != token) return;
+        QBuffer buffer;
+        buffer.setData(reply->readAll());
+        buffer.open(QIODevice::ReadOnly);
+        QImageReader reader(&buffer);
+        if (reader.format().startsWith("svg"))
+            reader.setScaledSize(talq::avatarpaths::rasterSizeForVector(reader.size(), 128));
+        const QImage picture = reader.read();
+        if (!picture.isNull()) m_ringCard->setPicture(picture);
+    });
+}
+
 void MainWindow::openConversation(const QString &token)
 {
     // #182: a room opened by code (a notification, a toast, a link) names its own place: a pull
@@ -6175,6 +6220,7 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     m_folderStrip->setTheme(t);
     m_topicPopup->setTheme(t);
     if (m_callWindow) m_callWindow->setTheme(t);
+    if (m_ringCard) m_ringCard->setTheme(t);
     if (m_topicTabBar) m_topicTabBar->setTheme(t);   // bug 10
     if (m_cti) m_cti->setTheme(t);
     applyDarkPalette();

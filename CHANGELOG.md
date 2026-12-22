@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.12.2 "Koleda" — STABLE (2026-12-22)
+
+### Improved
+* **The chats that wait on the home page stand on a dark, see-through panel**, so they can be read whatever picture is
+  behind them.
+* **An incoming call shows as a small card** in the corner of the screen you use, over all other programs, with the
+  caller's picture, Answer (with video or voice only) and Decline. It stays as long as it rings and does not take the
+  keyboard, so what you type cannot answer a call. The large call window opens only when you answer; before, it opened
+  behind the program you worked in, and you only heard the ringing. Your camera no longer goes on before you answer.
+
 ## v1.12.1 "Koleda" — STABLE (2026-12-22)
 
 ### Improved

@@ -10,11 +10,16 @@
 #include <QEvent>
 #include <QKeyEvent>
 #include <QMoveEvent>
+#include <QCursor>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QWindow>
 #include <QTimer>
 #include <QDebug>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 // Clamp an entire rect inside one screen's available work area so no pixel can
 // land in a multi-monitor gap or off an edge. The screen is resolved from the
@@ -86,17 +91,24 @@ void CallWindow::onCallState()
         return;
     }
 
-    if (s == CallManager::Incoming)
-        m_call->setUserActionReady();
-
+    // It rings on the small card in the corner (IncomingCallCard); this window opens when the call is answered.
+    if (s == CallManager::Incoming) return;
     if (!isVisible()) {
-        if (QScreen *sc = QGuiApplication::primaryScreen()) {
+        if (s == CallManager::Ending) return;   // declined on the card
+        QScreen *sc = QGuiApplication::screenAt(QCursor::pos());   // where the card was clicked
+        if (!sc) sc = QGuiApplication::primaryScreen();
+        if (sc) {
             const QRect g = sc->availableGeometry();
             move(g.center() - rect().center());
         }
+        if (isMinimized()) setWindowState(windowState() & ~Qt::WindowMinimized);
         show();
         raise();
         activateWindow();
+#ifdef Q_OS_WIN
+        // The card never has the focus, so Qt does not count TalQ as the program in front.
+        SetForegroundWindow(reinterpret_cast<HWND>(winId()));
+#endif
         // #5 — cross-monitor (DPI) moves don't reliably fire a resizeEvent, so
         // the call tiles never re-lay-out and the stage tile is smashed/stretched
         // until something else triggers a resize. windowHandle() exists now that

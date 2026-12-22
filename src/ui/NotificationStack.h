@@ -29,6 +29,9 @@ public:
     // active theme. Called on construction and on a live theme switch.
     void setTheme(PainterTheme::Theme theme);
 
+    // Leaves this much free at the bottom (the card of an incoming call stands there).
+    void setBottomInset(int px);
+
 signals:
     void clicked(const QString &token);
 
@@ -36,6 +39,7 @@ private:
     void reposition();
     void dropOldest();
 
+    int m_bottomInset = 0;
     PainterTheme::Theme m_theme = PainterTheme::Theme::Vivid;
 
     struct Entry {

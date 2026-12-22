@@ -823,12 +823,6 @@ private:
     // decode latency probes land; TALQ_DISABLE_LOAD_CONTROLLER is the kill-switch.
     talq::MediaLoadController m_loadController;
     talq::FpsRampPolicy m_fpsRamp;   // 0.61.0 weak-tier solo slow-start fps ramp
-    // Guards the INCOMING-CALL SELF-PREVIEW pipeline (m_previewPipeline), not
-    // a screen share — ScreenSharePipeline::m_previewHandoff is that one.
-    // Renamed in 0.63.x: the old name m_sharePreviewHandoff read as though the
-    // share path was already gated, which is part of how 0.62.1 shipped with
-    // both screen paths ungated.
-    talq::FrameHandoffGate m_selfPreviewHandoff;
     // Main-thread only (SetThreadExecutionState is thread-scoped).
     talq::PowerStateInhibitor m_powerInhibit;
     QTimer m_loadTimer;
@@ -926,17 +920,6 @@ private:
     QByteArray m_ringtoneData;  // backing buffer for the selected ring (SND_ASYNC reads from it)
     bool m_doNotDisturb = false;  // own status is DND -> incoming ring stays silent
 
-    // #13: pre-answer self-preview pipeline. Standalone camera→appsink
-    // pipeline that runs while an incoming VIDEO call rings, so the callee
-    // sees themselves before answering. STRICTLY teardown-synchronous on
-    // accept/decline (camera must be released before PublishPipeline
-    // grabs it — otherwise Windows MF device contention breaks the call).
-    GstElement *m_previewPipeline = nullptr;
-    GstElement *m_previewAppsink  = nullptr;
-    VideoFrameProvider *m_previewProvider = nullptr;
-    void startIncomingCameraPreview();
-    void stopIncomingCameraPreview();
-    static GstFlowReturn onPreviewSample(GstAppSink *sink, gpointer userData);
     // Set by MainWindow at construction; used to look up the current call's
     // room type (1 = one-to-one) via isOneToOneCall().
     ConversationListModel *m_conversations = nullptr;

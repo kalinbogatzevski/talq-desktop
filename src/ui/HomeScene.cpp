@@ -216,7 +216,7 @@ void HomeScene::arrange()
     const bool above = at(kSpots[0].x - kSpots[0].r * 2, 0).x() < margin + 230;
     m_head = m_named = true;
     if (above) {
-        const auto wordsEnd = [&]() { return y + (logo ? logo + logoGap : 0) + qRound(big * 1.35) + 6 + 24 + 16 + 32; };
+        const auto wordsEnd = [&]() { return y + (logo ? logo + logoGap : 0) + qRound(big * 1.35) + 14 + 24 + 10 + 32 + 14; };
         const auto drop = [&]() {
             return qMax(0.0, wordsEnd() - at(0, kSpots[Video].y - kSpots[Video].r).y() + (m_named ? 46 : 8));
         };
@@ -239,12 +239,12 @@ void HomeScene::arrange()
     int wide = w < 620 ? int(w) - 2 * margin : qMax(column, int(w * 0.6) - margin);
     if (y + big * 1.35 > at(0, 190).y()) wide = qMin(wide, int(at(kSpots[Server].x - kSpots[Server].r * 2.2, 0).x()) - margin);
     m_greetingRect = QRect(margin, y, qMax(wide, 140), qRound(big * 1.35));
-    y = m_greetingRect.bottom() + 6;
+    y = m_greetingRect.bottom() + (m_waiting.isEmpty() ? 6 : 14);   // the chats' ground begins between the two
 
     // As many chats as fit between the words and the line of light (or the planets), six at the most.
     constexpr int kRow = 60, kMost = 6;
     const int waiting = int(m_waiting.size());
-    int left = margin, rowsWidth = column, top = y + 24 + 16;
+    int left = margin, rowsWidth = column, top = y + 24 + 10;
     double bottom = qMin(h - foot - 12.0, above ? planetsTop : lineBottom(margin + column) - 14);
     int fits = qMax(0, int((bottom - top) / kRow));
     m_low = false;
@@ -266,10 +266,9 @@ void HomeScene::arrange()
         if (more && m_rows > 1) --m_rows;      // the last place says how many more
         top = int(bottom) - m_rows * kRow - (more ? 36 : 0);
         m_leadRect = QRect(margin, top - 30, rowsWidth, 24);
-        m_lowGround = QRect(margin - 14, top - 38, rowsWidth + 28, int(bottom) - top + 44);
     } else {
         if (m_rows < waiting && m_rows > 0 && bottom - top - m_rows * kRow < 36) --m_rows;   // room for "and 3 more"
-        m_leadRect = QRect(margin, y, m_greetingRect.width(), 24);
+        m_leadRect = QRect(margin, y, waiting ? rowsWidth : m_greetingRect.width(), 24);
     }
     y = top;
     while (m_rowButtons.size() < m_rows) {
@@ -303,6 +302,9 @@ void HomeScene::arrange()
         m_more->setText(m_rows == 0 ? QObject::tr("Show them") : QObject::tr("and %1 more").arg(rest));
         m_more->setGeometry(margin - 10, y + m_rows * kRow, QFontMetrics(sized(14, QFont::DemiBold)).horizontalAdvance(m_more->text()) + 22, 32);
     }
+
+    const int end = rest > 0 ? m_more->geometry().bottom() : y + m_rows * kRow - 4;
+    m_ground = QRect(QPoint(margin - 14, m_leadRect.top() - 8), QPoint(margin + rowsWidth + 13, end + 7));
 
     // Each planet's button: the planet and its two lines of words. They start under it and run to the right, where
     // the line of light never is; those of the notifications stand above theirs, or they would meet the next ones.
@@ -563,10 +565,10 @@ void HomeScene::paintEvent(QPaintEvent *)
     p.setPen(kInk);
     p.drawText(m_greetingRect, Qt::AlignLeft | Qt::AlignVCenter,
                p.fontMetrics().elidedText(greeting(), Qt::ElideRight, m_greetingRect.width()));
-    if (m_low && !m_waiting.isEmpty()) {   // quiet ground: the line of light and the evening sky are behind them
+    if (!m_waiting.isEmpty()) {   // the chats' own ground: their words read on any picture, a white one too (4.5:1)
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(8, 22, 34, 178));
-        p.drawRoundedRect(m_lowGround, 14, 14);
+        p.setBrush(QColor(8, 22, 34, 190));
+        p.drawRoundedRect(m_ground, 14, 14);
     }
     p.setFont(sized(15));
     p.setPen(kInkSoft);

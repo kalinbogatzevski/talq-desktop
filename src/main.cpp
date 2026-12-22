@@ -272,6 +272,7 @@ private:
 #include "core/CtiService.h"
 #include "ui/NotificationPopup.h"
 #include "ui/NotificationStack.h"
+#include "ui/IncomingCallCard.h"
 #include "painter/ChatPainter.h"
 #include "painter/SidebarPainter.h"
 #include "painter/PainterTheme.h"
@@ -1172,6 +1173,7 @@ int main(int argc, char *argv[])
     NotificationStack notifStack;
     QObject::connect(&notifications, &NotificationManager::desktopPopupRequested,
                      &notifStack, &NotificationStack::notify);
+    QObject::connect(window.incomingCallCard(), &IncomingCallCard::shown, &notifStack, &NotificationStack::setBottomInset);
 
     // Surface CTI (phone screen-pop) problems as an ordinary toast. The
     // service also emits these to the Settings dialog, but that is constructed
