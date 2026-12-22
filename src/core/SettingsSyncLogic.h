@@ -9,7 +9,7 @@
 //
 // WHAT IS SYNCED. Ten settings ("The keys"): theme, chat_background, list_sort, list_filter,
 // message_sound, ringtone, count_muted, (since #225) call_background, the call background in
-// calls, and (since 1.11.1) chat_list and topic_view. One hidden file in the user's OWN Nextcloud Files,
+// calls, (since 1.11.1) chat_list and topic_view, and (since 1.14.0) the added sticker sets, one key each. One hidden file in the user's OWN Nextcloud Files,
 // /.talq-settings.json, next to the folders file and independent of it.
 //
 // THE MODEL. Each key is a scalar with its value, the wall-clock time of the change ("t", ms since
@@ -47,6 +47,7 @@
 
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <utility>
 
@@ -143,10 +144,49 @@ inline const QStringList &knownKeys()
     return keys;
 }
 
-inline bool isKnownKey(const QString &key) { return knownKeys().contains(key); }
+// Added sticker sets (since 1.14.0): one boolean key per set of the public collection, "stickers_<id>", true = added,
+// false = removed again. One key each, so two devices that add different sets keep both. A set's id has '-' where the key
+// has '_' (an id never has '_'). An older app carries them like any unknown key.
+inline const QString kStickerKeyPrefix = QStringLiteral("stickers_");
+// Stands in a list of owned keys for all of them; never a key itself.
+inline const QString kEveryStickerKey = QStringLiteral("stickers_*");
+// No more than these in the file, so they can never fill it (kMaxSettingsKeys) and stop the sync.
+inline constexpr int kMaxStickerKeys = 40;
 
-// count_muted is the one boolean key; the others are token strings.
-inline bool isBoolKey(const QString &key) { return key == QLatin1String("count_muted"); }
+inline bool isStickerKey(const QString &key)
+{
+    if (!key.startsWith(kStickerKeyPrefix))
+        return false;
+    const QString id = key.mid(kStickerKeyPrefix.size());
+    if (id.size() < 2 || id.size() > 16 || id.startsWith(QLatin1Char('_')) || id.endsWith(QLatin1Char('_')))
+        return false;
+    for (const QChar c : id)
+        if (!((c >= QLatin1Char('a') && c <= QLatin1Char('z')) || (c >= QLatin1Char('0') && c <= QLatin1Char('9')) || c == QLatin1Char('_')))
+            return false;
+    return true;
+}
+inline QString stickerKey(const QString &setId) { return kStickerKeyPrefix + QString(setId).replace(QLatin1Char('-'), QLatin1Char('_')); }
+inline QString stickerSetOf(const QString &key) { return key.mid(kStickerKeyPrefix.size()).replace(QLatin1Char('_'), QLatin1Char('-')); }
+
+inline bool isKnownKey(const QString &key) { return knownKeys().contains(key) || isStickerKey(key); }
+
+// count_muted and the sticker sets are booleans; the others are token strings.
+inline bool isBoolKey(const QString &key) { return key == QLatin1String("count_muted") || isStickerKey(key); }
+
+// The owned keys, with kEveryStickerKey replaced by the sticker keys found in `among`, in name order.
+inline QStringList ownedAmong(const QStringList &owned, std::initializer_list<QStringList> among)
+{
+    if (!owned.contains(kEveryStickerKey))
+        return owned;
+    QStringList out = owned, sets;
+    out.removeAll(kEveryStickerKey);
+    for (const QStringList &keys : among)
+        for (const QString &k : keys)
+            if (isStickerKey(k) && !sets.contains(k))
+                sets << k;
+    sets.sort();
+    return out + sets;
+}
 
 // The wire vocabulary of a known token key (empty for count_muted and unknown keys). Desktop's
 // stored ids where desktop has the value; "system" and "custom" are values only a phone has.
@@ -189,7 +229,7 @@ inline QStringList vocabulary(const QString &key)
 
 // The keys this app has a setting for (it never writes a key it has none for, S6). Desktop owns
 // all of them.
-inline QStringList desktopOwnedKeys() { return knownKeys(); }
+inline QStringList desktopOwnedKeys() { return knownKeys() + QStringList(kEveryStickerKey); }
 
 // Whether desktop can show a value of one of its keys: everything in the key's vocabulary but
 // theme "system" (a phone's "Follow phone"), ringtone "system" (no system ringtone here) and
@@ -352,7 +392,7 @@ inline std::optional<qint64> wholeNumber(const QJsonValue &v, qint64 lo, qint64 
 }
 
 // Rule 12: the value of a key. A known key's value must be of its type (a token, or a boolean for
-// count_muted); an unknown key's may be a token, a boolean or a whole number within 2^53 - 1.
+// count_muted and the sticker sets); an unknown key's may be a token, a boolean or a whole number within 2^53 - 1.
 inline std::optional<SettingValue> readValue(const QString &key, const QJsonValue &v)
 {
     if (isKnownKey(key)) {
@@ -703,7 +743,7 @@ inline EntryMap localClaims(const std::optional<SidecarMap> &sidecar, const QStr
                             const QString &deviceId, qint64 nowMs)
 {
     EntryMap claims;
-    for (const QString &k : owned) {
+    for (const QString &k : ownedAmong(owned, {local.keys()})) {
         const auto cit = local.constFind(k);
         if (cit == local.constEnd())
             continue;
@@ -740,10 +780,15 @@ struct MergeOutcome {
 // is true when there is no sidecar; the claims come from localClaims. Keys this app does not own
 // (unknown keys) go out exactly as read.
 inline MergeOutcome mergeSettings(const std::optional<EntryMap> &remote, bool firstContact,
-                                  const QStringList &owned, const LocalMap &local, const EntryMap &claims,
+                                  const QStringList &ownedKeys, const LocalMap &local, const EntryMap &claims,
                                   const CanShow &canShow)
 {
     MergeOutcome out;
+    const QStringList owned = ownedAmong(ownedKeys, {remote ? remote->keys() : QStringList(), claims.keys()});
+    int stickerKeys = 0;   // in the file already; a new one only while there is room
+    if (remote)
+        for (auto it = remote->constBegin(); it != remote->constEnd(); ++it)
+            stickerKeys += isStickerKey(it.key());
     const QSet<QString> ownedSet(owned.cbegin(), owned.cend());
     if (remote) {
         for (auto it = remote->constBegin(); it != remote->constEnd(); ++it) {
@@ -786,6 +831,8 @@ inline MergeOutcome mergeSettings(const std::optional<EntryMap> &remote, bool fi
         } else {
             remoteWins = true;            // newer, or the same write: the remote one is taken
         }
+        if (claimWins && !r && isStickerKey(k) && ++stickerKeys > kMaxStickerKeys)
+            claimWins = false;
 
         if (remoteWins) {
             out.output.insert(k, *r);
@@ -864,7 +911,7 @@ inline SidecarMap sidecarToRecord(const std::optional<SidecarMap> &storedNow,
                                   const LocalMap &storedValues)
 {
     SidecarMap out = storedNow ? *storedNow : SidecarMap();
-    for (const QString &k : owned) {
+    for (const QString &k : ownedAmong(owned, {merged.keys(), sidecarAtSnapshot ? sidecarAtSnapshot->keys() : QStringList()})) {
         std::optional<SidecarEntry> mine;   // this cycle's record of k; none: no entry
         const auto mit = merged.constFind(k);
         if (mit != merged.constEnd())
@@ -898,7 +945,7 @@ inline bool pushPending(const std::optional<SidecarMap> &sidecar, const QStringL
 {
     if (!sidecar)
         return true;
-    for (const QString &k : owned) {
+    for (const QString &k : ownedAmong(owned, {local.keys()})) {
         const auto lit = local.constFind(k);
         if (lit == local.constEnd())
             continue;

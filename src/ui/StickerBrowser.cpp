@@ -302,7 +302,9 @@ void StickerBrowser::rebuildStickers()
         m_title->setText(name);
         m_by->setText(author.isEmpty() ? tr("%1 stickers").arg(count) : tr("%1 stickers by %2").arg(count).arg(author));
         if (open) {
-            const bool added = store.isAdded(m_current), coming = store.isComing(m_current);
+            const bool coming = store.isComing(m_current) && store.isBringing(m_current);
+            // Added, but its pictures could not be fetched: "Add" tries again.
+            const bool added = store.isAdded(m_current) && (coming || !store.isComing(m_current));
             m_action->setText(coming ? tr("Adding…") : added ? tr("Remove") : tr("Add"));
             m_action->setProperty("variant", added ? "default" : "primary");
             m_action->setEnabled(!coming);

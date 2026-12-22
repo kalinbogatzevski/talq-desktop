@@ -65,6 +65,8 @@ public:
     std::function<void(int planet)> onPlanetAction;
     std::function<void()> onAbout;                // the release line
     std::function<void()> onWhatsNew;
+    std::function<void()> onFeedback;
+    std::function<void()> onStar;
     std::function<void()> onShown;                // on screen again (also with its window): bring it up to date
     std::function<void(const QString &token)> onPictureNeeded;
 
@@ -109,7 +111,8 @@ private:
     QSet<QString> m_asked;
 
     QVector<SceneButton *> m_planetButtons, m_rowButtons;
-    SceneButton *m_more = nullptr, *m_releaseButton = nullptr, *m_newsButton = nullptr;
+    SceneButton *m_more = nullptr, *m_releaseButton = nullptr, *m_newsButton = nullptr,
+                *m_feedbackButton = nullptr, *m_starButton = nullptr;
     QRect m_greetingRect, m_leadRect, m_logoRect, m_sentenceRect;
     int m_rows = 0;
     bool m_head = true;                           // the logo has room

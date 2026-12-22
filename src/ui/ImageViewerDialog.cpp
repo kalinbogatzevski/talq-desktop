@@ -121,22 +121,6 @@ ImageViewerDialog::ImageViewerDialog(ApiClient *api, ImageClipboard *clipboard, 
     ).arg(ink, rgba(th.textPrimary, 0.08)));
     titleRowLayout->addWidget(m_menuBtn);
 
-    // A close button of its own. The native title bar has one, but only while the frame is on
-    // screen; a viewer is dismissed from its own corner. "×" (U+00D7) is in every font.
-    m_closeBtn = new QPushButton(QStringLiteral("×"), titleRow);
-    m_closeBtn->setObjectName(QStringLiteral("viewerCloseButton"));
-    m_closeBtn->setFlat(true);
-    m_closeBtn->setFixedSize(28, 24);
-    m_closeBtn->setCursor(Qt::PointingHandCursor);
-    m_closeBtn->setToolTip(tr("Close (Esc)"));
-    m_closeBtn->setAccessibleName(tr("Close"));
-    m_closeBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: transparent; color: %1; font-size: 20px; border: none; }"
-        "QPushButton:hover { background: %2; border-radius: 4px; }"
-    ).arg(ink, rgba(th.textPrimary, 0.08)));
-    connect(m_closeBtn, &QPushButton::clicked, this, &QWidget::close);
-    titleRowLayout->addWidget(m_closeBtn);
-
     root->addWidget(titleRow);
 
     m_scene = new QGraphicsScene(this);

@@ -224,6 +224,8 @@ void Store::refreshFromServer()
 {
     if (!m_fetch) return;
     m_signedIn = true;
+    for (const QString &id : std::as_const(m_added))
+        if (isComing(id) && !m_bringing.contains(id)) { askCollection(); break; }
     const quint64 gen = m_gen;     // only a sign-out makes what is on its way worthless
     m_asked.start();
     m_fetch(QStringLiteral("/talq/stickers/index.json"), [this, gen](const QByteArray &body) {
@@ -306,6 +308,7 @@ void Store::askCollection()
         }
         m_offers = offers;
         m_collection = Collection::Here;
+        bringAdded();
         emit offersChanged();
     });
 }
@@ -318,27 +321,54 @@ void Store::bring(const QString &id)
     if (rev < 0 || m_bringing.contains(id)) return;
     m_bringing.insert(id);
     fetchSet(kPublicSets, dirFor("public"), id, rev, [this, id]() {
-        m_bringing.remove(id);
-        removeSet(id);
+        m_bringing.remove(id);   // an added one stays added: it is looked for again (bringAdded)
         emit offersChanged();
     });
     emit offersChanged();
 }
 
+// Added sets that are not here yet: added on another device, or the network was away.
+void Store::bringAdded()
+{
+    for (const QString &id : std::as_const(m_added))
+        if (isComing(id)) bring(id);
+}
+
+// What was removed is remembered too, so that settings sync can tell "removed" from "never added".
+void Store::keepAdded(const QString &id, bool added)
+{
+    QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
+    m_added = s.value(QStringLiteral("Stickers/added")).toStringList();
+    QStringList removed = s.value(QStringLiteral("Stickers/removed")).toStringList();
+    m_added.removeAll(id);
+    removed.removeAll(id);
+    (added ? m_added : removed) << id;
+    while (removed.size() > kMaxOffers) removed.removeFirst();
+    s.setValue(QStringLiteral("Stickers/added"), m_added);
+    s.setValue(QStringLiteral("Stickers/removed"), removed);
+}
+
 void Store::addSet(const QString &id)
 {
-    if (m_added.contains(id) || !validId(id, 16)) return;
-    m_added << id;
-    QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ")).setValue(QStringLiteral("Stickers/added"), m_added);
-    if (isComing(id)) bring(id);
-    emit changed();
+    if (!validId(id, 16) || id.size() < 2) return;
+    if (!m_added.contains(id)) {
+        keepAdded(id, true);
+        emit addedChanged(id);
+        emit changed();
+    }
+    if (!isComing(id)) return;
+    bool offered = false;
+    for (const Offer &f : std::as_const(m_offers)) offered |= f.id == id;
+    if (offered) bring(id);
+    else askCollection();          // it brings the added ones
 }
 
 void Store::removeSet(const QString &id)
 {
     // Its pictures stay: messages show them.
-    if (!m_added.removeOne(id)) return;
-    QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ")).setValue(QStringLiteral("Stickers/added"), m_added);
+    if (!validId(id, 16) || id.size() < 2) return;
+    keepAdded(id, false);
+    emit addedChanged(id);
     emit changed();
 }
 

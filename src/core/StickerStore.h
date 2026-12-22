@@ -75,7 +75,7 @@ public:
     // Fetches an offered set so that all of it can be looked at; it is not added by that.
     void bring(const QString &id);
     bool isBringing(const QString &id) const { return m_bringing.contains(id); }
-    void addSet(const QString &id);
+    void addSet(const QString &id);             // stored first; its pictures come when they can
     void removeSet(const QString &id);
     void refreshIfDue();                        // the picker opens: new sets need no restart
     void forgetServerSets();                    // signed out
@@ -84,6 +84,7 @@ public:
     static bool parseSet(const QByteArray &json, Set *out);
 
 signals:
+    void addedChanged(const QString &id);       // a set was added or removed: settings sync
     void changed();
     void offersChanged();
 
@@ -102,6 +103,8 @@ private:
     QVector<Offer> m_offers;
     QHash<QString, QByteArray> m_offerPictures; // "<set>/<sticker>" of sets that are not here
     QSet<QString> m_bringing;
+    void keepAdded(const QString &id, bool added);
+    void bringAdded();
     QStringList m_added;                        // public sets the person added
     bool m_signedIn = false;
     QElapsedTimer m_asked;                      // when the server was last asked for its sets

@@ -1763,7 +1763,7 @@ void SettingsDialog::buildSync()
     m_settingsSync->setAccessibleName(tr("Keep my settings in sync"));
     connect(m_settingsSync, &QCheckBox::toggled, this, &SettingsDialog::settingsSyncToggled);
     Row *settings = sync->add(tr("Keep my settings in sync"),
-        tr("Theme, chat background, chat list, topics, sounds and call background, the same on all your devices."),
+        tr("Theme, chat background, chat list, topics, sounds, call background and the stickers you added, the same on all your devices."),
         m_settingsSync, tr("synchronise"));
 
     m_settingsSyncStatus = new QLabel;

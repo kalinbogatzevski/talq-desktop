@@ -116,7 +116,7 @@ eventually you rebuild the part that's between you and the work.
   of their own, and an **Unread** button (Ctrl+Shift+U) shows only what is
   waiting.
 - **Settings that follow you** — turn on Sync and your theme, chat background,
-  list order and sounds follow you between TalQ for desktop and TalQ for
+  list order, sounds and added stickers follow you between TalQ for desktop and TalQ for
   Android, kept in one small hidden file in your own Nextcloud Files.
 - **Built to idle** — QPainter-on-QWidget rendering, no web engine; near-
   zero CPU at rest.

@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.14.0 "Koleda" — STABLE (2026-12-22)
+
+### New
+* **Stickers.** A button beside the emoji opens them: a Christmas set and four TalQ characters (fox, robot, planet and
+  little house), 80 in all. A click sends one, and it stands in the chat large and without a bubble. Reply, reactions and
+  forwarding work as for any message, and people without stickers see an emoji.
+* **All stickers in one window.** The + opens it: your sets, those of your server and the public ones, with every sticker of a
+  set to see before you add it, and a search over all of them. The first public one: LOOP, with 26 stickers by
+  loopcablesystem.com. "Make your own stickers" opens the guide.
+* **See a sticker large**: rest the mouse on it before you send it, or click it in a chat.
+* **The sticker sets you add follow you** to your other devices, with "Keep my settings in sync" on (TalQ for Android 0.28.3 or
+  newer).
+* **Sets for your organisation.** An administrator can offer sets at `/talq/stickers/` on the server; everybody who signs in
+  there gets them, new ones without a restart.
+* The home page has two new links: give TalQ a star, and tell us what you think.
+
+### Improved
+* A set you added stays added when its pictures cannot be fetched at once; TalQ tries again later.
+* The picture window has one close button instead of two.
+
 ## v1.13.2 "Koleda" — BETA (2026-12-22)
 
 ### New

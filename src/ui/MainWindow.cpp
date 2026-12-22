@@ -621,6 +621,8 @@ MainWindow::MainWindow(
     m_settingsSync = new SettingsSyncController(m_api, this);
     m_settingsSync->setApplier([this](const talq::settingssync::LocalMap &values) { applySyncedSettings(values); });
     connect(m_settingsSync, &SettingsSyncController::stateChanged, this, &MainWindow::pushSettingsSyncUi);
+    connect(&talq::stickers::Store::instance(), &talq::stickers::Store::addedChanged, this,
+            [this](const QString &id) { noteSettingsChange(talq::settingssync::stickerKey(id).toLatin1().constData()); });
     connect(m_settingsSync, &SettingsSyncController::enableFinished, this,
             [this](bool ok, const QString &reasonText) {
         if (!ok && !m_folderSyncStopped) {
@@ -1772,6 +1774,8 @@ void MainWindow::buildChatPage()
         QFile f(QStringLiteral(":/docs/CHANGELOG.md"));
         showReleaseNotes(f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : tr("Release notes unavailable."));
     };
+    m_home->onFeedback = []() { QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kalinbogatzevski/talq-desktop/issues/new"))); };
+    m_home->onStar = []() { QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/kalinbogatzevski/talq-desktop"))); };
     m_home->onPlanetAction = [this](int planet) {
         if (planet == talq::HomeScene::Server) m_conversations->refresh();   // asks the server at once
         else if (planet == talq::HomeScene::Notifications) {
@@ -8491,6 +8495,10 @@ void MainWindow::applySyncedSettings(const talq::settingssync::LocalMap &values)
             m_settings.setValue(QStringLiteral("Notifications/countMuted"), v.flag);
             if (m_notifications)
                 m_notifications->setCountMutedChats(v.flag);
+        } else if (ss::isStickerKey(key)) {
+            auto &store = talq::stickers::Store::instance();
+            if (v.flag) store.addSet(ss::stickerSetOf(key));
+            else store.removeSet(ss::stickerSetOf(key));
         }
     }
     // An open Settings dialog shows the new values (its controls are re-read with signals blocked).

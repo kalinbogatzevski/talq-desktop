@@ -102,7 +102,6 @@ private:
     QGraphicsPixmapItem *m_item = nullptr;
     QLabel *m_titleBar;
     QPushButton *m_menuBtn = nullptr;
-    QPushButton *m_closeBtn = nullptr;
     QImage m_currentImage;
     QString m_currentFileName;   // source of truth for the filename; title bar may show a toast suffix
     QString m_currentMime;

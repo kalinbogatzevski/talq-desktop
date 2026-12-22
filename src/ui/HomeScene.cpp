@@ -150,7 +150,26 @@ HomeScene::HomeScene(QWidget *parent) : QWidget(parent), m_painting(QStringLiter
     };
     link(m_releaseButton);
     link(m_newsButton);
+    link(m_feedbackButton);
+    link(m_starButton);
     m_newsButton->setText(QObject::tr("What's new"));
+    m_feedbackButton->setText(QObject::tr("Tell us what you think"));
+    m_starButton->setText(QObject::tr("Like TalQ? Give it a star"));
+    m_starButton->look = [this](QPainter &p, const QRect &r, bool over) {
+        QPolygonF star;
+        for (int i = 0; i < 10; ++i) {
+            const double turn = -M_PI / 2 + i * M_PI / 5, arm = i % 2 ? 3.1 : 7.2;
+            star << QPointF(r.left() + 18 + arm * qCos(turn), r.center().y() + 0.5 + arm * qSin(turn));
+        }
+        p.setPen(QPen(kLight, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(over ? QBrush(kLight) : QBrush(Qt::NoBrush));
+        p.drawPolygon(star);
+        p.setFont(sized(13));
+        p.setPen(over ? kInk : kLight);
+        p.drawText(r.adjusted(31, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, m_starButton->text());
+    };
+    connect(m_feedbackButton, &QPushButton::clicked, this, [this]() { if (onFeedback) onFeedback(); });
+    connect(m_starButton, &QPushButton::clicked, this, [this]() { if (onStar) onStar(); });
     connect(m_releaseButton, &QPushButton::clicked, this, [this]() { if (onAbout) onAbout(); });
     connect(m_newsButton, &QPushButton::clicked, this, [this]() { if (onWhatsNew) onWhatsNew(); });
 
@@ -285,6 +304,8 @@ void HomeScene::arrange()
         for (auto *r : std::as_const(m_rowButtons)) next(r);
         next(m_more);
         for (auto *p : std::as_const(m_planetButtons)) next(p);
+        next(m_starButton);
+        next(m_feedbackButton);
         next(m_releaseButton);
         next(m_newsButton);
     }
@@ -341,6 +362,14 @@ void HomeScene::arrange()
     m_releaseButton->setVisible(rx > m_sentenceRect.right() + 8);
     m_releaseButton->setGeometry(rx, fy, relW, 30);
     m_newsButton->setVisible(m_newsButton->x() > m_sentenceRect.right() + 8);
+    // The two that ask something of the reader: only where there is room beside those.
+    const auto ask = [&](SceneButton *b, int w) {
+        rx -= w + 4;
+        b->setVisible(rx > m_sentenceRect.right() + 8);
+        b->setGeometry(rx, fy, w, 30);
+    };
+    ask(m_feedbackButton, fm.horizontalAdvance(m_feedbackButton->text()) + 20);
+    ask(m_starButton, fm.horizontalAdvance(m_starButton->text()) + 41);
     placeDetails();
     tell();
 }

@@ -52,13 +52,14 @@ your messages, calls, contacts, account details, or usage statistics.
   `.talq-folders.json` in your Files (show hidden files first).
 
 - **Settings sync (off by default).** With **Settings → Keep my settings in
-  sync** on, TalQ keeps seven of your settings in one small hidden file,
+  sync** on, TalQ keeps some of your settings in one small hidden file,
   `.talq-settings.json`, at the top of **your own Nextcloud Files**, next to the
   folders file, over the connection and sign-in it already uses, so that your
   other computers and phones with the same switch on can use them. The file
-  holds only those seven: your theme, chat background, conversation list order,
-  conversation list filter, message sound, call ringtone and "Count muted chats
-  and topics", each with the time it was last changed and a random id that TalQ
+  holds only these: your theme, chat background, conversation list order and
+  filter, how the chat list and topics are shown, message sound, call ringtone,
+  "Count muted chats and topics", call background, and the public sticker sets
+  you added or removed (their short names), each with the time it was last changed and a random id that TalQ
   made for this computer, used only to tell its changes from other devices' in
   that one file. The id is not made from anything about your computer, your
   account or you, and it is made new whenever sync is turned on again, you sign

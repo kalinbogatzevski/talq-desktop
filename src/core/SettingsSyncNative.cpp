@@ -111,6 +111,14 @@ std::optional<SettingValue> readNativeKey(QSettings &s, const QString &key)
             return std::nullopt;
         return SettingValue::ofBool(s.value(path).toBool());
     }
+    if (isStickerKey(key)) {
+        // Neither added nor removed here: unset, no claim (S8).
+        const QString set = stickerSetOf(key);
+        if (s.value(QStringLiteral("Stickers/added")).toStringList().contains(set))
+            return SettingValue::ofBool(true);
+        if (s.value(QStringLiteral("Stickers/removed")).toStringList().contains(set))
+            return SettingValue::ofBool(false);
+    }
     return std::nullopt;
 }
 
@@ -121,6 +129,12 @@ LocalMap readNative(QSettings &s)
         if (const std::optional<SettingValue> v = readNativeKey(s, key))
             out.insert(key, *v);
     }
+    for (const QString &set : s.value(QStringLiteral("Stickers/removed")).toStringList())
+        if (isStickerKey(stickerKey(set)))
+            out.insert(stickerKey(set), SettingValue::ofBool(false));
+    for (const QString &set : s.value(QStringLiteral("Stickers/added")).toStringList())
+        if (isStickerKey(stickerKey(set)))
+            out.insert(stickerKey(set), SettingValue::ofBool(true));
     return out;
 }
 
