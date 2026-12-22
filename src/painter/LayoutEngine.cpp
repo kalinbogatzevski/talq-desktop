@@ -38,6 +38,12 @@ static void readModelRow(MessageLayout &ml, QAbstractListModel *model, int model
     ml.replyToAuthor = model->data(idx, MessageListModel::ReplyToAuthorRole).toString();
     ml.replyToId     = model->data(idx, MessageListModel::ReplyToIdRole).toInt();
     ml.replyToText  = model->data(idx, MessageListModel::ReplyToTextRole).toString();
+    if (const QString ref = model->data(idx, MessageListModel::ReplyToReferenceRole).toString();
+        !ml.replyToText.isEmpty() && ref.startsWith(QLatin1String("talq-st/"))) {
+        auto &store = talq::stickers::Store::instance();
+        ml.replyToSticker = store.keyForMessage(ref, ml.replyToText);
+        if (const auto *s = store.find(ml.replyToSticker)) ml.replyToText = s->name;
+    }
     ml.reactions    = model->data(idx, MessageListModel::ReactionsRole).toString();
     ml.reactionsSelf = model->data(idx, MessageListModel::ReactionsSelfRole).toStringList();
     ml.pollId       = model->data(idx, MessageListModel::PollIdRole).toInt();
@@ -64,6 +70,13 @@ static void readModelRow(MessageLayout &ml, QAbstractListModel *model, int model
         if (ref.startsWith(QLatin1String("talq-st/")))
             ml.sticker = talq::stickers::Store::instance().keyForMessage(ref, QString(ml.bodyHtml).remove(s_htmlTagRe));
     }
+}
+
+// The width a reply quote would like: author and text on one measure, and a quoted sticker's picture before them.
+static qreal wantedQuoteWidth(const MessageLayout &ml, const QFontMetrics &fm)
+{
+    return fm.horizontalAdvance(ml.replyToAuthor + ": " + ml.replyToText) + 20
+        + (ml.replyToSticker.isEmpty() ? 0 : fm.height() * 2 + 12);
 }
 
 // Where the emoji clusters of the body are (read-only; no document mutation).
@@ -262,7 +275,7 @@ MessageLayout LayoutEngine::computeLayout(
         qreal w = side;
         if (!ml.replyToText.isEmpty()) {
             const int quoteH = fmTime.height() * 2 + 12;
-            const qreal quoteW = fmTime.horizontalAdvance(ml.replyToAuthor + ": " + ml.replyToText) + 20;
+            const qreal quoteW = wantedQuoteWidth(ml, fmTime);
             w = qBound(side, quoteW, qMax(side, maxContentW));
             ml.quoteRect = QRectF(bubbleLeft, y, w, quoteH);
             y += quoteH + 4;
@@ -360,7 +373,7 @@ MessageLayout LayoutEngine::computeLayout(
     // ── Determine content width (shrink-to-fit) ──
     qreal neededW = qMax(bodyIdealW, timeW);
     if (!ml.replyToText.isEmpty()) {
-        qreal quoteTextW = fmTime.horizontalAdvance(ml.replyToAuthor + ": " + ml.replyToText) + 20;
+        qreal quoteTextW = wantedQuoteWidth(ml, fmTime);
         neededW = qMax(neededW, qMin(quoteTextW, maxContentW));
     }
     if (ml.hasFile) {

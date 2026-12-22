@@ -24,6 +24,8 @@ namespace {
 
 const QString kPublicSets = QStringLiteral("https://raw.githubusercontent.com/kalinbogatzevski/talq-stickers/main/");
 constexpr int kMaxLooks = 20;   // sets asked for in one run: a message can name any
+constexpr int kLookAgainMs = 5 * 60'000;
+constexpr int kMaxOffers = 60;  // of the public collection's list
 constexpr int kMaxSets = 12, kMaxStickers = 60, kMaxPicture = 200 * 1024, kMaxSide = 1024, kRecent = 16;
 
 bool validId(const QString &s, int max)
@@ -69,7 +71,11 @@ Store &Store::instance()
     return s;
 }
 
-Store::Store() { load(); }
+Store::Store()
+{
+    m_added = QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ")).value(QStringLiteral("Stickers/added")).toStringList();
+    load();
+}
 
 QString Store::dirFor(const char *kind)
 {
@@ -106,12 +112,13 @@ void Store::load()
         Set s;
         if (!f.open(QIODevice::ReadOnly) || !parseSet(f.readAll(), &s)) return;
         s.dir = dir;
+        s.fromCollection = dir.startsWith(dirFor("public"));
         QFile rev(dir + QStringLiteral("/rev"));
         if (rev.open(QIODevice::ReadOnly)) s.rev = rev.readAll().trimmed().toInt();
         for (Set &have : m_sets) {
             if (have.id != s.id) continue;
             // The first one stays, unless the public one has grown since this TalQ was built.
-            if (have.dir.startsWith(QLatin1Char(':')) && s.stickers.size() > have.stickers.size()) have = s;
+            if (have.dir.startsWith(QLatin1Char(':')) && s.stickers.size() > have.stickers.size()) { have = s; have.fromCollection = false; }
             return;
         }
         m_sets.append(s);
@@ -147,8 +154,11 @@ QString Store::keyForMessage(const QString &referenceId, const QString &plainTex
 
 void Store::lookFor(const QString &set)
 {
-    if (!m_fetch || !validId(set, 16) || m_lookedFor.contains(set) || m_lookedFor.size() >= kMaxLooks) return;
-    m_lookedFor.insert(set);
+    if (!m_fetch || !validId(set, 16)) return;
+    // The network may have been away: again after a while, when the message is drawn again.
+    const auto before = m_lookedFor.constFind(set);
+    if (before == m_lookedFor.constEnd() ? m_lookedFor.size() >= kMaxLooks : !before->hasExpired(kLookAgainMs)) return;
+    m_lookedFor[set].start();
     // Out of the painter's layout pass, which is where this is found out.
     QMetaObject::invokeMethod(this, [this, set]() {
         fetchSet(QStringLiteral("/talq/stickers/"), dirFor("server"), set, 0, [this, set]() {
@@ -169,6 +179,11 @@ QPixmap Store::pixmap(const QString &key, int px)
         const QImage img(s.dir + QLatin1Char('/') + id + QStringLiteral(".png"), "png");
         if (!img.isNull()) pm = QPixmap::fromImage(img.scaled(px, px, Qt::KeepAspectRatio, Qt::SmoothTransformation));
         break;
+    }
+    if (pm.isNull()) {
+        const auto offered = m_offerPictures.constFind(key);
+        const QImage img = offered == m_offerPictures.constEnd() ? QImage() : QImage::fromData(*offered, "png");
+        if (!img.isNull()) pm = QPixmap::fromImage(img.scaled(px, px, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     }
     if (m_pixmaps.size() > 400) m_pixmaps.clear();
     m_pixmaps.insert(at, pm);
@@ -195,6 +210,7 @@ void Store::noteUsed(const QString &key)
 void Store::forgetServerSets()
 {
     ++m_gen;
+    m_signedIn = false;
     m_lookedFor.clear();
     if (!QDir(dirFor("server")).exists()) return;
     QDir(dirFor("server")).removeRecursively();
@@ -205,7 +221,9 @@ void Store::forgetServerSets()
 void Store::refreshFromServer()
 {
     if (!m_fetch) return;
-    const quint64 gen = ++m_gen;
+    m_signedIn = true;
+    const quint64 gen = m_gen;     // only a sign-out makes what is on its way worthless
+    m_asked.start();
     m_fetch(QStringLiteral("/talq/stickers/index.json"), [this, gen](const QByteArray &body) {
         if (gen != m_gen) return;
         const QJsonObject o = QJsonDocument::fromJson(body).object();
@@ -228,6 +246,94 @@ void Store::refreshFromServer()
     });
 }
 
+QVector<Set> Store::pickerSets() const
+{
+    QVector<Set> out;
+    for (const Set &s : m_sets)
+        if (!s.fromCollection || m_added.contains(s.id)) out << s;
+    return out;
+}
+
+bool Store::isComing(const QString &id) const
+{
+    if (!m_added.contains(id)) return false;
+    for (const Set &s : m_sets)
+        if (s.id == id) return false;
+    return true;
+}
+
+void Store::askCollection()
+{
+    if (!m_fetch || m_collection == Collection::Asking) return;
+    m_collection = Collection::Asking;
+    emit offersChanged();
+    m_fetch(kPublicSets + QStringLiteral("index.json"), [this](const QByteArray &body) {
+        const QJsonObject o = QJsonDocument::fromJson(body).object();
+        if (o.value(QStringLiteral("v")).toInt() != 1) {
+            m_collection = Collection::Failed;
+            emit offersChanged();
+            return;
+        }
+        QVector<Offer> offers;
+        for (const QJsonValue &v : o.value(QStringLiteral("sets")).toArray()) {
+            const QJsonObject e = v.toObject();
+            Offer f{ e.value(QStringLiteral("id")).toString(), e.value(QStringLiteral("name")).toString().left(40),
+                     e.value(QStringLiteral("author")).toString().left(60), {}, e.value(QStringLiteral("count")).toInt(),
+                     e.value(QStringLiteral("rev")).toInt() };
+            for (const QJsonValue &k : e.value(QStringLiteral("show")).toArray())
+                if (validId(k.toString(), 20) && f.show.size() < 4) f.show << k.toString();
+            const Set *here = nullptr;
+            for (const Set &s : std::as_const(m_sets)) if (s.id == f.id) here = &s;
+            if (!validId(f.id, 16) || f.id.size() < 2 || f.name.isEmpty() || (here && !here->fromCollection)
+                || offers.size() >= kMaxOffers) continue;
+            offers << f;
+            if (here) {
+                if (here->rev != f.rev) fetchSet(kPublicSets, dirFor("public"), f.id, f.rev);
+                continue;
+            }
+            for (const QString &k : std::as_const(f.show)) {
+                const QString key = f.id + QLatin1Char('/') + k;
+                if (m_offerPictures.contains(key)) continue;
+                m_fetch(kPublicSets + key + QStringLiteral(".png"), [this, key](const QByteArray &png) {
+                    if (!isPng(png)) return;
+                    m_offerPictures.insert(key, png);
+                    m_pixmaps.clear();
+                    emit offersChanged();
+                });
+            }
+        }
+        m_offers = offers;
+        m_collection = Collection::Here;
+        emit offersChanged();
+    });
+}
+
+void Store::addSet(const QString &id)
+{
+    int rev = -1;
+    for (const Offer &f : std::as_const(m_offers)) if (f.id == id) rev = f.rev;
+    if (rev < 0 || m_added.contains(id)) return;
+    m_added << id;
+    QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ")).setValue(QStringLiteral("Stickers/added"), m_added);
+    if (isComing(id)) fetchSet(kPublicSets, dirFor("public"), id, rev, [this, id]() { removeSet(id); });
+    emit changed();
+}
+
+void Store::removeSet(const QString &id)
+{
+    // Its pictures stay: messages show them.
+    if (!m_added.removeOne(id)) return;
+    QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ")).setValue(QStringLiteral("Stickers/added"), m_added);
+    emit changed();
+}
+
+void Store::refreshIfDue()
+{
+    // Its answer is tiny; a set comes again only when its rev went up.
+    constexpr int kGapMs = 30'000;
+    if (m_signedIn && (!m_asked.isValid() || m_asked.hasExpired(kGapMs))) refreshFromServer();
+}
+
 void Store::fetchSet(const QString &from, const QString &into, const QString &id, int rev, std::function<void()> failed)
 {
     const quint64 gen = m_gen;
@@ -241,9 +347,10 @@ void Store::fetchSet(const QString &from, const QString &into, const QString &id
         job->left = int(set.stickers.size());
         for (const Sticker &s : std::as_const(set.stickers)) {
             const QString name = s.id + QStringLiteral(".png");
-            m_fetch(base + name, [this, job, name, json, into, id, rev, gen](const QByteArray &png) {
+            m_fetch(base + name, [this, job, name, json, into, id, rev, gen, failed](const QByteArray &png) {
                 if (isPng(png)) job->files.insert(name, png); else job->bad = true;
-                if (--job->left > 0 || job->bad || gen != m_gen) return;
+                if (--job->left > 0 || gen != m_gen) return;
+                if (job->bad) { if (failed) failed(); return; }
                 job->files.insert(QStringLiteral("set.json"), json);
                 job->files.insert(QStringLiteral("rev"), QByteArray::number(rev));
                 const QString dir = into + QLatin1Char('/') + id;

@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.13.1 "Koleda" — BETA (2026-12-22)
+
+### New
+* **Add stickers.** The + in the sticker window shows the public sticker sets, each with a few of its stickers. "Add" puts
+  a set among yours, "Remove" takes it out again; stickers already in your chats stay. The first one: LOOP, with 26
+  stickers by loopcablesystem.com.
+* **New stickers without a restart.** When an administrator adds or changes a set on your server, TalQ gets it the next time you
+  open the stickers.
+* **A quoted sticker shows its picture** and its name, in the chat and above the message box, instead of only its emoji.
+
+### Fixed
+* **TalQ starts on Windows 10 again**, as in 1.12.3: the installer carried a Windows file that Windows 10 cannot load.
+* A sticker whose set could not be fetched (no network, for example) is looked for again after five minutes, not only after
+  a restart.
+
+## v1.12.3 "Koleda" — STABLE (2026-12-22)
+
+### Fixed
+* **TalQ starts on Windows 10 again.** The installer carried a Windows file (D3DCompiler_47.dll) taken from Windows 11,
+  which Windows 10 cannot load. TalQ now uses the one that belongs to your Windows, and the update removes the old copy.
+
 ## v1.13.0 "Koleda" — BETA (2026-12-22)
 
 ### New

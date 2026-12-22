@@ -167,7 +167,7 @@ public:
     // not fire the typing indicator or count as user interaction.
     void setText(const QString &text);
     void clearText();
-    void showReplyBar(const QString &author, const QString &preview);
+    void showReplyBar(const QString &author, const QString &preview, const QString &sticker = {});   // sticker: its key
     void hideReplyBar();
     // False, with the reason in the note line and nothing changed, while a file is staged or a
     // pasted image is being prepared (the box is its caption). The caller arms the edit only on true.
@@ -321,6 +321,7 @@ private:
 
     // Reply bar
     QWidget *m_replyBar = nullptr;
+    QLabel *m_replySticker = nullptr;   // the picture, when a sticker is answered
     QLabel *m_replyLabel = nullptr;
 
     // Editing bar

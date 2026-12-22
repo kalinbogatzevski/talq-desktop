@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
 #include <QPixmap>
@@ -27,6 +28,13 @@ struct Set {
     QVector<Sticker> stickers;
     QString dir;        // where its pictures are
     int rev = 0;        // the server's own count; 0 for the app's sets
+    bool fromCollection = false;   // public: drawn wherever it is met, in the picker only once it was added
+};
+// A set of the public collection, as its index.json tells of it.
+struct Offer {
+    QString id, name, author;
+    QStringList show;   // a few of its stickers' ids, to look at before it is added
+    int count = 0, rev = 0;
 };
 
 // "<set>/<sticker>" is a sticker's key. Empty for a referenceId that names none.
@@ -56,6 +64,17 @@ public:
     using Fetch = std::function<void(const QString &where, std::function<void(const QByteArray &)>)>;
     void setFetch(const Fetch &fetch) { m_fetch = fetch; }
     void refreshFromServer();
+    // "Add stickers": the public collection is asked for its list only when the person opens that page.
+    enum class Collection { Unknown, Asking, Failed, Here };
+    void askCollection();
+    Collection collection() const { return m_collection; }
+    const QVector<Offer> &offers() const { return m_offers; }   // without the sets the app itself has
+    QVector<Set> pickerSets() const;
+    bool isAdded(const QString &id) const { return m_added.contains(id); }
+    bool isComing(const QString &id) const;     // added, and still on its way
+    void addSet(const QString &id);
+    void removeSet(const QString &id);
+    void refreshIfDue();                        // the picker opens: new sets need no restart
     void forgetServerSets();                    // signed out
 
     // Null when it is no valid set.json. Public for the test.
@@ -63,6 +82,7 @@ public:
 
 signals:
     void changed();
+    void offersChanged();
 
 private:
     Store();
@@ -74,7 +94,13 @@ private:
     QVector<Set> m_sets;
     QHash<QString, QPixmap> m_pixmaps;          // "<key>@<px>"
     Fetch m_fetch;
-    QSet<QString> m_lookedFor;                  // sets asked for in this run, found or not
+    QHash<QString, QElapsedTimer> m_lookedFor;  // sets asked for in this run, and when: not found, they are asked for again later
+    Collection m_collection = Collection::Unknown;
+    QVector<Offer> m_offers;
+    QHash<QString, QByteArray> m_offerPictures; // "<set>/<sticker>" of sets that are not here
+    QStringList m_added;                        // public sets the person added
+    bool m_signedIn = false;
+    QElapsedTimer m_asked;                      // when the server was last asked for its sets
     quint64 m_gen = 0;                          // supersedes fetches of an earlier sign-in
 };
 

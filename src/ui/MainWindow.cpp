@@ -208,6 +208,25 @@ static QString replyPreviewFromBodyHtml(const QString &bodyHtml)
     return plain;
 }
 
+// The bar over the composer for a reply to `msgId`: a sticker with its picture and name, anything else as one line of text.
+static void showReplyBarFor(ComposerWidget *composer, const MessageListModel *messages, int msgId,
+                            const QString &author, const QString &bodyHtml)
+{
+    auto &store = talq::stickers::Store::instance();
+    for (int i = 0; messages && i < messages->rowCount(); ++i) {
+        const QModelIndex idx = messages->index(i);
+        if (messages->data(idx, MessageListModel::IdRole).toInt() != msgId) continue;
+        const QString key = store.keyForMessage(messages->data(idx, MessageListModel::ReferenceIdRole).toString(),
+                                                talq::plainTextFromBodyHtml(bodyHtml));
+        if (const auto *s = store.find(key)) {
+            composer->showReplyBar(author, s->name, key);
+            return;
+        }
+        break;
+    }
+    composer->showReplyBar(author, replyPreviewFromBodyHtml(bodyHtml));
+}
+
 // Forward ONE message to ONE conversation. The single implementation.
 //
 // There are two ways to forward -- the selection bar and the right-click menu --
@@ -2331,7 +2350,7 @@ void MainWindow::buildChatPage()
                 m_replyToId = replyToId;
                 m_replyToAuthor = quote->author;
                 m_replyToText = quote->bodyHtml;
-                m_composer->showReplyBar(quote->author, replyPreviewFromBodyHtml(quote->bodyHtml));
+                showReplyBarFor(m_composer, m_messages, replyToId, quote->author, quote->bodyHtml);
                 where = tr("Your message is back in the message box, still as a reply.");
             }
             break;
@@ -2741,7 +2760,7 @@ void MainWindow::buildChatPage()
             // Show the reply preview bar above the composer \u2014 same as the
             // hover-icon path. Without this the reply was armed but invisible,
             // so it looked like nothing happened (field report 2026-06-04).
-            m_composer->showReplyBar(author, replyPreviewFromBodyHtml(text));
+            showReplyBarFor(m_composer, m_messages, msgId, author, text);
             m_composer->setFocus();
         });
         menu->addAction(tr("\u2197\uFE0F  Forward"), this, [this, msg]() {
@@ -2871,7 +2890,7 @@ void MainWindow::buildChatPage()
         m_replyToAuthor = author;
         m_replyToText = text;
         // Show reply bar in composer
-        m_composer->showReplyBar(author, replyPreviewFromBodyHtml(text));
+        showReplyBarFor(m_composer, m_messages, msgId, author, text);
         m_composer->setFocus();
     });
 

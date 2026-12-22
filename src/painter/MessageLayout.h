@@ -86,6 +86,7 @@ struct MessageLayout
     int replyToId = 0;
     QString replyToAuthor;
     QString replyToText;
+    QString replyToSticker;   // the quoted sticker's key; replyToText is then its name
 
     // ── Reactions data ──
     QString reactions;

@@ -85,6 +85,7 @@ public:
         ActorTypeRole,          // "users", "guests", "bots"...: an album is one actor's (core/AlbumLogic.h)
         AlbumMediaRole,         // int talq::album::Media: a single picture/video, with or without a caption
         FileEtagRole,           // the attachment's etag ("" when the server sent none): a file's version
+        ReplyToReferenceRole,   // the parent's referenceId: a quoted sticker shows its picture
     };
 
     explicit MessageListModel(ApiClient *api, MessageCache *cache, QObject *parent = nullptr);

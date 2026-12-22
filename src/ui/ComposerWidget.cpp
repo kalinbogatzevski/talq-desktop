@@ -5,6 +5,7 @@
 #include "core/UpdateInstallGatePolicy.h"
 #include "EmojiPickerWidget.h"
 #include "StickerPicker.h"
+#include "core/StickerStore.h"
 #include "NextcloudFilePickerDialog.h"
 #include "painter/PainterTheme.h"
 #include "painter/ClickFocusGuard.h"
@@ -431,6 +432,10 @@ ComposerWidget::ComposerWidget(QWidget *parent)
     replyIcon->setObjectName("replyIcon");
     replyIcon->setProperty("role", "success");
     replyBarLayout->addWidget(replyIcon);
+    m_replySticker = new QLabel(m_replyBar);
+    m_replySticker->setFixedSize(30, 30);
+    m_replySticker->hide();
+    replyBarLayout->addWidget(m_replySticker);
     m_replyLabel = new QLabel(m_replyBar);
     m_replyLabel->setObjectName("replyLabel");
     m_replyLabel->setProperty("role", "secondary");
@@ -1013,8 +1018,14 @@ void ComposerWidget::cancelPendingFile()
     updateLengthIndicator();   // back to measuring it as a message
 }
 
-void ComposerWidget::showReplyBar(const QString &author, const QString &preview)
+void ComposerWidget::showReplyBar(const QString &author, const QString &preview, const QString &sticker)
 {
+    QPixmap picture;
+    if (!sticker.isEmpty())
+        picture = talq::stickers::Store::instance().pixmap(sticker, qRound(m_replySticker->width() * devicePixelRatioF()));
+    picture.setDevicePixelRatio(devicePixelRatioF());
+    m_replySticker->setPixmap(picture);
+    m_replySticker->setVisible(!picture.isNull());
     m_replyLabel->setText(QStringLiteral("<span style='color:%1; font-weight:600;'>%2</span>  %3")
         .arg(palette().color(QPalette::Highlight).name(),
              author.toHtmlEscaped(), preview.toHtmlEscaped()));
@@ -1410,6 +1421,7 @@ void ComposerWidget::openStickers()
     const QPoint anchor = m_stickerBtn->mapToGlobal(QPoint(0, 0));
     m_stickers->move(anchor.x() - m_stickers->width() + m_stickerBtn->width(), anchor.y() - m_stickers->height() - 4);
     m_stickers->show();
+    talq::stickers::Store::instance().refreshIfDue();
     m_stickers->raise();
     m_stickers->activateWindow();
 }

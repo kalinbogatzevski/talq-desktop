@@ -282,6 +282,7 @@ QVariant MessageListModel::data(const QModelIndex &index, int role) const
             if (m_threadId > 0 && m.replyTo.value("id").toInt() == m_threadId)
                 return 0;
             return m.replyTo.value("id").toInt();
+        case ReplyToReferenceRole: return m.replyTo.value(QStringLiteral("referenceId")).toString();
         case ReactionsSelfRole: return m.reactionsSelf;
         case PollIdRole:        return m.pollId;
         case PollQuestionRole:  return m.pollQuestion;
@@ -2632,6 +2633,7 @@ void MessageListModel::queueTextForRoom(const QString &token, const QString &act
             r[QStringLiteral("actorId")]          = p.actorId;
             r[QStringLiteral("actorType")]        = p.actorType;
             r[QStringLiteral("actorDisplayName")] = p.actorDisplayName;
+            r[QStringLiteral("referenceId")]      = p.rawJson.value(QStringLiteral("referenceId"));
             // The server's parent object carries the RAW text, and
             // ReplyToTextRole / paintReplyQuote read it as raw. p.message is the
             // rendered HTML (escaped, markdown applied), so copying it here put

@@ -1512,6 +1512,7 @@ static QString makeLayoutCacheKey(QAbstractListModel *model, int modelRow,
         + QString::number(get(MessageListModel::LastEditTimestampRole).toLongLong()) + '|'
         + get(MessageListModel::ReplyToAuthorRole).toString() + '|'
         + get(MessageListModel::ReplyToTextRole).toString() + '|'
+        + talq::stickers::keyFromReference(get(MessageListModel::ReplyToReferenceRole).toString()) + '|'
         + get(MessageListModel::ReactionsRole).toString() + '|'
         // The pill tint is baked into the cached layout from reactionsSelf; without it in the key a
         // change of ONLY the user's own set (another device, a stale record corrected) repainted
@@ -4053,6 +4054,18 @@ void ChatPainter::paintReplyQuote(QPainter *p, const MessageLayout &ml, qreal of
     p->setBrush(Qt::NoBrush);
     p->drawRoundedRect(qr, PainterTheme::radiusSmall, PainterTheme::radiusSmall);
 
+    // A quoted sticker: its picture first, then who sent it and its name.
+    qreal textLeft = qr.left() + 10;
+    if (!ml.replyToSticker.isEmpty()) {
+        const qreal side = qr.height() - 6;
+        const QRectF at(qr.left() + 6, qr.top() + 3, side, side);
+        const QPixmap pm = talq::stickers::Store::instance().pixmap(ml.replyToSticker, qRound(side * devicePixelRatioF()));
+        p->setRenderHint(QPainter::SmoothPixmapTransform);
+        if (!pm.isNull()) p->drawPixmap(at, pm, QRectF(pm.rect()));
+        textLeft = at.right() + 6;
+    }
+    const qreal textW = qr.right() - 8 - textLeft;
+
     // Author name
     QFont tinyFont = m_theme.timeFont();
     tinyFont.setWeight(QFont::DemiBold);
@@ -4062,13 +4075,13 @@ void ChatPainter::paintReplyQuote(QPainter *p, const MessageLayout &ml, qreal of
     // reaches 4.39 on the own-bubble inset, so this uses the pair tuned for
     // the actual insets.
     p->setPen(ml.isOwn ? m_theme.quoteInkOwn : m_theme.quoteInkPeer);
-    QRectF authorR(qr.left() + 10, qr.top() + 4, qr.width() - 18, QFontMetrics(tinyFont).height());
+    QRectF authorR(textLeft, qr.top() + 4, textW, QFontMetrics(tinyFont).height());
     p->drawText(authorR, Qt::AlignLeft | Qt::AlignVCenter, ml.replyToAuthor);
 
     // Reply text (truncated, single line)
     p->setFont(m_theme.timeFont());
     p->setPen(m_theme.textSecondary);
-    QRectF textR(qr.left() + 10, authorR.bottom() + 1, qr.width() - 18, QFontMetrics(m_theme.timeFont()).height());
+    QRectF textR(textLeft, authorR.bottom() + 1, textW, QFontMetrics(m_theme.timeFont()).height());
     // replyToText is the parent's RAW text with its {placeholders} and code
     // fences already resolved (ReplyToTextRole -> Message::quoteText), not HTML:
     // a tag strip here only ever deleted what the author typed between < and >.

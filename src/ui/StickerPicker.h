@@ -2,7 +2,7 @@
 
 #include <QWidget>
 
-class QHBoxLayout;
+class QAbstractButton;
 class QLabel;
 class QScrollArea;
 
@@ -19,11 +19,14 @@ signals:
 
 protected:
     void paintEvent(QPaintEvent *) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
-    void showSet(const QString &id);             // "" = used last
+    void showSet(const QString &id);             // "" = used last, "+" = sets to add
+    void showOffers();
 
-    QHBoxLayout *m_tabs;
+    QScrollArea *m_tabScroll;
+    QAbstractButton *m_add;
     QLabel *m_name;
     QScrollArea *m_scroll;
     QString m_current;
