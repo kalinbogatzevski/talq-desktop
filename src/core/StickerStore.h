@@ -24,7 +24,7 @@ struct Sticker {
     QString id, emoji, name;
 };
 struct Set {
-    QString id, name;
+    QString id, name, author;
     QVector<Sticker> stickers;
     QString dir;        // where its pictures are
     int rev = 0;        // the server's own count; 0 for the app's sets
@@ -72,6 +72,9 @@ public:
     QVector<Set> pickerSets() const;
     bool isAdded(const QString &id) const { return m_added.contains(id); }
     bool isComing(const QString &id) const;     // added, and still on its way
+    // Fetches an offered set so that all of it can be looked at; it is not added by that.
+    void bring(const QString &id);
+    bool isBringing(const QString &id) const { return m_bringing.contains(id); }
     void addSet(const QString &id);
     void removeSet(const QString &id);
     void refreshIfDue();                        // the picker opens: new sets need no restart
@@ -98,6 +101,7 @@ private:
     Collection m_collection = Collection::Unknown;
     QVector<Offer> m_offers;
     QHash<QString, QByteArray> m_offerPictures; // "<set>/<sticker>" of sets that are not here
+    QSet<QString> m_bringing;
     QStringList m_added;                        // public sets the person added
     bool m_signedIn = false;
     QElapsedTimer m_asked;                      // when the server was last asked for its sets

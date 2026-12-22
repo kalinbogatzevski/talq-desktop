@@ -88,6 +88,7 @@ bool Store::parseSet(const QByteArray &json, Set *out)
     Set s;
     s.id = o.value(QStringLiteral("id")).toString();
     s.name = o.value(QStringLiteral("name")).toString().left(40);
+    s.author = o.value(QStringLiteral("author")).toString().left(60);
     if (o.value(QStringLiteral("v")).toInt() != 1 || !validId(s.id, 16) || s.id.size() < 2 || s.name.isEmpty()) return false;
     QSet<QString> seen;
     for (const QJsonValue &v : o.value(QStringLiteral("stickers")).toArray()) {
@@ -131,6 +132,7 @@ void Store::load()
         for (const QString &id : d.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name))
             if (validId(id, 16)) add(d.filePath(id));
     }
+    for (const Set &s : std::as_const(m_sets)) m_bringing.remove(s.id);
 }
 
 const Sticker *Store::find(const QString &key) const
@@ -308,14 +310,27 @@ void Store::askCollection()
     });
 }
 
-void Store::addSet(const QString &id)
+void Store::bring(const QString &id)
 {
     int rev = -1;
     for (const Offer &f : std::as_const(m_offers)) if (f.id == id) rev = f.rev;
-    if (rev < 0 || m_added.contains(id)) return;
+    for (const Set &s : std::as_const(m_sets)) if (s.id == id) return;
+    if (rev < 0 || m_bringing.contains(id)) return;
+    m_bringing.insert(id);
+    fetchSet(kPublicSets, dirFor("public"), id, rev, [this, id]() {
+        m_bringing.remove(id);
+        removeSet(id);
+        emit offersChanged();
+    });
+    emit offersChanged();
+}
+
+void Store::addSet(const QString &id)
+{
+    if (m_added.contains(id) || !validId(id, 16)) return;
     m_added << id;
     QSettings(QStringLiteral("TalQ"), QStringLiteral("TalQ")).setValue(QStringLiteral("Stickers/added"), m_added);
-    if (isComing(id)) fetchSet(kPublicSets, dirFor("public"), id, rev, [this, id]() { removeSet(id); });
+    if (isComing(id)) bring(id);
     emit changed();
 }
 

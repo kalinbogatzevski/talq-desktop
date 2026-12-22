@@ -201,6 +201,8 @@ signals:
     // `messageId` is the message the click was on: an album photo opens THAT
     // message's album (albumPicturesFor), whatever else shares the file.
     void fileClicked(int fileId, const QString &mime, const QString &fileName, int messageId);
+    // A sticker was clicked: the window shows it large. Its key (core/StickerStore.h).
+    void stickerClicked(const QString &key);
     void trackedCardMoved();
     // An audio attachment was clicked. Separate from fileClicked because it is
     // a TRANSPORT gesture, not an open: it carries where along the track the

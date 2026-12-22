@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.13.2 "Koleda" — BETA (2026-12-22)
+
+### New
+* **All stickers in one window.** The + in the sticker window opens it: your sets, those of your server and the public ones,
+  with every sticker of a set to see before you add it, and a search over all of them. "Make your own stickers" opens the
+  guide.
+* **A sticker large before you send it.** Rest the mouse on one in the sticker window, or click one in the new window.
+* **Click a sticker in a chat to see it large.** Another click, or Esc, closes it.
+
+### Improved
+* The sets in the sticker window stand in rows. Before, some were off the edge, and nothing showed that there were more.
+
 ## v1.13.1 "Koleda" — BETA (2026-12-22)
 
 ### New

@@ -21,6 +21,7 @@ class SignalingClient;
 class MessageListModel;
 class EmojiPickerWidget;
 class StickerPicker;
+class StickerBrowser;
 class QListWidget;
 class QMenu;
 class QTimer;
@@ -266,6 +267,8 @@ private:
     TalqIconButton *m_emojiBtn = nullptr;
     TalqIconButton *m_stickerBtn = nullptr;
     StickerPicker *m_stickers = nullptr;
+    StickerBrowser *m_stickerBrowser = nullptr;
+    void openStickerBrowser();
     TalqIconButton *m_pollBtn = nullptr;
     // Talk takes a poll in a group (2) or public (3) conversation only.
     bool canPoll() const { return m_pollsAvailable && (m_conversationType == 2 || m_conversationType == 3); }

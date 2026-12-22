@@ -5,6 +5,7 @@
 #include "core/UpdateInstallGatePolicy.h"
 #include "EmojiPickerWidget.h"
 #include "StickerPicker.h"
+#include "StickerBrowser.h"
 #include "core/StickerStore.h"
 #include "NextcloudFilePickerDialog.h"
 #include "painter/PainterTheme.h"
@@ -1416,6 +1417,10 @@ void ComposerWidget::openStickers()
             m_stickers->close();
             emit stickerPicked(key);
         });
+        connect(m_stickers, &StickerPicker::browse, this, [this]() {
+            m_stickers->close();
+            openStickerBrowser();
+        });
     }
     m_stickers->refresh();
     const QPoint anchor = m_stickerBtn->mapToGlobal(QPoint(0, 0));
@@ -1424,6 +1429,18 @@ void ComposerWidget::openStickers()
     talq::stickers::Store::instance().refreshIfDue();
     m_stickers->raise();
     m_stickers->activateWindow();
+}
+
+void ComposerWidget::openStickerBrowser()
+{
+    if (!m_stickerBrowser) {
+        m_stickerBrowser = new StickerBrowser(this->window());
+        connect(m_stickerBrowser, &StickerBrowser::picked, this, &ComposerWidget::stickerPicked);
+        // Another chat or topic can open behind it (a notification, an answered call): the sticker was meant for the old one.
+        connect(m_model, &MessageListModel::conversationTokenChanged, m_stickerBrowser, &StickerBrowser::leave);
+        connect(m_model, &MessageListModel::threadIdChanged, m_stickerBrowser, &StickerBrowser::leave);
+    }
+    m_stickerBrowser->start();
 }
 
 void ComposerWidget::openEmojiPicker()

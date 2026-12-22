@@ -78,8 +78,8 @@ your messages, calls, contacts, account details, or usage statistics.
   it offers sets of its own. When a sticker of a set you do not have arrives, TalQ looks for that set on your
   server and then in the public collection
   (`https://raw.githubusercontent.com/kalinbogatzevski/talq-stickers/`), and keeps it on your computer. The second is
-  an anonymous request: it carries no account data, but it names the set. "Add stickers" asks the public collection for its
-  list in the same way, only when you open it. GitHub (the host) may log standard
+  an anonymous request: it carries no account data, but it names the set. The window with all stickers asks the public
+  collection for its list, and for the sets you look at or search in, in the same way, only while you use it. GitHub (the host) may log standard
   connection metadata such as your IP address. TalQ never loads a sticker from an address in a message.
 
 - **Update check.** TalQ periodically asks GitHub whether a newer version exists

@@ -13,6 +13,7 @@
 #include "ComposerWidget.h"
 #include "SelectionBarWidget.h"
 #include "ConversationPickerDialog.h"
+#include "StickerPreview.h"
 #include "ScheduledMessagesDialog.h"
 #include "ImageClipboard.h"
 #include "ImageViewerDialog.h"
@@ -2986,6 +2987,7 @@ void MainWindow::buildChatPage()
             m_audio->setRate(AudioPlayer::nextRate(m_audio->rate()));
     });
 
+    connect(m_chatPainter, &ChatPainter::stickerClicked, this, [this](const QString &key) { StickerZoom::open(this, key); });
     connect(m_chatPainter, &ChatPainter::fileClicked, this,
             [this](int fileId, const QString &mime, const QString &fileName, int messageId) {
         if (mime.startsWith("image/")) {

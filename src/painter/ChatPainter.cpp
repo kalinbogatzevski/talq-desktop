@@ -1319,6 +1319,10 @@ QString ChatPainter::hitTestAt(qreal x, qreal y)
             .arg(ml.fileMime, ml.fileName);
     }
 
+    // A sticker -> large.
+    if (!ml.sticker.isEmpty() && ml.stickerRect.contains(canvasPos))
+        return QStringLiteral("sticker:") + ml.sticker;
+
     // Reaction
     if (!ml.reactions.isEmpty() && !ml.reactBarRect.isNull()) {
         QString emoji = hitTestReaction(ml, canvasPos);
@@ -2807,6 +2811,9 @@ void ChatPainter::mouseReleaseEvent(QMouseEvent *event)
                     QString fname = parts.mid(3).join(":");
                     emit fileClicked(fid, mime, fname, msgId);
                 }
+            } else if (hit.startsWith(QLatin1String("sticker:"))) {
+                if (hitTestAt(event->position().x(), event->position().y()) == hit)
+                    emit stickerClicked(hit.mid(8));
             } else if (hit.startsWith("reply:")) {
                 qreal canvasY = event->position().y() + m_scrollY;
                 int clickIdx = rowAt(QPointF(event->position().x(), canvasY));
