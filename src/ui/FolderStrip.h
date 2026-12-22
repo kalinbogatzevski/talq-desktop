@@ -11,7 +11,7 @@
  * The folders as a strip at the left edge, while the chat list is icons: "All", each folder, and the chats in
  * none of them, one under the other with an icon in one colour, its name and what is unread in it. A click
  * shows that folder's chats in the list beside it. A chat can be dropped on a folder; a right-click has the
- * folder's menu. At the top stands the user's own picture and at the foot the settings, always in reach: the
+ * folder's menu. At the top stands the user's own picture and at the foot Home, New chat and Settings, always in reach: the
  * window's own widgets, lent to the strip while it shows (setHead, setFoot).
  */
 class FolderStrip : public QWidget
@@ -57,9 +57,9 @@ protected:
 private:
     static constexpr int kItemHeight = 68;
     static constexpr int kHead = 58;          // above the folders: the own picture, in line with the headers beside it
-    static constexpr int kFoot = 50;
     void placeEnds();
-    QRect middle() const { return QRect(0, kHead, width(), qMax(0, height() - kHead - kFoot)); }
+    int foot() const { return m_foot ? m_foot->height() + 20 : 0; }
+    QRect middle() const { return QRect(0, kHead, width(), qMax(0, height() - kHead - foot())); }
     int itemAt(const QPointF &pos) const;     // -1 = none
     void scrollTo(int y);
 

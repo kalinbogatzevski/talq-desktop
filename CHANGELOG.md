@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.12.1 "Koleda" — STABLE (2026-12-22)
+
+### Improved
+* **The Home button is back**, and Home, New chat and Settings are now always on screen: beside your name over the whole
+  chat list, and at the bottom left while the list shows icons only.
+
+### Fixed
+* **A shared screen repairs itself after lost packets.** When the connection lost a part of the picture, TalQ asked for it
+  again but never got it, and the picture could stay damaged for seconds. Most lost parts now arrive in time. The shared
+  picture is shown 0.2 seconds later for that, as the camera already was.
+* **The home page in a small window**: the planets no longer lie over the greeting and the chats that wait.
+* The arrow that makes the chat list narrow no longer covers your picture right after TalQ starts, and a long status under
+  your name no longer pushes the buttons away.
+* In Chat info, the link of a shared file opens only when it is a web address.
+
 ## v1.12.0 "Koleda" — STABLE (2026-12-21)
 
 It brings the 1.11.x line to everyone, and more: a home page worth looking at, a new window for a chat's members and

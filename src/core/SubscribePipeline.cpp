@@ -1,5 +1,6 @@
 #include "core/SubscribePipeline.h"
 #include "core/MediaProxy.h"
+#include "core/RtcpVideoFirst.h"
 #include "core/TurnList.h"
 #include <QDebug>
 #include <QJsonDocument>
@@ -10,6 +11,7 @@
 #include <QSettings>
 #include <QStringList>
 #include <QUrl>
+#include <map>
 #include <thread>
 
 // Points `sink` at the endpoint `cell` currently wants (empty = an explicit NULL, the
@@ -32,6 +34,96 @@ static bool isWasapi2Sink(GstElement *e)
 {
     GstElementFactory *f = gst_element_get_factory(e);
     return f && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)), "wasapi2sink") == 0;
+}
+
+using RxCellPtr = std::shared_ptr<SubscribePipeline::RxCell>;
+
+// Video at the jitterbuffer's input: counts the packets that fill a gap. The jitterbuffer's own
+// count of successful retransmissions knows only packets of an RTX stream, and there is none here:
+// it stayed 0 whatever the server resent.
+static GstPadProbeReturn onVideoPacket(GstPad *, GstPadProbeInfo *info, gpointer user)
+{
+    auto &cell = **static_cast<RxCellPtr *>(user);
+    guint8 b[2];
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buf || gst_buffer_extract(buf, 2, b, 2) != 2) return GST_PAD_PROBE_OK;
+    const guint16 seq = GST_READ_UINT16_BE(b);
+    const int newest = cell.newest.load(std::memory_order_relaxed);
+    if (newest >= 0 && qint16(seq - guint16(newest)) <= 0) {
+        cell.filled.fetch_add(1, std::memory_order_relaxed);
+        return GST_PAD_PROBE_OK;
+    }
+    cell.newest.store(seq, std::memory_order_relaxed);
+    return GST_PAD_PROBE_OK;
+}
+
+// TEST ONLY (#247): TALQ_TEST_RX_DROP_PCT=N loses about N % of the first-time RTP packets as they come
+// from the network, still encrypted. Not behind the decryption, where the camera's test drops: without
+// an RTX stream the server resends the same encrypted packet, and SRTP throws away one it has had.
+struct TestSeen { std::map<guint32, guint16> newest; guint count = 0; };   // newest: per SSRC
+static bool testLoses(TestSeen *seen, GstBuffer *buf)
+{
+    guint8 b[12];
+    if (!buf || gst_buffer_extract(buf, 0, b, 12) != 12) return false;
+    if ((b[0] >> 6) != 2 || (b[1] >= 192 && b[1] <= 223)) return false;   // STUN, DTLS, RTCP
+    const guint16 seq = GST_READ_UINT16_BE(b + 2);
+    const auto [at, fresh] = seen->newest.try_emplace(GST_READ_UINT32_BE(b + 8), seq);
+    if (!fresh && qint16(seq - at->second) <= 0) return false;   // a resend
+    at->second = seq;
+    static const int pct = qBound(1, qEnvironmentVariableIntValue("TALQ_TEST_RX_DROP_PCT"), 50);
+    return seen->count++ % guint(100 / pct) == 0;
+}
+static GstPadProbeReturn testNetworkLoss(GstPad *, GstPadProbeInfo *info, gpointer user)
+{
+    auto *seen = static_cast<TestSeen *>(user);
+    if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER_LIST))
+        return testLoses(seen, GST_PAD_PROBE_INFO_BUFFER(info)) ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+    GstBufferList *list = gst_buffer_list_make_writable(GST_PAD_PROBE_INFO_BUFFER_LIST(info));
+    info->data = list;
+    for (guint i = 0; i < gst_buffer_list_length(list);) {
+        if (testLoses(seen, gst_buffer_list_get(list, i))) gst_buffer_list_remove(list, i, 1);
+        else ++i;
+    }
+    return gst_buffer_list_length(list) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
+}
+
+static void addTestNetworkLoss(GstBin *, GstBin *, GstElement *el, gpointer)
+{
+    GstElementFactory *f = gst_element_get_factory(el);
+    if (!f || g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)), "nicesrc") != 0) return;
+    if (GstPad *src = gst_element_get_static_pad(el, "src")) {
+        gst_pad_add_probe(src, GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST), testNetworkLoss, new TestSeen,
+                          [](gpointer p) { delete static_cast<TestSeen *>(p); });
+        gst_object_unref(src);
+        qInfo() << "SubscribePipeline: TEST losing" << qgetenv("TALQ_TEST_RX_DROP_PCT") << "% of the received packets";
+    }
+}
+
+// rtpbin "new-jitterbuffer", on the streaming thread that saw a stream's first packet. As the camera
+// receiver does it (onNewJitterbuffer in SubscribeWebrtcSrc.cpp): requests off for a stream the
+// server offered no NACK for, and for the video the RTCP that makes the server resend at all.
+static void onNewJitterbuffer(GstElement *, GstElement *jb, guint session, guint ssrc, gpointer user)
+{
+    const RxCellPtr &cell = *static_cast<RxCellPtr *>(user);
+    if (!jb) return;
+    std::string kind;
+    talq::NackVerdict verdict;
+    {
+        std::lock_guard<std::mutex> lk(cell->mx);
+        verdict = talq::nackVerdictFor(cell->offer, ssrc, &kind);
+    }
+    if (verdict == talq::NackVerdict::Off)
+        g_object_set(jb, "do-retransmission", FALSE, nullptr);
+    qInfo().nospace() << cell->who.constData() << ": jitterbuffer for ssrc " << ssrc << " ("
+                      << (kind.empty() ? "not in the offer" : kind.c_str()) << ")";
+    if (kind != "video") return;
+    talq::rtcpvideo::install(jb, session, ssrc, cell->who);
+    cell->newest.store(-1, std::memory_order_relaxed);
+    if (GstPad *sink = gst_element_get_static_pad(jb, "sink")) {
+        gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, onVideoPacket, new RxCellPtr(cell),
+                          [](gpointer p) { delete static_cast<RxCellPtr *>(p); });
+        gst_object_unref(sink);
+    }
 }
 
 SubscribePipeline::SubscribePipeline(const QString &remoteSessionId, QObject *parent)
@@ -135,15 +227,34 @@ bool SubscribePipeline::start(const QString &stunServer, const QList<TurnServer>
     // Nothing set it here, so this receiver never re-requested a lost packet: the answer carried
     // only "nack pli", and a screen share that lost one packet showed the damage until the next
     // keyframe (field, 2026-12-10). The camera subscriber's webrtcsrc sets do-nack on every
-    // transceiver. RTX stays stripped from the offer (stripReceiveRtxFec), so a resend can only come
-    // as the original packet; whether the SFU answers this receiver's NACKs that way was not
-    // checked in a call when this was written: the [SCREENRX] line below (rtx= asked, rtxOk= came in
-    // time) shows it.
+    // transceiver. RTX stays stripped from the offer (stripReceiveRtxFec), so a resend comes as the
+    // original packet. The media server does that only with the RTCP that onNewJitterbuffer below
+    // sets up (#247); the [SCREENRX] line shows it (asked=, filled=).
     g_signal_connect(m_webrtcbin, "on-new-transceiver",
                      G_CALLBACK(+[](GstElement *, GObject *trans, gpointer) {
                          g_object_set(trans, "do-nack", TRUE, nullptr);
                          qInfo() << "SubscribePipeline: transceiver do-nack=true (lost packets are re-requested)";
                      }), this);
+
+    // The camera's 400 ms, and its override (0 = webrtcbin's own 200 ms): in 200 ms fewer than half of
+    // the resends arrived in time (bot calls with 10 % loss: about 35 of 55 packets stayed lost, now 15 to 25).
+    const int waitMs = qEnvironmentVariableIsSet("TALQ_RX_LATENCY_MS")
+        ? qBound(0, qEnvironmentVariableIntValue("TALQ_RX_LATENCY_MS"), 2000) : 400;
+    if (waitMs > 0) g_object_set(m_webrtcbin, "latency", guint(waitMs), nullptr);
+
+    if (qEnvironmentVariableIntValue("TALQ_TEST_RX_DROP_PCT") > 0)
+        g_signal_connect(m_pipeline, "deep-element-added", G_CALLBACK(addTestNetworkLoss), nullptr);
+    m_rx = std::make_shared<RxCell>();
+    m_rx->who = "SubscribePipeline[" + m_remoteSessionId.left(12).toUtf8() + "]";
+    m_rxPrevFilled = 0;
+    if (GstElement *rtpbin = gst_bin_get_by_name(GST_BIN(m_webrtcbin), "rtpbin")) {
+        g_signal_connect_data(rtpbin, "new-jitterbuffer", G_CALLBACK(onNewJitterbuffer),
+                              new RxCellPtr(m_rx), [](gpointer p, GClosure *) { delete static_cast<RxCellPtr *>(p); },
+                              GConnectFlags(0));
+        gst_object_unref(rtpbin);
+    } else {
+        qWarning() << "SubscribePipeline: no rtpbin inside webrtcbin; lost screen packets will not be resent";
+    }
 
     // No negotiation-needed (we don't create offers)
     g_signal_connect(m_webrtcbin, "on-ice-candidate",
@@ -287,8 +398,8 @@ void SubscribePipeline::cleanup()
 // not-linked(-1) + a buffer-storm that freezes the app and times the call
 // out. Janus explicitly supports the subscriber shaping the offer SDP, so
 // we strip RTX/RED/ULPFEC and negotiate a plain H264 receive (the same
-// shape as the audio path, which works). Trade-off: no receive-leg
-// retransmission; PLI still drives keyframes and the HPB link is good.
+// shape as the audio path, which works). Lost packets are still resent, as
+// the original packets (onNewJitterbuffer).
 static QString stripReceiveRtxFec(const QString &sdp)
 {
     const QStringList lines = sdp.split(QRegularExpression("\r\n|\n"));
@@ -364,6 +475,10 @@ void SubscribePipeline::setRemoteOffer(const QString &sdpIn)
     if (!m_webrtcbin) return;
 
     const QString sdp = stripReceiveRtxFec(sdpIn);
+    {
+        std::lock_guard<std::mutex> lk(m_rx->mx);
+        m_rx->offer = talq::parseOfferNack(sdp.toStdString());
+    }
     qDebug() << "SubscribePipeline::setRemoteOffer — parsing SDP...";
     QByteArray sdpUtf8 = sdp.toUtf8();
     GstSDPMessage *sdpMsg;
@@ -738,7 +853,9 @@ void SubscribePipeline::createVideoChain(GstPad *pad, const gchar *encoding)
         }
         if (!self->m_rxStatsTimer) {
             self->m_rxStatsTimer = new QTimer(self);
-            self->m_rxStatsTimer->setInterval(10000);
+            // TALQ_RX_STATS_MS shortens it for a test, as for the camera.
+            self->m_rxStatsTimer->setInterval(qEnvironmentVariableIsSet("TALQ_RX_STATS_MS")
+                ? qBound(500, qEnvironmentVariableIntValue("TALQ_RX_STATS_MS"), 60000) : 10000);
             QObject::connect(self->m_rxStatsTimer, &QTimer::timeout, self,
                              &SubscribePipeline::logRxStats);
             self->m_rxStatsTimer->start();
@@ -748,11 +865,12 @@ void SubscribePipeline::createVideoChain(GstPad *pad, const gchar *encoding)
 
 // [SCREENRX] every 10 s: the screen stream's rtpjitterbuffer totals (webrtcbin does not name it,
 // so it is found by factory name), as deltas since the last line: packets pushed on, packets it
-// gave up on as lost, retransmissions it requested and the ones that arrived in time.
+// gave up on as lost, resends it asked for (one packet can be asked for several times), and the
+// packets that filled a gap (onVideoPacket).
 void SubscribePipeline::logRxStats()
 {
     if (!m_webrtcbin || !GST_IS_BIN(m_webrtcbin)) return;
-    quint64 pushed = 0, lost = 0, rtx = 0, rtxOk = 0;
+    quint64 pushed = 0, lost = 0, rtx = 0;
     bool found = false;
     GstIterator *it = gst_bin_iterate_recurse(GST_BIN(m_webrtcbin));
     if (!it) return;
@@ -768,13 +886,12 @@ void SubscribePipeline::logRxStats()
                 GstStructure *st = nullptr;
                 g_object_get(el, "stats", &st, nullptr);
                 if (st) {
-                    guint64 p = 0, l = 0, r = 0, ok = 0;
+                    guint64 p = 0, l = 0, r = 0;
                     gst_structure_get_uint64(st, "num-pushed", &p);
                     gst_structure_get_uint64(st, "num-lost", &l);
                     gst_structure_get_uint64(st, "rtx-count", &r);
-                    gst_structure_get_uint64(st, "rtx-success-count", &ok);
                     gst_structure_free(st);
-                    pushed += p; lost += l; rtx += r; rtxOk += ok;
+                    pushed += p; lost += l; rtx += r;
                     found = true;
                 }
             }
@@ -783,7 +900,7 @@ void SubscribePipeline::logRxStats()
         }
         case GST_ITERATOR_RESYNC:
             gst_iterator_resync(it);
-            pushed = lost = rtx = rtxOk = 0;
+            pushed = lost = rtx = 0;
             found = false;
             break;
         default:
@@ -796,14 +913,15 @@ void SubscribePipeline::logRxStats()
     if (!found) return;
     auto d = [](quint64 now, quint64 &prev) { const quint64 x = now - qMin(now, prev); prev = now; return x; };
     const quint64 dPushed = d(pushed, m_rxPrevPushed), dLost = d(lost, m_rxPrevLost);
-    const quint64 dRtx = d(rtx, m_rxPrevRtx), dRtxOk = d(rtxOk, m_rxPrevRtxOk);
+    const quint64 dRtx = d(rtx, m_rxPrevRtx);
+    const quint64 filled = m_rx->filled.load(std::memory_order_relaxed), dFilled = d(filled, m_rxPrevFilled);
     // lossPli: keyframe requests the loss path sent (#199), skipped: held back while the loss
     // was continuous. The 5 s timer's requests are not in it.
     const quint64 lossPli = m_lossPli->plis.load(std::memory_order_relaxed);
     const quint64 dLossPli = d(lossPli, m_rxPrevLossPli);
     qInfo().nospace() << "[SCREENRX] peer=" << m_remoteSessionId.left(12) << " pushed=" << pushed
-                      << "(+" << dPushed << ") lost=" << lost << "(+" << dLost << ") rtx=" << rtx
-                      << "(+" << dRtx << ") rtxOk=" << rtxOk << "(+" << dRtxOk << ")"
+                      << "(+" << dPushed << ") lost=" << lost << "(+" << dLost << ") asked=" << rtx
+                      << "(+" << dRtx << ") filled=" << filled << "(+" << dFilled << ")"
                       << " lossPli=" << lossPli << "(+" << dLossPli << ") skipped="
                       << m_lossPli->skipped.load(std::memory_order_relaxed);
 }

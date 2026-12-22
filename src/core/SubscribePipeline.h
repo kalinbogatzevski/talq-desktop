@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <gst/gst.h>
@@ -10,6 +11,7 @@
 #include "VideoFrameProvider.h"
 #include "FrameHandoff.h"
 #include "LossKeyframeRequest.h"
+#include "SubscriberNackPolicy.h"
 
 /**
  * Receive-only GStreamer webrtcbin pipeline for MCU subscription.
@@ -91,7 +93,19 @@ private:
     QTimer *m_pliTimer = nullptr;
     // 1.2.2 -- receive totals of the screen stream, logged every 10 s as [SCREENRX] (logRxStats).
     QTimer *m_rxStatsTimer = nullptr;
-    quint64 m_rxPrevPushed = 0, m_rxPrevLost = 0, m_rxPrevRtx = 0, m_rxPrevRtxOk = 0;
+    quint64 m_rxPrevPushed = 0, m_rxPrevLost = 0, m_rxPrevRtx = 0, m_rxPrevFilled = 0;
+public:
+    // What the streaming threads need to know about the received streams; each callback holds its own
+    // shared_ptr and never touches this object.
+    struct RxCell {
+        QByteArray who;                           // starts the log lines; set before PLAYING
+        std::mutex mx;                            // guards offer
+        std::vector<talq::OfferMediaNack> offer;  // the sender's offer, per m-section
+        std::atomic<int>     newest{-1};          // video: the newest sequence number seen
+        std::atomic<quint64> filled{0};           // video: packets that came after a newer one (a resend, or out of order)
+    };
+private:
+    std::shared_ptr<RxCell> m_rx{std::make_shared<RxCell>()};
     void logRxStats();
     // Keyframe requests on packet loss (#199), the camera receiver's code through
     // LossKeyframeRequest.h; see createVideoChain. Never null; start() makes a fresh cell per

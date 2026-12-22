@@ -122,6 +122,13 @@ QImage decodePicture(const QByteArray &bytes, int px)
     return reader.read();
 }
 
+// A link the server sent goes to the browser only when it is a page on the web, never to a program on this computer.
+bool isWebAddress(const QString &link)
+{
+    const QUrl u(link);
+    return (u.scheme() == QLatin1String("https") || u.scheme() == QLatin1String("http")) && !u.host().isEmpty();
+}
+
 // A person, as against a group or a team that is in the room as such.
 bool isPerson(const QString &actorType) { return actorType.isEmpty() || actorType == QLatin1String("users"); }
 
@@ -458,7 +465,7 @@ void ConversationInfoDialog::buildWindow()
     m_files->onClick = [this](const talq::LineList::Line &l, const QRect &) {
         if (l.id == kFurther) refreshSharedFiles();
         else if (l.number > 0)                  viewPicture(l.title, QStringLiteral("/index.php/core/preview?fileId=%1&x=2048&y=2048&a=1").arg(l.number));
-        else                                    QDesktopServices::openUrl(QUrl(l.id));
+        else if (isWebAddress(l.id))             QDesktopServices::openUrl(QUrl(l.id));
     };
     m_findFile = new QLineEdit(this);
     m_findFile->setPlaceholderText(tr("Find a file"));
@@ -1602,8 +1609,8 @@ void ConversationInfoDialog::refreshSharedFiles(int pages)
                 l.sub = parts.join(QStringLiteral("  \u00B7  "));
                 l.id = f.value("link").toString();
                 if (picture) l.number = id.toLongLong();   // shown here; anything else opens in the browser
-                l.click = l.number > 0 || !l.id.isEmpty();
-                l.tip = l.number > 0 ? tr("View %1").arg(l.title) : tr("Open %1 in the browser").arg(l.title);
+                l.click = l.number > 0 || isWebAddress(l.id);
+                l.tip = l.number > 0 ? tr("View %1").arg(l.title) : l.click ? tr("Open %1 in the browser").arg(l.title) : QString();
                 m_fileLines << l;
             }
         }

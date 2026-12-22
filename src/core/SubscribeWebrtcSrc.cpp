@@ -1,4 +1,5 @@
 #include "core/SubscribeWebrtcSrc.h"
+#include "core/RtcpVideoFirst.h"
 #include <QCoreApplication>
 #include <gst/rtp/gstrtpbuffer.h>  // GST_RTP_BUFFER_FLAG_RETRANSMISSION (#217 test drop)
 #include "core/VideoFrameProvider.h"
@@ -957,7 +958,7 @@ gboolean onSendingRtcp(GObject *, GstBuffer *buffer, gboolean early, gpointer us
     return FALSE;
 }
 
-void installVideoFirstRtcpNow(GstObject *rtpbin, guint session, guint videoSsrc, const QByteArray &tag)
+void installVideoFirstRtcpNow(GstObject *rtpbin, guint session, guint videoSsrc, const QByteArray &who)
 {
     GObject *rtpSession = nullptr;
     g_signal_emit_by_name(rtpbin, "get-internal-session", session, &rtpSession);
@@ -972,7 +973,7 @@ void installVideoFirstRtcpNow(GstObject *rtpbin, guint session, guint videoSsrc,
         g_signal_connect(rtpSession, "on-receiving-rtcp", G_CALLBACK(onReceivingRtcp), cell);
     }
     cell->videoSsrc.store(videoSsrc, std::memory_order_relaxed);
-    qInfo().nospace() << "SubscribeWebrtcSrc[" << tag.constData() << "]: RTCP reports put video ssrc "
+    qInfo().nospace() << who.constData() << ": RTCP reports put video ssrc "
                       << videoSsrc << " first, so the media server files them (and our NACKs) under"
                          " video (#217)" << (fresh ? "" : " [updated]");
     g_object_unref(rtpSession);
@@ -982,14 +983,14 @@ void installVideoFirstRtcpNow(GstObject *rtpbin, guint session, guint videoSsrc,
 // "get-internal-session" takes rtpbin's own lock, and rtpbin elsewhere takes those two in the
 // other order (SSRC removal, pt-map clear), so asking for the session here could deadlock.
 // Hand it to the main thread instead, as logReceiveStats already does.
-void installVideoFirstRtcp(GstElement *jb, guint session, guint videoSsrc, const QByteArray &tag)
+void installVideoFirstRtcp(GstElement *jb, guint session, guint videoSsrc, const QByteArray &who)
 {
     if (qEnvironmentVariable("TALQ_RTCP_VIDEO_FIRST") == QLatin1String("0")) return;
     GstObject *rtpbin = gst_element_get_parent(jb);              // the rtpbin inside webrtcbin; ref held
     if (!rtpbin) return;
     if (!QCoreApplication::instance()) { gst_object_unref(rtpbin); return; }
-    QMetaObject::invokeMethod(QCoreApplication::instance(), [rtpbin, session, videoSsrc, tag]() {
-        installVideoFirstRtcpNow(rtpbin, session, videoSsrc, tag);
+    QMetaObject::invokeMethod(QCoreApplication::instance(), [rtpbin, session, videoSsrc, who]() {
+        installVideoFirstRtcpNow(rtpbin, session, videoSsrc, who);
         gst_object_unref(rtpbin);
     }, Qt::QueuedConnection);
 }
@@ -1022,7 +1023,7 @@ void onNewJitterbuffer(GstElement *, GstElement *jb, guint session, guint ssrc, 
     gboolean after = FALSE;
     g_object_get(jb, "do-retransmission", &after, nullptr);
     if (kind == "video")
-        installVideoFirstRtcp(jb, session, ssrc, cell->tag);
+        installVideoFirstRtcp(jb, session, ssrc, "SubscribeWebrtcSrc[" + cell->tag + "]");
     if (kind == "video" && qEnvironmentVariableIsSet("TALQ_TEST_RX_DROP_PCT")) {
         if (GstPad *sink = gst_element_get_static_pad(jb, "sink")) {
             gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, testRxDropProbe,
@@ -1050,6 +1051,12 @@ bool readUintProp(GstElement *el, const char *prop, guint &out)
     return true;
 }
 } // namespace
+
+// RtcpVideoFirst.h, for the screen-share receiver. Outside the anonymous namespace, like the next one.
+void talq::rtcpvideo::install(GstElement *jitterbuffer, guint session, guint videoSsrc, const QByteArray &who)
+{
+    installVideoFirstRtcp(jitterbuffer, session, videoSsrc, who);
+}
 
 // The entry points LossKeyframeRequest.h declares, so the screen-share receiver
 // (SubscribePipeline) runs this same loss code. Outside the anonymous namespace above, or they

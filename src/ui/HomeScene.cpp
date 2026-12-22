@@ -207,17 +207,33 @@ void HomeScene::arrange()
     m_origin = QPointF(w - kArtW * m_scale, h - kArtH * m_scale);
 
     const int margin = w < 620 ? 24 : 48;
-    const int logo = m_logo.isNull() ? 0 : 36;
+    const int foot = 58, big = w < 620 ? 24 : 32;
+    int logo = m_logo.isNull() ? 0 : 36;
     int y = h < 460 ? 18 : margin - 8;
+    const int logoGap = h < 560 ? 12 : 26;
+    // The words stand above the planets when there is no sky beside them. A pane too low for both: the planets
+    // hang lower, and the house may sink out of sight; then the logo goes, and last the planets' names.
+    const bool above = at(kSpots[0].x - kSpots[0].r * 2, 0).x() < margin + 230;
+    m_head = m_named = true;
+    if (above) {
+        const auto wordsEnd = [&]() { return y + (logo ? logo + logoGap : 0) + qRound(big * 1.35) + 6 + 24 + 16 + 32; };
+        const auto drop = [&]() {
+            return qMax(0.0, wordsEnd() - at(0, kSpots[Video].y - kSpots[Video].r).y() + (m_named ? 46 : 8));
+        };
+        const auto room = [&]() {
+            return h - foot + 6 - at(0, kSpots[Fifth].y + kSpots[Fifth].r).y() - (m_named ? 50 : 6);
+        };
+        if (drop() > room()) { m_head = false; logo = 0; }
+        if (drop() > room()) m_named = false;
+        m_origin.ry() += qMax(0.0, qMin(drop(), room()));
+    }
     m_logoRect = QRect(margin, y, logo, logo);
-    if (logo) y += logo + (h < 560 ? 12 : 26);
+    if (logo) y += logo + logoGap;
 
     // The words' column ends before the first planet, or takes the width when it is all above them.
-    const double planetsTop = at(0, 250).y();
-    const bool above = at(kSpots[0].x - kSpots[0].r * 2, 0).x() < margin + 230;
+    const double planetsTop = qMin(at(0, 250).y(), at(0, kSpots[Notifications].y - kSpots[Notifications].r).y() - (m_named ? 46 : 0));
     const int column = above ? int(w) - 2 * margin
                              : qMin(390, int(at(kSpots[0].x - kSpots[0].r * 2, 0).x()) - margin);
-    const int big = w < 620 ? 24 : 32;
     // The greeting stands higher than the first planets and may be wider than the chats under it, but not reach the
     // planets that hang as high as it does.
     int wide = w < 620 ? int(w) - 2 * margin : qMax(column, int(w * 0.6) - margin);
@@ -227,7 +243,7 @@ void HomeScene::arrange()
 
     // As many chats as fit between the words and the line of light (or the planets), six at the most.
     constexpr int kRow = 60, kMost = 6;
-    const int foot = 58, waiting = int(m_waiting.size());
+    const int waiting = int(m_waiting.size());
     int left = margin, rowsWidth = column, top = y + 24 + 16;
     double bottom = qMin(h - foot - 12.0, above ? planetsTop : lineBottom(margin + column) - 14);
     int fits = qMax(0, int((bottom - top) / kRow));
@@ -303,7 +319,9 @@ void HomeScene::arrange()
             text = QRectF(x, c.y() + r + 8, qMin(double(words), w - 8 - x), 36);   // each stands lower than the next one's
         }
         m_words[i] = text;
-        m_planetButtons[i]->setGeometry(text.united(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)).adjusted(-8, -6, 8, 6).toAlignedRect());
+        const QRectF planet(c.x() - r, c.y() - r, 2 * r, 2 * r);
+        m_planetButtons[i]->setGeometry((m_named ? text.united(planet) : planet).adjusted(-8, -6, 8, 6).toAlignedRect());
+        m_planetButtons[i]->setToolTip(m_named ? QString() : m_planets[i].name + QStringLiteral(": ") + m_planets[i].word);
         m_planetButtons[i]->setAccessibleName(QObject::tr("%1: %2").arg(m_planets[i].name, m_planets[i].word));
         m_planetButtons[i]->setAccessibleDescription(m_planets[i].meaning);
     }
@@ -338,6 +356,7 @@ void HomeScene::renderBackdrop(bool smooth)
 {
     if (width() <= 0 || height() <= 0) return;
     const qreal dpr = devicePixelRatioF();
+    m_backdropAt = m_origin;
     m_backdrop = QPixmap(size() * dpr);
     m_backdrop.setDevicePixelRatio(dpr);
     QPainter p(&m_backdrop);
@@ -441,6 +460,7 @@ void HomeScene::drawPlanet(QPainter &p, int i, bool lit)
             p.drawEllipse(c, r + 4, r + 4);
         }
     }
+    if (!m_named) return;
     const QRectF t = m_words[i];
     const auto words = [&p](double x, double y, const QFont &f, const QColor &ink, const QString &text, double room) {
         p.setFont(f);
@@ -509,7 +529,7 @@ void HomeScene::drawWaiting(QPainter &p, const QRect &r, int i, bool)
 void HomeScene::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
-    if (m_backdrop.isNull()) renderBackdrop(true);
+    if (m_backdrop.isNull() || m_backdropAt != m_origin) renderBackdrop(true);
     p.drawPixmap(0, 0, m_backdrop);
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
 
@@ -528,13 +548,13 @@ void HomeScene::paintEvent(QPaintEvent *)
 
     for (int i = 0; i < PlanetCount; ++i) drawPlanet(p, i, m_planets[i].state == State::Well);
 
-    if (!m_logo.isNull() && !m_orgName.isEmpty()) {   // an organisation's logo is made for a light ground
+    if (m_head && !m_logo.isNull() && !m_orgName.isEmpty()) {   // an organisation's logo is made for a light ground
         p.setPen(Qt::NoPen);
         p.setBrush(kInk);
         p.drawRoundedRect(m_logoRect.adjusted(-5, -5, 5, 5), 10, 10);
     }
-    if (!m_logo.isNull()) p.drawPixmap(m_logoRect, m_logo);
-    if (!m_orgName.isEmpty()) {
+    if (m_head && !m_logo.isNull()) p.drawPixmap(m_logoRect, m_logo);
+    if (m_head && !m_orgName.isEmpty()) {
         p.setFont(sized(14, QFont::DemiBold));
         p.setPen(kInkSoft);
         p.drawText(m_logoRect.translated(m_logoRect.width() + 16, 0).adjusted(0, 0, 400, 0), Qt::AlignLeft | Qt::AlignVCenter, m_orgName);

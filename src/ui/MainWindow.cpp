@@ -976,10 +976,11 @@ void MainWindow::buildChatPage()
     m_statusPill->setFlat(true);
     m_statusPill->setCursor(Qt::PointingHandCursor);
     m_statusPill->setFocusPolicy(Qt::NoFocus);
-    m_statusPill->setToolTip(tr("Your status, home screen and theme"));
+    m_statusPill->setMinimumWidth(1);   // its text gives way to the buttons beside it (refreshStatusIndicator)
     connect(m_statusPill, &QPushButton::clicked, this, &MainWindow::openStatusPopover);
 
     auto *idCol = m_identityCol = new QWidget(profileBar);
+    idCol->installEventFilter(this);
     auto *idLay = new QVBoxLayout(idCol);
     idLay->setContentsMargins(0, 0, 0, 0);
     idLay->setSpacing(1);
@@ -995,13 +996,31 @@ void MainWindow::buildChatPage()
                       profileAvatar->height() - m_statusDot->height());
     m_statusDot->show();
 
-    auto *newChatBtn = m_newChatBtn = new QPushButton(QStringLiteral("\uE70F"), profileBar);  // a pencil: the plus beside it is for topics
+    // Home, New chat and Settings: one group, on screen in every form the list has (arrangeHeader).
+    m_navBox = new QWidget(profileBar);
+    auto *navLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_navBox);
+    navLayout->setContentsMargins(0, 0, 0, 0);
+    navLayout->setSpacing(4);
+    profileLayout->addWidget(m_navBox);
+
+    auto *homeBtn = new QPushButton(QStringLiteral("\uE80F"), m_navBox);
+    homeBtn->setObjectName("sbIcon");
+    homeBtn->setFixedSize(30, 30);
+    homeBtn->setFocusPolicy(Qt::NoFocus);
+    homeBtn->setToolTip(tr("Home"));
+    homeBtn->setAccessibleName(tr("Home"));
+    homeBtn->setCursor(Qt::PointingHandCursor);
+    navLayout->addWidget(homeBtn);
+    connect(homeBtn, &QPushButton::clicked, this, [this]() { emit m_sidebar->homeRequested(); });
+
+    auto *newChatBtn = new QPushButton(QStringLiteral("\uE70F"), m_navBox);  // a pencil: the plus beside it is for topics
     newChatBtn->setObjectName("sbIcon");
     newChatBtn->setFixedSize(30, 30);
     newChatBtn->setFocusPolicy(Qt::NoFocus);
     newChatBtn->setToolTip(tr("New chat"));
+    newChatBtn->setAccessibleName(tr("New chat"));
     newChatBtn->setCursor(Qt::PointingHandCursor);
-    profileLayout->addWidget(newChatBtn);
+    navLayout->addWidget(newChatBtn);
     // Left-click starts a new conversation; right-click offers Note to self.
     //
     // Note to self is a real Talk conversation (room type 6) that TalQ has
@@ -1031,14 +1050,14 @@ void MainWindow::buildChatPage()
         });
     });
 
-    m_settingsBtn = new QPushButton(QStringLiteral("\uE713"), profileBar);     // Settings (gear)
-    auto *settingsBtn = m_settingsBtn;
+    auto *settingsBtn = new QPushButton(QStringLiteral("\uE713"), m_navBox);     // Settings (gear)
     settingsBtn->setObjectName("sbIcon");
     settingsBtn->setFixedSize(30, 30);
     settingsBtn->setFocusPolicy(Qt::NoFocus);
     settingsBtn->setToolTip(tr("Settings"));
+    settingsBtn->setAccessibleName(tr("Settings"));
     settingsBtn->setCursor(Qt::PointingHandCursor);
-    profileLayout->addWidget(settingsBtn);
+    navLayout->addWidget(settingsBtn);
 
     connect(settingsBtn, &QPushButton::clicked, this, [this]() {
         openSettings();
@@ -2960,12 +2979,14 @@ void MainWindow::buildChatPage()
         const int width = saved ? m_splitter->sizes().value(0) : 280;
         if (width == 0 && !m_settings.contains(talq::topicview::listModeKey()))
             m_settings.setValue(talq::topicview::listModeKey(), talq::topicview::id(talq::topicview::ListMode::Icons));
-        m_settings.setValue(QStringLiteral("Sidebar/width"), width >= 200 ? width : 280);
+        m_settings.setValue(QStringLiteral("Sidebar/width"), width >= talq::topicview::kListMin ? width : 280);
     }
     m_splitter->setCollapsible(1, false);
     m_splitter->setCollapsible(2, false);
     if (talq::topicview::listMode(m_settings) == talq::topicview::ListMode::Icons)
         showSidebarSqueezed(true);
+    else
+        arrangeHeader();
     // Again once the window has its size: until then the splitter is too small to give it.
     QTimer::singleShot(0, this, &MainWindow::applyTopicView);
     connect(m_splitter, &QSplitter::splitterMoved, this,
@@ -3884,6 +3905,9 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         if (QApplication::mouseButtons() == Qt::NoButton)
             m_buttonHeldBySynthesizedPress = false;
         break;
+    case QEvent::Resize:
+        if (obj == m_identityCol) refreshStatusIndicator();   // another width shows more or less of it
+        break;
     default:
         break;
     }
@@ -3988,7 +4012,7 @@ void MainWindow::showSidebarSqueezed(bool rail)
     showListLooks(rail);
     placeSidebar();
     m_splitter->setCollapsible(0, !rail);
-    m_sidebarHost->setMinimumWidth(rail ? railWidth() : 200);
+    m_sidebarHost->setMinimumWidth(rail ? railWidth() : talq::topicview::kListMin);
     m_sidebarHost->setMaximumWidth(rail ? railWidth() : 500);
     // Under the mouse already: it opens when that comes back, not now.
     m_peekArmed = !rail;
@@ -4006,7 +4030,6 @@ void MainWindow::showListLooks(bool rail)
 
     for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_unreadBtn, m_filterBtn, m_railBtn })
         if (w) w->setVisible(!rail);
-    m_newChatBtn->setVisible(!rail);
     m_identityCol->setVisible(!rail && !m_stripOn);
     nameChatList(rail);
     m_railSearchBtn->setVisible(rail);
@@ -4027,10 +4050,14 @@ void MainWindow::arrangeHeader()
         row->addWidget(w);
         w->show();
     };
+    // Side by side over the whole list, one under the other at the foot of the icons.
+    const bool stacked = m_sidebarSqueezed;
+    static_cast<QBoxLayout *>(m_navBox->layout())->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    m_navBox->setFixedSize(stacked ? QSize(30, 98) : QSize(98, 30));
     if (m_stripOn) {
         // The user is on the strip; here stands whose chats these are.
         m_folderStrip->setHead(m_profileAvatarLabel);
-        m_folderStrip->setFoot(m_settingsBtn);
+        m_folderStrip->setFoot(m_navBox);
     } else {
         m_folderStrip->setHead(nullptr);
         m_folderStrip->setFoot(nullptr);
@@ -4040,15 +4067,14 @@ void MainWindow::arrangeHeader()
             m_profileAvatarLabel->show();
         }
     }
-    put(top, m_newChatBtn);
     if (!m_stripOn) {
         if (m_sidebarSqueezed) {
             auto *under = static_cast<QHBoxLayout *>(m_listFoot->layout());
-            if (m_settingsBtn->parentWidget() != m_listFoot) m_settingsBtn->setParent(m_listFoot);
-            under->insertWidget(0, m_settingsBtn);
-            m_settingsBtn->show();
+            if (m_navBox->parentWidget() != m_listFoot) m_navBox->setParent(m_listFoot);
+            under->insertWidget(0, m_navBox);
+            m_navBox->show();
         } else {
-            put(top, m_settingsBtn);
+            put(top, m_navBox);
         }
     }
     put(top, m_railBtn);
@@ -4317,7 +4343,7 @@ void MainWindow::endGlide()
 
 int MainWindow::fullSidebarWidth() const
 {
-    return qBound(200, m_settings.value(QStringLiteral("Sidebar/width"), 280).toInt(), 500);
+    return qBound(talq::topicview::kListMin, m_settings.value(QStringLiteral("Sidebar/width"), 280).toInt(), 500);
 }
 
 void MainWindow::topicPicked(int threadId, const QString &title)
@@ -5577,7 +5603,9 @@ void MainWindow::restyleChrome()
     if (m_sidebarCol)
         for (auto *b : m_sidebarCol->findChildren<QPushButton*>(QStringLiteral("sbIcon")))
             b->setStyleSheet(iconQSS);
-    if (m_settingsBtn) m_settingsBtn->setStyleSheet(iconQSS);     // on the strip it is no child of the list
+    if (m_navBox)     // on the strip it is no child of the list
+        for (auto *b : m_navBox->findChildren<QPushButton*>())
+            b->setStyleSheet(iconQSS);
 
     // Filter trigger: tint accent while a non-default sort/filter is active so
     // the funnel reads as "engaged" without opening the menu.
@@ -6420,15 +6448,23 @@ void MainWindow::refreshStatusIndicator()
     if (!msg.isEmpty())
         text = (icon.isEmpty() ? QString() : icon + QLatin1Char(' ')) + msg;
 
-    QFontMetrics fm(m_statusPill->font());
-    const QString elided = fm.elidedText(text, Qt::ElideRight, 150);
-    m_statusPill->setText(QStringLiteral("● ") + elided + QStringLiteral("  ▾"));
     PainterTheme th(m_themeId, m_fontScale);
-    m_statusPill->setStyleSheet(QStringLiteral(
+    const QString sheet = QStringLiteral(
         "#sbStatusPill { color:%1; background:transparent; border:none;"
         " text-align:left; padding:0; font-size:11px; }"
         "#sbStatusPill:hover { color:%2; }")
-        .arg(c.name(), th.textPrimary.name(QColor::HexRgb)));
+        .arg(c.name(), th.textPrimary.name(QColor::HexRgb));
+    if (sheet != m_statusPill->styleSheet()) m_statusPill->setStyleSheet(sheet);
+
+    // As much of it as there is room for; the arrow goes first. All of it is in the tooltip.
+    m_statusPill->ensurePolished();
+    const QFontMetrics fm = m_statusPill->fontMetrics();
+    const QString disc = QStringLiteral("● "), arrow = QStringLiteral("  ▾");
+    const int room = m_identityCol->width() - 2 - fm.horizontalAdvance(disc);
+    const bool whole = fm.horizontalAdvance(text + arrow) <= room;
+    m_statusPill->setText(disc + (whole ? text + arrow : fm.elidedText(text, Qt::ElideRight, room)));
+    m_statusPill->setToolTip((whole ? QString() : text.toHtmlEscaped() + QStringLiteral("<br>"))
+                             + tr("Your status, home screen and theme"));
 }
 
 void MainWindow::moveEvent(QMoveEvent *)

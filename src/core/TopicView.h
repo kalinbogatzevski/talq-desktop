@@ -65,6 +65,7 @@ inline int columnWidth(int total, int listWidth, int wanted)
 // The chat list: whole, or a strip of pictures and counters, or (the default) the strip only while the
 // topics of the open chat stand beside it.
 enum class ListMode { Full, WithTopics, Icons };
+constexpr int kListMin = 260;       // the whole list: the own picture and the buttons beside it fit
 constexpr int kRailWidth = 84;      // a row's picture where the whole list has it, and room for the scrollbar
 
 inline QString listModeKey() { return QStringLiteral("Sidebar/listMode"); }

@@ -482,7 +482,7 @@ private:
     class FolderStrip *m_folderStrip = nullptr;
     bool m_stripOn = false;                  // the layout has it (m_stripShown may still slide)
     QLabel *m_listTitle = nullptr;
-    QWidget *m_listFoot = nullptr;           // the settings under the icons, where there is no strip
+    QWidget *m_listFoot = nullptr;           // Home, New chat and Settings under the icons, where there is no strip
     int  m_stripShown = 0;                   // how much of the folders' strip is out
     QTimer m_stripRefresh;
     QWidget *m_sidebarCol = nullptr;         // ...the list lies over it (placeSidebar), so it can be wider
@@ -501,7 +501,7 @@ private:
     QPushButton *m_statusPill = nullptr;     // glanceable "● Online ▾" readout
     StatusDot *m_statusDot = nullptr;        // overlay on own avatar
     StatusPopover *m_statusPopover = nullptr;
-    QPushButton *m_settingsBtn = nullptr;
+    QWidget *m_navBox = nullptr;             // Home, New chat, Settings
     QWidget *m_profileBar = nullptr;
     QWidget *m_searchRow = nullptr;
     QPushButton *m_filterBtn = nullptr;     // sidebar sort/filter menu trigger
@@ -810,7 +810,6 @@ private:
     bool m_topicViewPending = false;       // applyTopicView() is queued
     QPushButton *m_railBtn = nullptr;      // in the whole chat list: minify it, or keep it open
     QPushButton *m_railSearchBtn = nullptr;   // in the list as icons, where the search field starts
-    QPushButton *m_newChatBtn = nullptr;
     QWidget *m_identityCol = nullptr;      // name and status beside the avatar
     QAction *m_railAct = nullptr;
     CloseBehavior::Mode m_closeBehavior = CloseBehavior::Mode::MinimizeToTaskbar;  // what X does

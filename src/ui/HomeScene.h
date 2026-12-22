@@ -94,6 +94,7 @@ private:
     void tell();                                  // the painted words, for a screen reader
 
     QPixmap m_painting, m_backdrop;
+    QPointF m_backdropAt;                         // m_origin when it was painted
     double m_scale = 1;
     QPointF m_origin;
     QTimer m_smooth;
@@ -111,6 +112,8 @@ private:
     SceneButton *m_more = nullptr, *m_releaseButton = nullptr, *m_newsButton = nullptr;
     QRect m_greetingRect, m_leadRect, m_logoRect, m_sentenceRect;
     int m_rows = 0;
+    bool m_head = true;                           // the logo has room
+    bool m_named = true;                          // the planets' words have room
     bool m_low = false;                           // the chats stand at the foot, under the line of light
     QRect m_lowGround;
     QRectF m_words[PlanetCount];                  // where each planet's two lines stand
