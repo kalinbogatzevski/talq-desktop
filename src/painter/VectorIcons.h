@@ -160,6 +160,31 @@ inline void draw(QPainter &p, const QString &id, const QRectF &box,
         p.drawLine(QPointF(4.5, 5.5), QPointF(16, 5.5));
         p.drawLine(QPointF(4.5, 12), QPointF(19.5, 12));
         p.drawLine(QPointF(4.5, 18.5), QPointF(10.5, 18.5));
+    } else if (id == "sticker") {
+        // A square that peels off at its corner, with a smile.
+        QPainterPath s;
+        s.moveTo(14, 20.5);
+        s.lineTo(7.5, 20.5);
+        s.quadTo(3.5, 20.5, 3.5, 16.5);
+        s.lineTo(3.5, 7.5);
+        s.quadTo(3.5, 3.5, 7.5, 3.5);
+        s.lineTo(16.5, 3.5);
+        s.quadTo(20.5, 3.5, 20.5, 7.5);
+        s.lineTo(20.5, 14);
+        s.closeSubpath();
+        p.drawPath(s);
+        QPainterPath peel;
+        peel.moveTo(14, 20.5);
+        peel.lineTo(14, 17);
+        peel.quadTo(14, 14, 17, 14);
+        peel.lineTo(20.5, 14);
+        p.drawPath(peel);
+        p.drawLine(QPointF(8.6, 8.4), QPointF(8.6, 9.6));
+        p.drawLine(QPointF(15.0, 8.4), QPointF(15.0, 9.6));
+        QPainterPath smile;
+        smile.moveTo(8.2, 13);
+        smile.quadTo(10.2, 15.2, 12.4, 14.4);
+        p.drawPath(smile);
     } else if (id == "search") {
         p.drawEllipse(QRectF(4, 4, 12, 12));
         p.drawLine(QPointF(14.5, 14.5), QPointF(20.5, 20.5));

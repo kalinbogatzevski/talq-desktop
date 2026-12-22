@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.12.2 LANGUAGES CXX)
+project(talq VERSION 1.13.0 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -115,6 +115,8 @@ qt_add_executable(talq
     src/models/Message.cpp
     src/models/ConversationListModel.cpp
     src/models/MessageListModel.cpp
+    src/core/StickerStore.h
+    src/core/StickerStore.cpp
     src/models/ThreadListModel.cpp
     src/models/TopicSeenSync.cpp
     src/core/PublishPipeline.cpp
@@ -223,6 +225,8 @@ qt_add_executable(talq
     src/ui/NotificationStack.cpp
     src/ui/EmojiPickerWidget.h
     src/ui/EmojiPickerWidget.cpp
+    src/ui/StickerPicker.h
+    src/ui/StickerPicker.cpp
     src/ui/ImageViewerDialog.h
     src/ui/ImageViewerDialog.cpp
     src/ui/VideoSurface.h
@@ -289,6 +293,7 @@ qt_add_executable(talq
     resources/sounds.qrc
     resources/backgrounds.qrc
     resources/patterns.qrc
+    resources/stickers.qrc
     resources/splash.qrc
     resources/home.qrc
     ${CMAKE_CURRENT_BINARY_DIR}/talq.rc

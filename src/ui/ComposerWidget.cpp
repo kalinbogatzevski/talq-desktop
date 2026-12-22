@@ -4,6 +4,7 @@
 #include "core/MultiFileLogic.h"
 #include "core/UpdateInstallGatePolicy.h"
 #include "EmojiPickerWidget.h"
+#include "StickerPicker.h"
 #include "NextcloudFilePickerDialog.h"
 #include "painter/PainterTheme.h"
 #include "painter/ClickFocusGuard.h"
@@ -254,6 +255,13 @@ ComposerWidget::ComposerWidget(QWidget *parent)
     m_emojiBtn->setToolTip(tr("Emoji"));
     layout->addWidget(m_emojiBtn);
     connect(m_emojiBtn, &QAbstractButton::clicked, this, &ComposerWidget::openEmojiPicker);
+
+    m_stickerBtn = new TalqIconButton(QStringLiteral("sticker"), this);
+    m_stickerBtn->setFixedSize(34, 34);
+    m_stickerBtn->setToolTip(tr("Stickers"));
+    m_stickerBtn->setAccessibleName(tr("Stickers"));
+    layout->addWidget(m_stickerBtn);
+    connect(m_stickerBtn, &QAbstractButton::clicked, this, &ComposerWidget::openStickers);
 
     m_sendBtn = new TalqIconButton(QStringLiteral("send"), this);
     m_sendBtn->setText(QStringLiteral("\uE724"));           // send
@@ -1388,6 +1396,24 @@ void ComposerWidget::openScheduleMenu()
     scheduleAt(sendAt.toSecsSinceEpoch(), roomAtOpen);
 }
 
+void ComposerWidget::openStickers()
+{
+    if (!m_stickers) {
+        m_stickers = new StickerPicker(this->window());
+        m_stickers->setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+        connect(m_stickers, &StickerPicker::picked, this, [this](const QString &key) {
+            m_stickers->close();
+            emit stickerPicked(key);
+        });
+    }
+    m_stickers->refresh();
+    const QPoint anchor = m_stickerBtn->mapToGlobal(QPoint(0, 0));
+    m_stickers->move(anchor.x() - m_stickers->width() + m_stickerBtn->width(), anchor.y() - m_stickers->height() - 4);
+    m_stickers->show();
+    m_stickers->raise();
+    m_stickers->activateWindow();
+}
+
 void ComposerWidget::openEmojiPicker()
 {
     if (!m_picker) {
@@ -1883,6 +1909,7 @@ void ComposerWidget::setRecordingState(bool recording)
 
     m_input->setVisible(!recording);
     m_emojiBtn->setVisible(!recording);
+    m_stickerBtn->setVisible(!recording);
     updatePollButton();
     m_sendBtn->setVisible(!recording);
     // Attach stays VISIBLE (just disabled) so the button beside it does not

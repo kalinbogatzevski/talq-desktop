@@ -1,4 +1,5 @@
 #include "ChatPainter.h"
+#include "core/StickerStore.h"
 #include "core/AudioPlayer.h"
 #include "core/PollCardService.h"
 #include "painter/ChatClock.h"
@@ -255,6 +256,13 @@ void ChatPainter::setModel(MessageListModel *mdl)
     }
 
     m_model = mdl;
+    // A set that came just now turns the emoji of its stickers into their pictures.
+    disconnect(&talq::stickers::Store::instance(), nullptr, this, nullptr);
+    connect(&talq::stickers::Store::instance(), &talq::stickers::Store::changed, this, [this]() {
+        clearLayoutCaches();
+        rebuildKeepingAnchor();
+        update();
+    });
     m_linkPreviews->setApi(m_model ? m_model->api() : nullptr);
     m_transcripts->setApi(m_model ? m_model->api() : nullptr);
     m_polls->setApi(m_model ? m_model->api() : nullptr);
@@ -1147,6 +1155,7 @@ QVariantMap ChatPainter::variantMapFromLayout(const MessageLayout &ml) const
         {"isOwn", ml.isOwn},
         {"actorName", ml.actorName},
         {"messageText", ml.bodyHtml},
+        {"sticker", ml.sticker},
         {"timeString", ml.timeString},
         // Seconds since the epoch. timeString is "HH:mm" only; anything that
         // writes a message out of the app (the selection bar's Copy) needs the
@@ -1513,6 +1522,7 @@ static QString makeLayoutCacheKey(QAbstractListModel *model, int modelRow,
         + QString::number(get(MessageListModel::FileIdRole).toInt()) + '|'
         + QString::number(get(MessageListModel::FilePermissionsRole).toInt()) + '|'
         + get(MessageListModel::MessageTypeRole).toString() + '|'
+        + talq::stickers::keyFromReference(get(MessageListModel::ReferenceIdRole).toString()) + '|'
         + get(MessageListModel::SendStatusRole).toString() + '|'
         + get(MessageListModel::FileMimeRole).toString() + '|'
         // A video with a server preview is laid out as a poster, one without as a pill.
@@ -1532,6 +1542,7 @@ static void translateLayoutY(MessageLayout &ml, qreal dy)
     ml.nameRect.translate(0, dy);
     ml.bodyRect.translate(0, dy);
     ml.bubbleRect.translate(0, dy);
+    ml.stickerRect.translate(0, dy);
     ml.timeRect.translate(0, dy);
     ml.quoteRect.translate(0, dy);
     ml.fileRect.translate(0, dy);
@@ -3670,6 +3681,8 @@ void ChatPainter::paintOwnMessage(QPainter *p, const MessageLayout &ml, qreal of
 
     // Poll card (see paintPollCard for why it is not interactive here)
     paintPollCard(p, ml, offsetY);
+    if (!ml.sticker.isEmpty())
+        paintSticker(p, ml, offsetY);
 
     // Body text, its selection highlight, its emoji (paintMessageBody)
     paintMessageBody(p, ml, offsetY);
@@ -3817,6 +3830,8 @@ void ChatPainter::paintOtherMessage(QPainter *p, const MessageLayout &ml, qreal 
 
     // Poll card (see paintPollCard for why it is not interactive here)
     paintPollCard(p, ml, offsetY);
+    if (!ml.sticker.isEmpty())
+        paintSticker(p, ml, offsetY);
 
     // Body text, its selection highlight, its emoji (paintMessageBody)
     paintMessageBody(p, ml, offsetY);
@@ -3837,6 +3852,24 @@ void ChatPainter::paintOtherMessage(QPainter *p, const MessageLayout &ml, qreal 
             : ml.timeString;
         p->drawText(tr, Qt::AlignRight | Qt::AlignVCenter, timeLabel);
     }
+}
+
+// ─── Sticker ───────────────────────────────────────
+
+void ChatPainter::paintSticker(QPainter *p, const MessageLayout &ml, qreal offsetY)
+{
+    const QRectF r = ml.stickerRect.translated(0, offsetY);
+    if (ml.messageId == m_highlightMessageId && m_highlightTimer && m_highlightTimer->isActive()) {
+        p->setPen(Qt::NoPen);
+        p->setBrush(QColor(m_theme.accent.red(), m_theme.accent.green(), m_theme.accent.blue(), 50));
+        p->drawRoundedRect(r, PainterTheme::radiusNormal, PainterTheme::radiusNormal);
+    }
+    const QPixmap pm = talq::stickers::Store::instance().pixmap(ml.sticker, qRound(r.width() * devicePixelRatioF()));
+    if (pm.isNull()) return;
+    p->save();
+    p->setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p->drawPixmap(r, pm, QRectF(pm.rect()));
+    p->restore();
 }
 
 // ─── Message body ──────────────────────────────────
@@ -5110,6 +5143,9 @@ QRectF ChatPainter::hoverBarReactRect(const MessageLayout &ml) const
     if (ml.imageBubble && !ml.bubbleRect.isNull()) {
         refTop    = ml.bubbleRect.top();
         refBottom = ml.bubbleRect.bottom();
+    } else if (!ml.stickerRect.isNull()) {
+        refTop    = ml.stickerRect.top();
+        refBottom = ml.stickerRect.bottom();
     } else if (!ml.bodyRect.isNull()) {
         refTop    = ml.bodyRect.top();
         refBottom = ml.bodyRect.bottom();

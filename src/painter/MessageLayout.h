@@ -159,6 +159,10 @@ struct MessageLayout
     // a scrim. Set by LayoutEngine; consumed by ChatPainter.
     bool imageBubble = false;
 
+    // A sticker (core/StickerStore.h): its key, and where the picture stands. No bubble around it.
+    QString sticker;
+    QRectF stickerRect;
+
     // Link previews. previewUrls are the addresses in the message that MAY get a
     // card (the painter asks the server about those that scroll into view);
     // linkCards are the ones the server has answered for, each with its rect.

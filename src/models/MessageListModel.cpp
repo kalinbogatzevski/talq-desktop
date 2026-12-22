@@ -1,5 +1,6 @@
 #include "core/AlbumLogic.h"
 #include "core/ClientRef.h"
+#include "core/StickerStore.h"
 #include "core/DownloadMark.h"
 #include "core/ForwardLogic.h"
 #include "core/LocalFileName.h"
@@ -2569,7 +2570,8 @@ void MessageListModel::sendMessage(const QString &text, int replyToId, bool sile
 }
 
 void MessageListModel::queueTextForRoom(const QString &token, const QString &actualText,
-                                         int replyToId, bool silent, int threadId, bool forward)
+                                         int replyToId, bool silent, int threadId, bool forward,
+                                         const QString &reference)
 {
     emit userSentTo(token);
 
@@ -2591,7 +2593,7 @@ void MessageListModel::queueTextForRoom(const QString &token, const QString &act
     // 24 stores a duplicate (no server-side dedup). A re-send therefore goes
     // through the outbox's history check first (see the header).
     // It also says which app sent the message (core/ClientRef.h).
-    const QString referenceId = talq::clientref::make();
+    const QString referenceId = reference.isEmpty() ? talq::clientref::make() : reference;
 
     // Everything needed to send this message again, exactly as it is sent now.
     OutboxEntry entry;
@@ -4845,6 +4847,21 @@ void MessageListModel::sendMessageToToken(const QString &targetToken, const QStr
 {
     if (targetToken.isEmpty() || text.trimmed().isEmpty()) return;
     queueTextForRoom(targetToken, text, 0, false, 0, true);
+}
+
+void MessageListModel::sendSticker(const QString &key, int replyToId)
+{
+    const auto *s = talq::stickers::Store::instance().find(key);
+    if (!s || m_token.isEmpty()) return;
+    // The emoji as it is, with no bot's name in front: TalQ draws the picture only for exactly this text.
+    queueTextForRoom(m_token, s->emoji, replyToId, false, m_threadId, false, talq::stickers::makeReference(key));
+}
+
+void MessageListModel::forwardSticker(const QString &targetToken, const QString &key)
+{
+    const auto *s = talq::stickers::Store::instance().find(key);
+    if (!s || targetToken.isEmpty()) return;
+    queueTextForRoom(targetToken, s->emoji, 0, false, 0, true, talq::stickers::makeReference(key));
 }
 
 void MessageListModel::setConversationListModel(ConversationListModel *c)

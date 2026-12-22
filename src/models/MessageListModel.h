@@ -309,6 +309,9 @@ public:
     Q_INVOKABLE void refresh();  // trigger immediate poll for read status, new messages
     // Forward text to any room, through that room's send outbox (see sendMessage).
     Q_INVOKABLE void sendMessageToToken(const QString &targetToken, const QString &text);
+    // A sticker (core/StickerStore.h) in the open room (and its open topic), or forwarded to another one.
+    void sendSticker(const QString &key, int replyToId);
+    void forwardSticker(const QString &targetToken, const QString &key);
     // 0.65.3 — forward an attachment by re-sharing its path into another
     // conversation. Talk 24 has no forward endpoint, so this is what
     // forwarding a file actually is; before this, a forwarded image arrived
@@ -737,7 +740,7 @@ private:
     void startAttempt(int tempId);
     // The outbox's way in, for a composer send (the open room) and a forward (any room).
     void queueTextForRoom(const QString &token, const QString &text, int replyToId,
-                          bool silent, int threadId, bool forward);
+                          bool silent, int threadId, bool forward, const QString &reference = QString());
     void noteForwardGivenUp(const OutboxEntry &e);
     void onAttemptSlow(int tempId, quint64 seq);
     void onAttemptFinished(int tempId, quint64 seq, const QString &token, bool ok,

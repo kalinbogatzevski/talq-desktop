@@ -1,0 +1,89 @@
+{
+ "v": 1,
+ "id": "fox",
+ "name": "Fox",
+ "author": "TalQ",
+ "licence": "CC BY 4.0",
+ "stickers": [
+  {
+   "id": "hello",
+   "emoji": "👋",
+   "name": "Hello"
+  },
+  {
+   "id": "laugh",
+   "emoji": "😂",
+   "name": "Laughing"
+  },
+  {
+   "id": "love",
+   "emoji": "😍",
+   "name": "In love"
+  },
+  {
+   "id": "thumbsup",
+   "emoji": "👍",
+   "name": "Thumbs up"
+  },
+  {
+   "id": "cry",
+   "emoji": "😢",
+   "name": "Crying"
+  },
+  {
+   "id": "angry",
+   "emoji": "😠",
+   "name": "Angry"
+  },
+  {
+   "id": "sleep",
+   "emoji": "😴",
+   "name": "Asleep"
+  },
+  {
+   "id": "coffee",
+   "emoji": "☕",
+   "name": "Coffee"
+  },
+  {
+   "id": "party",
+   "emoji": "🎉",
+   "name": "Party"
+  },
+  {
+   "id": "think",
+   "emoji": "🤔",
+   "name": "Thinking"
+  },
+  {
+   "id": "shock",
+   "emoji": "😱",
+   "name": "Shocked"
+  },
+  {
+   "id": "cool",
+   "emoji": "😎",
+   "name": "Cool"
+  },
+  {
+   "id": "thanks",
+   "emoji": "🙏",
+   "name": "Thank you"
+  },
+  {
+   "id": "work",
+   "emoji": "💻",
+   "name": "At work"
+  },
+  {
+   "id": "no",
+   "emoji": "🙅",
+   "name": "No"
+  },
+  {
+   "id": "hug",
+   "emoji": "🤗",
+   "name": "A hug"
+  }
+ ]
+}

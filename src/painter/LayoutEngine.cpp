@@ -1,6 +1,7 @@
 #include "LayoutEngine.h"
 #include "core/AlbumLogic.h"
 #include "core/ClientRef.h"
+#include "core/StickerStore.h"
 #include "BodyDoc.h"
 #include "core/EmojiData.h"
 #include "models/MessageListModel.h"
@@ -57,6 +58,12 @@ static void readModelRow(MessageLayout &ml, QAbstractListModel *model, int model
     ml.fileEtag = model->data(idx, MessageListModel::FileEtagRole).toString();
 
     ml.isOwn = (ml.actorId == myUserId);
+
+    if (!ml.hasFile && !ml.isSystem && ml.pollId <= 0) {
+        const QString ref = model->data(idx, MessageListModel::ReferenceIdRole).toString();
+        if (ref.startsWith(QLatin1String("talq-st/")))
+            ml.sticker = talq::stickers::Store::instance().keyForMessage(ref, QString(ml.bodyHtml).remove(s_htmlTagRe));
+    }
 }
 
 // Where the emoji clusters of the body are (read-only; no document mutation).
@@ -246,6 +253,33 @@ MessageLayout LayoutEngine::computeLayout(
         qreal nameW = qMin((qreal)fmName.horizontalAdvance(ml.actorName) + 4, maxContentW + 2 * bubblePadX);
         ml.nameRect = QRectF(bubbleLeft, y, nameW, nameH);
         y += nameH + 4;
+    }
+
+    // ── Sticker ──
+    // The picture alone, on the chat's own ground; an answered message above it, pills and the time under it.
+    if (!ml.sticker.isEmpty()) {
+        const qreal side = qMin<qreal>(160.0, maxContentW + 2 * bubblePadX);
+        qreal w = side;
+        if (!ml.replyToText.isEmpty()) {
+            const int quoteH = fmTime.height() * 2 + 12;
+            const qreal quoteW = fmTime.horizontalAdvance(ml.replyToAuthor + ": " + ml.replyToText) + 20;
+            w = qBound(side, quoteW, qMax(side, maxContentW));
+            ml.quoteRect = QRectF(bubbleLeft, y, w, quoteH);
+            y += quoteH + 4;
+        }
+        ml.stickerRect = QRectF(bubbleLeft, y, side, side);
+        y += side + 2;
+        if (!ml.reactions.isEmpty()) {
+            w = qMax(w, qMin<qreal>(260.0, maxContentW));
+            ml.reactBarRect = QRectF(bubbleLeft, y + 2, w, 24);
+            y += 28;
+        }
+        const qreal timeRoom = qMax(side, timeW);
+        ml.timeRect = QRectF(bubbleLeft + timeRoom - timeW, y, timeW, fmTime.height());
+        y += fmTime.height() + 4;
+        ml.contentRight = bubbleLeft + side;
+        ml.totalHeight = y - startY;
+        return ml;
     }
 
     // ── Edge-to-edge image bubble ──

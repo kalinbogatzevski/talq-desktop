@@ -4,6 +4,7 @@
 #include "core/Organisation.h"
 #include "CallWindow.h"
 #include "IncomingCallCard.h"
+#include "core/StickerStore.h"
 #include "SettingsDialog.h"
 #include "CodenameBlurb.h"
 #include "CodenameAboutDialog.h"
@@ -228,6 +229,11 @@ void MainWindow::forwardOneMessage(const QVariantMap &msg, const QString &target
             msg.value("fileName").toString(),
             m_messages->fileCaptionFor(msg.value("messageId").toInt()),
             msg.value("filePermissions").toInt(), targetToken);
+        return;
+    }
+
+    if (const QString sticker = msg.value("sticker").toString(); !sticker.isEmpty()) {
+        m_messages->forwardSticker(targetToken, sticker);
         return;
     }
 
@@ -2192,6 +2198,50 @@ void MainWindow::buildChatPage()
         m_replyToText.clear();
         m_composer->hideReplyBar();
     });
+    // A sticker goes at once and takes the armed reply with it; what is typed in the box stays.
+    connect(m_composer, &ComposerWidget::stickerPicked, this, [this](const QString &key) {
+        m_topicPullToken.clear();
+        talq::stickers::Store::instance().noteUsed(key);
+        m_messages->sendSticker(key, m_replyToId);
+        m_replyToId = 0;
+        m_replyToAuthor.clear();
+        m_replyToText.clear();
+        m_composer->hideReplyBar();
+        m_chatPainter->dismissUnreadSeparator();
+    });
+    // Where sticker sets come from: the user's own server, or the public repository. No login goes to the second.
+    auto *stickerNam = new QNetworkAccessManager(this);
+    talq::stickers::Store::instance().setFetch([this, stickerNam](const QString &where, std::function<void(const QByteArray &)> done) {
+        QNetworkReply *reply = nullptr;
+        if (where.startsWith(QLatin1String("https://"))) {
+            QNetworkRequest req{QUrl(where)};
+            req.setTransferTimeout(20'000);
+            req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+            req.setRawHeader("Accept-Encoding", "identity");
+            reply = stickerNam->get(req);
+        } else {
+            reply = m_api->getAbsoluteUrl(where, 20'000, false);
+        }
+        // Stopped while it arrives, not after: whoever serves a set must not be able to fill the memory.
+        constexpr qint64 kMost = 256 * 1024;   // above the largest picture StickerStore takes
+        reply->setReadBufferSize(kMost + 64 * 1024);
+        connect(reply, &QNetworkReply::readyRead, reply, [reply]() {
+            if (reply->bytesAvailable() > kMost) reply->abort();
+        });
+        connect(reply, &QNetworkReply::finished, this, [reply, done]() {
+            reply->deleteLater();
+            const bool ok = reply->error() == QNetworkReply::NoError
+                && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200
+                && reply->bytesAvailable() <= kMost;
+            done(ok ? reply->readAll() : QByteArray());
+        });
+    });
+    const auto stickersOfServer = [this]() {
+        if (m_auth->isLoggedIn()) talq::stickers::Store::instance().refreshFromServer();
+        else talq::stickers::Store::instance().forgetServerSets();
+    };
+    connect(m_auth, &AuthManager::loggedInChanged, this, stickersOfServer);
+    if (m_auth->isLoggedIn()) QTimer::singleShot(5000, this, stickersOfServer);
     // Staged files, the same way: the reply goes with them (every file of a batch, as the web
     // client does), and the reply bar comes down. Until now the composer sent files itself, so a
     // file sent as a reply lost the reply and left the bar armed for the next message.
@@ -2331,6 +2381,8 @@ void MainWindow::buildChatPage()
                 continue;
             if (m_messages->data(idx, MessageListModel::HasFileRole).toBool())
                 continue;   // edit isn't allowed on file messages
+            if (!talq::stickers::keyFromReference(m_messages->data(idx, MessageListModel::ReferenceIdRole).toString()).isEmpty())
+                continue;   // a sticker has no text to change
             const int id = m_messages->data(idx, MessageListModel::IdRole).toInt();
             if (id <= 0)
                 continue;   // optimistic/not-yet-acked row
@@ -2776,7 +2828,7 @@ void MainWindow::buildChatPage()
 
         if (isOwn) {
             menu->addSeparator();
-            if (!hasFile) {
+            if (!hasFile && msg.value("sticker").toString().isEmpty()) {
                 menu->addAction(tr("\u270F\uFE0F  Edit"), this, [this, msgId, msg]() {
                     beginEditingMessage(msgId, plainBodyText(msg));
                 });

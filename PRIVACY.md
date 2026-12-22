@@ -74,6 +74,13 @@ your messages, calls, contacts, account details, or usage statistics.
   or file versions may keep copies of the file. To remove it, turn sync off on
   every computer and phone, then delete `.talq-settings.json` in your Files (show hidden files first).
 
+- **Stickers.** The sets that come with TalQ are part of the app. Once after sign-in TalQ asks your own server whether
+  it offers sets of its own. When a sticker of a set you do not have arrives, TalQ looks for that set once, on your
+  server and then in the public collection
+  (`https://raw.githubusercontent.com/kalinbogatzevski/talq-stickers/`), and keeps it on your computer. The second is
+  an anonymous request: it carries no account data, but it names the set, and GitHub (the host) may log standard
+  connection metadata such as your IP address. TalQ never loads a sticker from an address in a message.
+
 - **Update check.** TalQ periodically asks GitHub whether a newer version exists
   by fetching a public release manifest from
   `https://api.github.com/repos/kalinbogatzevski/talq-desktop`. This is an

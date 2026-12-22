@@ -36,6 +36,9 @@ inline QString label(const QString &referenceId)
     // TalQ's automatic "on another call" reply (#80).
     if (referenceId == QLatin1String("talq/busy"))
         return QStringLiteral("TalQ (automatic reply)");
+    // A sticker (core/StickerStore.h): its picture takes the room of the version.
+    if (referenceId.startsWith(QLatin1String("talq-st/d/"))) return QStringLiteral("TalQ desktop");
+    if (referenceId.startsWith(QLatin1String("talq-st/a/"))) return QStringLiteral("TalQ Android");
     static const QRegularExpression re(
         QStringLiteral("^talq-(desktop|android)/([0-9A-Za-z.+-]{1,20})/[0-9a-f]{8,}$"));
     const QRegularExpressionMatch m = re.match(referenceId);

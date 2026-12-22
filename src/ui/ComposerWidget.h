@@ -20,6 +20,7 @@
 class SignalingClient;
 class MessageListModel;
 class EmojiPickerWidget;
+class StickerPicker;
 class QListWidget;
 class QMenu;
 class QTimer;
@@ -204,6 +205,7 @@ signals:
     void voiceRecordCancelled();
     // The user picked "Poll…" from the attach menu; the window owns the dialog.
     void createPollRequested();
+    void stickerPicked(const QString &key);   // core/StickerStore.h; sent at once, the box stays as it is
     void pollDraftsRequested();
 
 private slots:
@@ -214,6 +216,7 @@ private slots:
     void handleAutoreplace();
     void flushAutoreplace();
     void openEmojiPicker();
+    void openStickers();
     void maybeShowCompletion();
     void applyCompletion(int row);
     void maybeShowMentionCompletion();
@@ -261,6 +264,8 @@ private:
     TalqIconButton *m_sendBtn = nullptr;
     TalqIconButton *m_attachBtn = nullptr;
     TalqIconButton *m_emojiBtn = nullptr;
+    TalqIconButton *m_stickerBtn = nullptr;
+    StickerPicker *m_stickers = nullptr;
     TalqIconButton *m_pollBtn = nullptr;
     // Talk takes a poll in a group (2) or public (3) conversation only.
     bool canPoll() const { return m_pollsAvailable && (m_conversationType == 2 || m_conversationType == 3); }

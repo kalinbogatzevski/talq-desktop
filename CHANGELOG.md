@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.13.0 "Koleda" — BETA (2026-12-22)
+
+### New
+* **Stickers.** A button beside the emoji opens them: a Christmas set and four TalQ characters (fox, robot, planet and
+  little house), 80 in all. A click sends one, and it stands in the chat large and without a bubble; reply, reactions
+  and forwarding work as for any message.
+* A sticker travels as an ordinary message with one emoji. Nothing is uploaded, and someone without stickers (another
+  Nextcloud app, or an older TalQ) sees that emoji.
+* **Sets you do not have come by themselves**: when a sticker of a new set arrives, TalQ gets the set from your own server or from
+  the public sticker collection, and the sticker appears.
+* An administrator can offer sets of their own at `/talq/stickers/` on the server; TalQ shows them to everybody who signs
+  in there.
+
 ## v1.12.2 "Koleda" — STABLE (2026-12-22)
 
 ### Improved

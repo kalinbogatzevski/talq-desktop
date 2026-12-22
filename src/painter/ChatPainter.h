@@ -415,6 +415,7 @@ private:
     void paintReplyQuote(QPainter *p, const MessageLayout &ml, qreal offsetY);
     // Poll card. Non-interactive by design - the dialog does the voting.
     void paintPollCard(QPainter *p, const MessageLayout &ml, qreal offsetY);
+    void paintSticker(QPainter *p, const MessageLayout &ml, qreal offsetY);
     static void drawTwoLines(QPainter *p, const QFont &font, const QString &text, const QRectF &r);
     PollCardService *m_polls = nullptr;
     void paintFileAttachment(QPainter *p, const MessageLayout &ml, qreal offsetY);

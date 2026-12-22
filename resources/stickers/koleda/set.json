@@ -1,0 +1,89 @@
+{
+ "v": 1,
+ "id": "koleda",
+ "name": "Koleda",
+ "author": "TalQ",
+ "licence": "CC BY 4.0",
+ "stickers": [
+  {
+   "id": "fox-santa",
+   "emoji": "🎅",
+   "name": "Merry Christmas"
+  },
+  {
+   "id": "robot-tree",
+   "emoji": "🎄",
+   "name": "Christmas tree"
+  },
+  {
+   "id": "planet-bauble",
+   "emoji": "🎄",
+   "name": "Bauble"
+  },
+  {
+   "id": "house-snow",
+   "emoji": "🏠",
+   "name": "Snow at home"
+  },
+  {
+   "id": "fox-gift",
+   "emoji": "🎁",
+   "name": "A present"
+  },
+  {
+   "id": "robot-lights",
+   "emoji": "😂",
+   "name": "Tangled in lights"
+  },
+  {
+   "id": "planet-star",
+   "emoji": "⭐",
+   "name": "The star"
+  },
+  {
+   "id": "house-stocking",
+   "emoji": "😴",
+   "name": "Waiting for presents"
+  },
+  {
+   "id": "fox-cocoa",
+   "emoji": "☕",
+   "name": "Hot chocolate"
+  },
+  {
+   "id": "robot-snowman",
+   "emoji": "⛄",
+   "name": "Snowman"
+  },
+  {
+   "id": "planet-skis",
+   "emoji": "⛷️",
+   "name": "On skis"
+  },
+  {
+   "id": "fox-koledar",
+   "emoji": "🎶",
+   "name": "Koledar"
+  },
+  {
+   "id": "robot-bread",
+   "emoji": "🍞",
+   "name": "Christmas bread"
+  },
+  {
+   "id": "fox-newyear",
+   "emoji": "🥂",
+   "name": "Happy New Year"
+  },
+  {
+   "id": "all",
+   "emoji": "🤗",
+   "name": "All together"
+  },
+  {
+   "id": "fox-sled",
+   "emoji": "🛷",
+   "name": "On the sled"
+  }
+ ]
+}
