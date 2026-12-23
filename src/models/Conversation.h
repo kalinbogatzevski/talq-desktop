@@ -69,6 +69,8 @@ public:
     QString actorId;
     QString name;  // For 1:1 chats, this is the other user's userId
     QString status; // User status for 1:1 chats: "online", "away", "dnd", "offline"
+    QString statusMessage;   // and its text and emoji; all three only with includeStatus
+    QString statusIcon;
     bool hasTopics = false;
     bool hasCall = false;   // someone is in a call in this room
     // When the running call started, in unix seconds (Talk's `callStartTime`).

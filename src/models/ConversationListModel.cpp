@@ -17,6 +17,15 @@ bool isSensitiveRoom(const Conversation &c)
 {
     return c.isSensitive || talq::isClassifiedRoom(c.attributes);
 }
+
+// What a colleague's status reads as here. The server says "offline" for anybody whose app has been
+// closed for a quarter of an hour, and for "invisible" too, so the two cannot be told apart: both are
+// shown as Away, and nobody as Offline.
+QString shownPresence(const QString &state)
+{
+    return state == QLatin1String("offline") || state == QLatin1String("invisible")
+        ? QStringLiteral("away") : state;
+}
 } // namespace
 
 ConversationListModel::ConversationListModel(ApiClient *api, QObject *parent)
@@ -74,10 +83,8 @@ QVariant ConversationListModel::data(const QModelIndex &index, int role) const
         case UserStatusRole: {
             // For 1:1 chats — prefer user_status API, fallback to room API
             if (c.type == 1 && !c.name.isEmpty()) {
-                QString state = m_userStatuses.value(c.name).state;
-                if (state.isEmpty())
-                    state = c.status;
-                return state.isEmpty() ? "offline" : state;
+                const QString state = m_userStatuses.value(c.name).state;
+                return state.isEmpty() ? shownPresence(c.status) : state;   // empty = not known: nothing is drawn
             }
             return QString();
         }
@@ -151,7 +158,11 @@ void ConversationListModel::refresh()
     if (isInitialLoad) emit loadingChanged();
     const quint64 seq = ++m_refreshSeq;   // see m_readAnsweredAt
 
-    m_api->getArray("apps/spreed/api/v4/room", [this, isInitialLoad, seq](bool ok, const QJsonArray &data, int) {
+    // includeStatus: the presence of every one-to-one partner comes with the list. The status app's own
+    // list (fetchUserStatuses) is EMPTY on a server that limits account search to shared groups.
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("includeStatus"), QStringLiteral("true"));
+    m_api->getArray("apps/spreed/api/v4/room", query, [this, isInitialLoad, seq](bool ok, const QJsonArray &data, int) {
         m_loading = false;
         m_loadWatchdog.stop();
         // If a refresh was requested while this one was in flight, honour it
@@ -332,6 +343,7 @@ void ConversationListModel::refresh()
             endResetModel();
         }
         emit countChanged();
+        takeRoomStatuses();
         fetchUserStatuses();
 
         if (m_totalUnread != newTotalUnread) {
@@ -354,27 +366,44 @@ void ConversationListModel::setDebugRoomRule(const talq::debuglog::HideRule &rul
         refresh();
 }
 
+void ConversationListModel::takeRoomStatuses()
+{
+    QHash<QString, UserStatus> statuses = m_userStatuses;
+    for (const auto &c : std::as_const(m_conversations)) {
+        if (c.type != Conversation::OneToOne || c.name.isEmpty() || c.status.isEmpty())
+            continue;
+        statuses[c.name] = UserStatus{shownPresence(c.status), c.statusMessage, c.statusIcon};
+    }
+    applyUserStatuses(statuses);
+}
+
+void ConversationListModel::applyUserStatuses(const QHash<QString, UserStatus> &statuses)
+{
+    if (statuses == m_userStatuses)
+        return;
+    m_userStatuses = statuses;
+    if (!m_conversations.isEmpty())
+        emit dataChanged(index(0), index(m_conversations.size() - 1),
+                         {UserStatusRole, UserStatusMessageRole, UserStatusIconRole});
+}
+
 void ConversationListModel::fetchUserStatuses()
 {
     m_api->getArray("apps/user_status/api/v1/statuses",
         [this](bool ok, const QJsonArray &data, int) {
-            if (!ok) return;
+            // Empty = the server does not give this list out (see refresh()), not "nobody is there":
+            // the user's own status alone would be in it. Keep what the room list said.
+            if (!ok || data.isEmpty()) return;
             QHash<QString, UserStatus> statuses;
             for (const auto &val : data) {
                 QJsonObject o = val.toObject();
                 UserStatus u;
-                u.state   = o.value("status").toString();
+                u.state   = shownPresence(o.value("status").toString());
                 u.message = o.value("message").toString();
                 u.icon    = o.value("icon").toString();
                 statuses[o.value("userId").toString()] = u;
             }
-            if (statuses != m_userStatuses) {
-                m_userStatuses = statuses;
-                if (!m_conversations.isEmpty()) {
-                    emit dataChanged(index(0), index(m_conversations.size() - 1),
-                                     {UserStatusRole, UserStatusMessageRole, UserStatusIconRole});
-                }
-            }
+            applyUserStatuses(statuses);
         });
 }
 

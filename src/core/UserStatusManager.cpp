@@ -100,6 +100,7 @@ QString UserStatusManager::statusKey(Status s)
     switch (s) {
     case Status::Online:    return QStringLiteral("online");
     case Status::Away:      return QStringLiteral("away");
+    case Status::Busy:      return QStringLiteral("busy");
     case Status::Dnd:       return QStringLiteral("dnd");
     case Status::Invisible: return QStringLiteral("invisible");
     case Status::Offline:   return QStringLiteral("offline");
@@ -111,6 +112,8 @@ UserStatusManager::Status UserStatusManager::statusFromKey(const QString &k)
 {
     if (k == QLatin1String("online"))    return Status::Online;
     if (k == QLatin1String("away"))      return Status::Away;
+    // Set by a call, a calendar meeting or another app; without it the user's own bar said "Offline".
+    if (k == QLatin1String("busy"))      return Status::Busy;
     if (k == QLatin1String("dnd"))       return Status::Dnd;
     if (k == QLatin1String("invisible")) return Status::Invisible;
     return Status::Offline;
@@ -121,6 +124,7 @@ QString UserStatusManager::label(Status s)
     switch (s) {
     case Status::Online:    return tr("Online");
     case Status::Away:      return tr("Away");
+    case Status::Busy:      return tr("Busy");
     case Status::Dnd:       return tr("Do not disturb");
     case Status::Invisible: return tr("Invisible");
     case Status::Offline:   return tr("Offline");
@@ -146,6 +150,7 @@ QColor UserStatusManager::colorFor(Status s)
     switch (s) {
     case Status::Online:    return p.color(QPalette::Link);         // theme.online
     case Status::Away:      return p.color(QPalette::LinkVisited);  // theme.amber
+    case Status::Busy:      return p.color(QPalette::BrightText);   // theme.danger, as others see it
     case Status::Dnd:       return p.color(QPalette::BrightText);   // theme.danger
     case Status::Invisible: return p.color(QPalette::PlaceholderText); // theme.textMuted
     case Status::Offline:   return p.color(QPalette::PlaceholderText);

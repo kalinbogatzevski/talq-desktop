@@ -70,7 +70,7 @@ public:
         LastAuthorRole,
         LastActivityRole,
         ActorIdRole,
-        UserStatusRole,     // "online", "away", "dnd", "offline"
+        UserStatusRole,     // "online", "away", "busy", "dnd"; empty = not known. Never "offline"
         UserStatusMessageRole,
         UserStatusIconRole,
         HasTopicsRole,
@@ -274,6 +274,7 @@ signals:
 private:
     int indexOfToken(const QString &token) const;
     void fetchUserStatuses();
+    void takeRoomStatuses();   // the partners' presence that came with the room list
     // Re-sort in place after a change that moves a row (favouriting).
     void resort();
 
@@ -286,6 +287,7 @@ private:
         }
         bool operator!=(const UserStatus &other) const { return !(*this == other); }
     };
+    void applyUserStatuses(const QHash<QString, UserStatus> &statuses);
 
     ApiClient *m_api;
     QVector<Conversation> m_conversations;

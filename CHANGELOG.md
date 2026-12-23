@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.14.1 "Koleda" — STABLE (2026-12-23)
+
+### Fixed
+* **Your colleagues' status is right again.** On a server that limits the search for accounts to shared groups, everybody was
+  shown as Offline.
+* Your own status said "Offline" while you were Busy.
+
+### Changed
+* Nobody is shown as Offline any more: somebody whose app is closed, or who chose Invisible, is shown as Away.
+
 ## v1.14.0 "Koleda" — STABLE (2026-12-22)
 
 ### New

@@ -6565,7 +6565,8 @@ void MainWindow::refreshStatusIndicator()
     const QColor c = UserStatusManager::colorFor(s);
     m_statusDot->setColor(c);
 
-    QString text = UserStatusManager::label(s);
+    // Offline is nothing a user can choose: it only means the server has not told us yet.
+    QString text = s == UserStatusManager::Status::Offline ? QStringLiteral("…") : UserStatusManager::label(s);
     const QString msg = m_userStatus->message();
     const QString icon = m_userStatus->icon();
     if (!msg.isEmpty())

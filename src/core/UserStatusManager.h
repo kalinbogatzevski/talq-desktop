@@ -28,7 +28,7 @@ class UserStatusManager : public QObject
 {
     Q_OBJECT
 public:
-    enum class Status { Online, Away, Dnd, Invisible, Offline };
+    enum class Status { Online, Away, Busy, Dnd, Invisible, Offline };
 
     struct Predefined {
         QString id;
