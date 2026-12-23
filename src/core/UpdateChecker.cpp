@@ -32,8 +32,13 @@
 namespace {
 
 constexpr int kGithubPollMs = 5 * 60 * 1000;    // as the constructor sets it
-constexpr int kOrgPollMs    = 30 * 60 * 1000;   // organisation mode: its own server
+// Organisation mode: a whole office asks from one address, and GitHub answers 60 questions an hour each.
+constexpr int kOrgPollMs    = 30 * 60 * 1000;
 constexpr int kOrgJitterMs  = 5 * 60 * 1000;    // plus 0-5 min, drawn again each time
+// How long GitHub may stay silent when there is a second address to go to. The first with room for the
+// second answer before "Update now" says "You're up to date" (9 s, MainWindow).
+constexpr int kGithubAnswerMs   = 6 * 1000;
+constexpr int kGithubDownloadMs = 60 * 1000;
 
 // The organisation hooks of AppSettings.h, which CTI and the HPB pool read. Set here
 // because this file is linked into the app only, never into a test program.
@@ -158,8 +163,6 @@ void UpdateChecker::checkNow()
     ++m_checkGen;   // supersede any in-flight async checksum continuation
     m_betaAttempt = betaChannelEnabled();
     m_orgManifestUrl = organisationManifestUrl();
-    if (!m_orgManifestUrl.isEmpty() && betaSiblingOf(m_orgManifestUrl).isEmpty())
-        m_betaAttempt = false;   // no beta manifest beside this one
     fetchManifest();
 }
 
@@ -200,10 +203,6 @@ bool UpdateChecker::versionNewer(const QString &candidate, const QString &curren
 void UpdateChecker::fetchManifest()
 {
     if (!m_nam) return;
-    if (!m_orgManifestUrl.isEmpty()) {
-        fetchOrgManifest();
-        return;
-    }
     // GitHub: /releases/latest excludes prereleases & drafts; /releases
     // returns ALL releases newest-first INCLUDING prereleases. Beta =
     // the list endpoint, take the newest non-draft (see onManifestFetched).
@@ -215,11 +214,15 @@ void UpdateChecker::fetchManifest()
     req.setUrl(QUrl(api));
     req.setRawHeader("Accept", "application/vnd.github+json");
     req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
-    req.setTransferTimeout(30 * 1000);
+    req.setTransferTimeout(m_orgManifestUrl.isEmpty() ? 30 * 1000 : kGithubAnswerMs);
 
+    const quint64 gen = m_checkGen;
     QNetworkReply *reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        onManifestFetched(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen]() {
+        if (gen == m_checkGen)
+            onManifestFetched(reply);
+        else
+            reply->deleteLater();   // a newer check supersedes this one
     });
 }
 
@@ -239,8 +242,9 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
     };
 
     if (reply->error() != QNetworkReply::NoError) {
-        if (tryStableFallback()) return;
         qWarning() << "UpdateChecker: manifest fetch failed" << reply->errorString();
+        if (useOrganisationServer()) return;
+        tryStableFallback();
         return;
     }
     QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
@@ -258,6 +262,7 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
         if (root.isEmpty()) {
             if (tryStableFallback()) return;
             qWarning() << "UpdateChecker: no usable release in /releases list";
+            useOrganisationServer();
             return;
         }
     } else if (doc.isObject()) {
@@ -265,6 +270,7 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
     } else {
         if (tryStableFallback()) return;
         qWarning() << "UpdateChecker: manifest not a JSON object";
+        useOrganisationServer();   // a firewall's own page, for example
         return;
     }
 
@@ -304,8 +310,10 @@ void UpdateChecker::onManifestFetched(QNetworkReply *reply)
 
     if (m.version.isEmpty() || m.assetUrl.isEmpty()) {
         qWarning() << "UpdateChecker: manifest missing version or asset url";
+        useOrganisationServer();
         return;
     }
+    m.fromGithub = true;
 
     // Prerelease flag: true when the manifest came from the beta channel
     // OR when the GitHub release object explicitly says prerelease. The
@@ -343,8 +351,8 @@ void UpdateChecker::onOrganisationChanged()
     const QString url = organisationManifestUrl();
     if (url == m_orgManifestUrl || !m_pollTimer.isActive())
         return;
-    qInfo() << "UpdateChecker: updates now come from"
-            << (url.isEmpty() ? "GitHub" : "the organisation's server");
+    qInfo() << "UpdateChecker: updates come from GitHub"
+            << (url.isEmpty() ? "" : "and, when it does not work, the organisation's server");
     applyPollInterval();
     checkNow();
 }
@@ -358,11 +366,22 @@ void UpdateChecker::applyPollInterval()
         m_pollTimer.setInterval(ms);
 }
 
-void UpdateChecker::fetchOrgManifest()
+bool UpdateChecker::useOrganisationServer()
 {
-    QString url = m_orgManifestUrl;
-    if (m_betaAttempt)
-        url = betaSiblingOf(m_orgManifestUrl);
+    if (m_orgManifestUrl.isEmpty())
+        return false;
+    qInfo() << "UpdateChecker: GitHub does not work here, asking the organisation's server";
+    fetchOrgManifest(betaChannelEnabled(), /*forDownload=*/false);
+    return true;
+}
+
+void UpdateChecker::fetchOrgManifest(bool beta, bool forDownload)
+{
+    QString url = beta ? betaSiblingOf(m_orgManifestUrl) : m_orgManifestUrl;
+    if (url.isEmpty()) {   // no beta manifest beside this one
+        beta = false;
+        url = m_orgManifestUrl;
+    }
     QNetworkRequest req{QUrl(url)};
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
@@ -370,43 +389,70 @@ void UpdateChecker::fetchOrgManifest()
     req.setTransferTimeout(30 * 1000);
 
     const quint64 gen = m_checkGen;
+    const QString organisation = m_orgManifestUrl;
     QNetworkReply *reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, url, gen]() {
-        onOrgManifestFetched(reply, url, gen);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, url, beta, forDownload, organisation, gen]() {
+        onOrgManifestFetched(reply, url, beta, forDownload, organisation, gen);
     });
 }
 
-// The organisation manifest's shape: {version, releaseDate, notes, assets{generic}, sha256{generic}, pin}.
-void UpdateChecker::onOrgManifestFetched(QNetworkReply *reply, const QString &url, quint64 gen)
+void UpdateChecker::onOrgManifestFetched(QNetworkReply *reply, const QString &url, bool beta,
+                                         bool forDownload, const QString &organisation, quint64 gen)
 {
     reply->deleteLater();
-    if (gen != m_checkGen)
+    if (!forDownload && gen != m_checkGen)
         return;   // a newer check (another organisation, the beta switch) supersedes this one
-
-    // As on GitHub: a beta manifest that fails in any way falls back to stable once.
-    auto tryStableFallback = [this]() -> bool {
-        if (!m_betaAttempt) return false;
-        qInfo() << "UpdateChecker: beta channel unavailable — using stable";
-        m_betaAttempt = false;
-        fetchManifest();
-        return true;
-    };
-
-    if (reply->error() != QNetworkReply::NoError) {
-        if (tryStableFallback()) return;
-        qWarning() << "UpdateChecker: organisation manifest fetch failed" << reply->errorString();
+    // For a download a poll in between is no reason to stop, but an organisation the user has left is.
+    if (forDownload && organisationManifestUrl() != organisation) {
+        emit downloadFailed(tr("The update could not be downloaded"));
         return;
     }
-    const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-    if (!doc.isObject()) {
-        if (tryStableFallback()) return;
-        qWarning() << "UpdateChecker: organisation manifest not a JSON object";
+
+    Manifest m;
+    bool usable = false;
+    if (reply->error() != QNetworkReply::NoError)
+        qWarning() << "UpdateChecker: organisation manifest fetch failed" << reply->errorString();
+    else
+        usable = parseOrgManifest(reply->readAll(), url, beta, m);
+    if (!usable && beta) {
+        // As on GitHub: a beta manifest that fails in any way falls back to stable once.
+        qInfo() << "UpdateChecker: beta channel unavailable — using stable";
+        fetchOrgManifest(/*beta=*/false, forDownload);
         return;
+    }
+    if (!forDownload) {
+        if (usable)
+            finalizeManifest(m);
+        return;
+    }
+    // Only the version the user said yes to, and where GitHub told us its digest, only the very same file.
+    // (m_download... still describe the download from GitHub that failed.)
+    const bool sameFile = usable && m_hasPendingUpdate && m.version == m_downloadVersion
+        && (m_downloadExpectedSha256.isEmpty()
+            || m.assetSha256.compare(m_downloadExpectedSha256, Qt::CaseInsensitive) == 0);
+    if (!sameFile) {
+        qWarning() << "UpdateChecker: the organisation's server does not have the same installer of"
+                   << m_downloadVersion;
+        emit downloadFailed(tr("The update could not be downloaded"));
+        if (usable && m_hasPendingUpdate && versionNewer(m.version, m_downloadVersion))
+            finalizeManifest(m);   // something newer is offered like any other release
+        return;
+    }
+    m_lastManifest = m;
+    startDownload();
+}
+
+// The organisation manifest's shape: {version, releaseDate, notes, assets{generic}, sha256{generic}, pin}.
+bool UpdateChecker::parseOrgManifest(const QByteArray &body, const QString &url, bool beta, Manifest &m)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) {
+        qWarning() << "UpdateChecker: organisation manifest not a JSON object";
+        return false;
     }
     const QJsonObject root = doc.object();
     const QString key = brandKeyForThisBuild();
 
-    Manifest m;
     m.version     = root.value(QStringLiteral("version")).toString();
     m.releaseDate = root.value(QStringLiteral("releaseDate")).toString();
     m.notes       = root.value(QStringLiteral("notes")).toString();
@@ -428,20 +474,18 @@ void UpdateChecker::onOrgManifestFetched(QNetworkReply *reply, const QString &ur
     }
 
     if (m.version.isEmpty() || m.assetUrl.isEmpty()) {
-        if (tryStableFallback()) return;
         qWarning() << "UpdateChecker: organisation manifest missing version or a usable asset";
-        return;
+        return false;
     }
     // The digest is required: the manifest is the only thing vouching for the installer.
     static const QRegularExpression kSha256(QStringLiteral("^[0-9a-fA-F]{64}$"));
     if (!kSha256.match(m.assetSha256).hasMatch()) {
-        if (tryStableFallback()) return;
         qWarning() << "UpdateChecker: organisation manifest has no usable sha256";
-        return;
+        return false;
     }
-    m.prerelease = m_betaAttempt || root.value(QStringLiteral("prerelease")).toBool();
+    m.prerelease = beta || root.value(QStringLiteral("prerelease")).toBool();
     m.pin = root.value(QStringLiteral("pin")).toBool();
-    finalizeManifest(m);
+    return true;
 }
 
 void UpdateChecker::fetchChecksumThenFinalize(Manifest m, const QString &checksumUrl)
@@ -545,11 +589,15 @@ void UpdateChecker::startDownload()
         qWarning() << "UpdateChecker: asset name" << m_lastManifest.assetFilename
                    << "is not an installer name; saving it as" << assetName;
     m_downloadPath = tmp + QStringLiteral("/") + assetName;
-    qInfo() << "UpdateChecker: downloading" << assetName;
+    qInfo() << "UpdateChecker: downloading" << assetName << "from"
+            << (m_lastManifest.fromGithub ? "GitHub" : "the organisation's server");
     // Snapshot the digest we're downloading AGAINST now: a poll landing
     // mid-download can overwrite m_lastManifest with a newer release's sha256,
     // and verifying this download against that would reject a good file.
     m_downloadExpectedSha256 = m_lastManifest.assetSha256;
+    m_downloadFromGithub = m_lastManifest.fromGithub;
+    m_downloadPrerelease = m_lastManifest.prerelease;
+    m_downloadVersion = m_lastManifest.version;
 
     // Clean any stale TalQ installers in temp from prior interrupted
     // downloads. Without this, an aborted run could leave a half-written
@@ -591,7 +639,8 @@ void UpdateChecker::startDownload()
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setRawHeader("User-Agent", "TalQ-UpdateChecker");
     withoutCredentials(req);
-    req.setTransferTimeout(10 * 60 * 1000);
+    req.setTransferTimeout(m_downloadFromGithub && !organisationManifestUrl().isEmpty()
+                               ? kGithubDownloadMs : 10 * 60 * 1000);
 
     QNetworkReply *reply = m_nam->get(req);
     m_currentReply = reply;
@@ -644,7 +693,7 @@ void UpdateChecker::onDownloadFinished(QNetworkReply *reply, QFile *out)
 
     if (!net_ok) {
         QFile::remove(path);
-        emit downloadFailed(netErr);
+        onDownloadUnusable(netErr);
         return;
     }
 
@@ -659,7 +708,7 @@ void UpdateChecker::onDownloadFinished(QNetworkReply *reply, QFile *out)
                        << path << QFileInfo(path).size() << "bytes, expected"
                        << m_downloadExpectedSha256;
             QFile::remove(path);
-            emit downloadFailed(tr("Checksum verification failed"));
+            onDownloadUnusable(tr("Checksum verification failed"));
             return;
         }
     } else {
@@ -669,6 +718,19 @@ void UpdateChecker::onDownloadFinished(QNetworkReply *reply, QFile *out)
     }
 
     emit readyToLaunch(path);
+}
+
+void UpdateChecker::onDownloadUnusable(const QString &reason)
+{
+    const QString org = organisationManifestUrl();
+    if (!m_downloadFromGithub || org.isEmpty()) {
+        emit downloadFailed(reason);
+        return;
+    }
+    qWarning() << "UpdateChecker: GitHub's installer could not be used (" << reason
+               << "), trying the organisation's server";
+    m_orgManifestUrl = org;
+    fetchOrgManifest(m_downloadPrerelease, /*forDownload=*/true);
 }
 
 bool UpdateChecker::verifySha256(const QString &filePath, const QString &expectedHex)

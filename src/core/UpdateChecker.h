@@ -21,6 +21,7 @@ public:
         QString assetFilename;
         QString assetUrl;       // absolute download URL (GitHub or an organisation manifest)
         QString assetSha256;    // may be empty (GitHub provides no digest)
+        bool fromGithub = false;  // where this release was read; see useOrganisationServer()
         bool prerelease = false;  // true when the manifest came from the
                                   // beta channel (so the banner can say so)
         // #31 forced-downgrade: when the channel manifest sets "pin": true, the
@@ -90,14 +91,21 @@ private:
     bool verifySha256(const QString &filePath, const QString &expectedHex);
     static QString brandKeyForThisBuild();
     static bool versionNewer(const QString &candidate, const QString &current);
-    // Organisation mode: the brand file's "updates" manifest replaces GitHub, read
-    // without credentials of any kind; its installer is assets.generic.
+    // Organisation mode: GitHub comes first here too. Only when it does not work (blocked by a firewall,
+    // over its hourly limit, a broken download) the brand file's "updates" manifest is read, without
+    // credentials of any kind; its installer is assets.generic.
     static QString organisationManifestUrl();
     void watchOrganisation();
     void onOrganisationChanged();
     void applyPollInterval();
-    void fetchOrgManifest();
-    void onOrgManifestFetched(QNetworkReply *reply, const QString &url, quint64 gen);
+    // GitHub did not work: the same question to the organisation's server. False = there is none.
+    bool useOrganisationServer();
+    // forDownload: GitHub's installer could not be fetched; the answer is downloaded at once.
+    void fetchOrgManifest(bool beta, bool forDownload);
+    void onOrgManifestFetched(QNetworkReply *reply, const QString &url, bool beta, bool forDownload,
+                              const QString &organisation, quint64 gen);
+    static bool parseOrgManifest(const QByteArray &body, const QString &url, bool beta, Manifest &m);
+    void onDownloadUnusable(const QString &reason);
 
     QNetworkAccessManager *m_nam;
     QTimer m_pollTimer;
@@ -112,6 +120,9 @@ private:
     // OLD (perfectly good) download's verification. Verify against what we
     // actually started downloading, not the live manifest.
     QString m_downloadExpectedSha256;
+    bool    m_downloadFromGithub = false;   // likewise: where the running download comes from
+    bool    m_downloadPrerelease = false;
+    QString m_downloadVersion;
     // Monotonic id of the current check cycle. Bumped on every checkNow(); the
     // async companion-checksum continuation captures the id at fetch time and
     // no-ops if a newer cycle has since started, so a slow checksum reply
@@ -121,7 +132,7 @@ private:
     // before a stable fallback fetch so a missing/!valid beta manifest
     // transparently degrades to the stable channel (no infinite retry).
     bool m_betaAttempt = false;
-    // The organisation manifest the current check reads; "" while it reads GitHub.
+    // The organisation's manifest, the second address of a check; "" = GitHub only.
     QString m_orgManifestUrl;
     // In-flight asset fetch handles. Cleared by onDownloadFinished. Used
     // by startDownload to abort a still-running prior download (e.g.

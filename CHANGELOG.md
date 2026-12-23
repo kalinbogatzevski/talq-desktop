@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.14.2 "Koleda" — STABLE (2026-12-23)
+
+### Changed
+* **Updates come from GitHub for everybody.** An organisation's own update server is the second address: TalQ asks it when
+  GitHub cannot be reached, or when the download from there breaks.
+
 ## v1.14.1 "Koleda" — STABLE (2026-12-23)
 
 ### Fixed

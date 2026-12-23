@@ -90,7 +90,8 @@ your messages, calls, contacts, account details, or usage statistics.
   request, GitHub (the host) may log standard connection metadata such as your
   IP address and a generic application user-agent; this is handled under
   [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement),
-  and the TalQ developers receive none of it.
+  and the TalQ developers receive none of it. With an organisation set up that offers its own update server, TalQ
+  asks that server, just as anonymously, only when GitHub cannot be used.
 
 - **Reporting a message.** "Report" in a message's menu writes an e-mail to the
   developer of TalQ in **your own mail program**: the reason you picked, who

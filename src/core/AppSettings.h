@@ -6,9 +6,9 @@
 
 // The in-app auto-updater reads public GitHub Releases: the
 // GitHub API and repo are public, so there are no credentials and no private
-// infrastructure in this source, only the public api.github.com endpoint. An
-// active organisation whose brand file names an "updates" manifest is updated
-// from that instead.
+// infrastructure in this source, only the public api.github.com endpoint. Where
+// GitHub does not work, an active organisation whose brand file names an
+// "updates" manifest is updated from that.
 namespace TalQUpdates {
     constexpr bool kEnabled       = true;
     constexpr auto kGithubApi     =
