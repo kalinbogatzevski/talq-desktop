@@ -207,6 +207,9 @@ void StatusPopover::buildUi()
     m_setBtn = new QPushButton(tr("Set status"), this);
     m_setBtn->setObjectName("stPrimary");
     m_setBtn->setCursor(Qt::PointingHandCursor);
+    // Enter in the message field means this button. Without a default button the dialog presses its first
+    // one, "Online": the text is lost and the presence changes.
+    m_setBtn->setDefault(true);
     connect(m_setBtn, &QPushButton::clicked, this, [this]() {
         m_err->hide();
         m_mgr->setCustom(m_icon, m_msg->text().trimmed(), selectedClearAt());

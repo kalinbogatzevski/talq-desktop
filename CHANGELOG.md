@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.14.3 "Koleda" — STABLE (2026-12-24)
+
+### Fixed
+* Somebody who set "In a meeting" and forgot to clear it was never shown as Online again. TalQ now shows them as Online while
+  they are at the computer; the message stays until they clear it.
+* **A status you set stays.** With an all-day event in the calendar, such as a public holiday, the server replaced it with
+  "In a meeting" after some minutes. A meeting that starts later is still shown. Choosing Online ends an "In a meeting" from the
+  calendar and brings your own message back.
+* Enter in the status message field sets the status. It pressed "Online" instead, and the text was lost.
+
 ## v1.14.2 "Koleda" — STABLE (2026-12-23)
 
 ### Changed

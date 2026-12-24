@@ -155,6 +155,15 @@ private:
 
     // Keeps automatic presence alive; never overwrites a user-set state.
     QTimer m_heartbeat;
+    // "In a meeting" on the server: see assertOnlineInMeeting().
+    void assertOnlineInMeeting();
+    QElapsedTimer m_sinceMeetingOnline;
+    // An Online the user chose, kept as their choice: see keepChosenOnline().
+    bool keepChosenOnline();
+    bool onlineGoesFirst() const;
+    void putOnlineThen(bool needed, std::function<void(bool ok)> next);
+    bool m_onlineChosen = false;
+    QElapsedTimer m_sinceOnlineSaid;
     // Read-only, much faster poll of the server's status, so a change made on
     // ANOTHER device (Do Not Disturb above all) arrives in seconds. See
     // kStatusPollMs in the .cpp for why this is a poll and not a push.

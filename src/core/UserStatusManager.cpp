@@ -190,6 +190,9 @@ void UserStatusManager::onLoggedOut()
     m_statusLoaded = false;
     m_lastKnownDnd = false;
     m_sinceLastRead.invalidate();
+    m_sinceMeetingOnline.invalidate();
+    m_onlineChosen = false;
+    m_sinceOnlineSaid.invalidate();
     QSettings().remove(kKnownDndKey);
     m_status = Status::Offline;
     m_message.clear();
@@ -469,6 +472,8 @@ void UserStatusManager::sendPresenceHeartbeat()
     if (m_userDefined && !m_autoAwayActive && m_status != Status::Online
         && m_status != Status::Offline)
         return;
+    if (keepChosenOnline())
+        return;
     QJsonObject body;
     // "away" only while TalQ holds its own Away: a locked session with a status
     // the user chose, or during a call, must not change the status.
@@ -491,6 +496,97 @@ void UserStatusManager::sendPresenceHeartbeat()
             emit statusChanged();
             qInfo() << "UserStatus: presence heartbeat ->" << statusKey(m_status);
         }
+        if (d.value(QStringLiteral("messageId")).toString() == QLatin1String("meeting")
+            && (m_status == Status::Offline || m_status == Status::Online))
+            assertOnlineInMeeting();
+    });
+}
+
+// A status somebody chose must win over a calendar event that began before they chose it (an all-day holiday
+// made them "Busy, in a meeting"). The server compares the two times, but forgets the choice when an Online
+// older than 7 minutes gets a heartbeat. So an Online with the user's own message, or picked by hand, is said
+// again as a choice before that. An event that starts later still wins: it is newer than the last time we said it.
+bool UserStatusManager::keepChosenOnline()
+{
+    if (m_callActive || m_autoAwayActive || (m_status != Status::Online && m_status != Status::Offline))
+        return false;
+    // Set by the server itself, not by the user.
+    for (const char *id : { "call", "meeting", "availability", "out-of-office" })
+        if (m_messageId == QLatin1String(id)) return false;
+    if (!m_onlineChosen && m_message.isEmpty() && m_icon.isEmpty() && m_messageId.isEmpty())
+        return false;
+    constexpr qint64 kRepeatMs = 4 * 60 * 1000;
+    if (m_status == Status::Online && m_userDefined && m_sinceOnlineSaid.isValid()
+        && m_sinceOnlineSaid.elapsed() < kRepeatMs)
+        return true;
+    putOnlineThen(true, [this](bool ok) {
+        // Not over a status the user picked, here or elsewhere, in the meantime.
+        if (!ok || QDateTime::currentMSecsSinceEpoch() - m_lastUserChangeMs < 10000)
+            return;
+        if (m_status == Status::Online) m_userDefined = true;
+        if (m_status != Status::Offline) return;
+        m_status = Status::Online;
+        m_userDefined = true;
+        emit statusChanged();
+        qInfo() << "UserStatus: Online again, with the user's own message";
+    });
+    return true;
+}
+
+// Whether a new message must come with "Online, chosen by the user": they are there, or only the calendar's
+// Busy says otherwise. A Busy, Away, Do not disturb or Invisible they chose stays.
+bool UserStatusManager::onlineGoesFirst() const
+{
+    if (!m_statusLoaded || m_callActive || m_messageId == QLatin1String("call"))
+        return false;
+    return m_status == Status::Online || m_status == Status::Offline || m_autoAwayActive
+        || (m_status == Status::Busy && m_messageId == QLatin1String("meeting"));
+}
+
+void UserStatusManager::putOnlineThen(bool needed, std::function<void(bool ok)> next)
+{
+    if (!needed) { next(true); return; }
+    m_sinceOnlineSaid.start();
+    QJsonObject body;
+    body["statusType"] = "online";
+    m_api->put(statusPath(QStringLiteral("/status")), body, [this, next](bool ok, const QJsonObject &, int) {
+        if (!ok) m_sinceOnlineSaid.invalidate();
+        next(ok);
+    });
+}
+
+void UserStatusManager::assertOnlineInMeeting()
+{
+    // While the message "In a meeting" is set the server takes no heartbeat (it takes the message for a
+    // calendar's), so somebody who picked it and forgot it went Offline after 15 minutes and stayed so
+    // for months. Say Online outright then, and again before the 15 minutes are over; the message stays.
+    // A real calendar meeting reads Busy and is left alone.
+    constexpr qint64 kRepeatMs = 9 * 60 * 1000;
+    if (m_status == Status::Online && m_sinceMeetingOnline.isValid() && m_sinceMeetingOnline.elapsed() < kRepeatMs)
+        return;
+    // Only for somebody who is there: the automatic Away leaves a status with a message alone.
+    if (sessionUnavailable())
+        return;
+#ifdef Q_OS_WIN
+    LASTINPUTINFO lii{};
+    lii.cbSize = sizeof(lii);
+    if (GetLastInputInfo(&lii) && qint64(DWORD(GetTickCount() - lii.dwTime)) >= kIdleAwayThresholdMs)
+        return;
+#endif
+    m_sinceMeetingOnline.start();
+    QJsonObject body;
+    body["statusType"] = "online";
+    m_api->put(statusPath(QStringLiteral("/status")), body, [this](bool ok, const QJsonObject &, int) {
+        if (!ok) {
+            m_sinceMeetingOnline.invalidate();
+            return;
+        }
+        // Not over a status the user picked, here or elsewhere, in the meantime.
+        if (m_status != Status::Offline || QDateTime::currentMSecsSinceEpoch() - m_lastUserChangeMs < 10000)
+            return;
+        m_status = Status::Online;
+        emit statusChanged();
+        qInfo() << "UserStatus: Online, although \"In a meeting\" is set";
     });
 }
 
@@ -606,6 +702,10 @@ void UserStatusManager::applyFromJson(const QJsonObject &d)
         m_autoAwayActive = false;
         persistAutoAway(false);
     }
+    // Another status was chosen elsewhere. A call or a meeting passes, and Online comes back after it.
+    if (m_status != Status::Online && m_status != Status::Offline && !m_autoAwayActive
+        && m_messageId != QLatin1String("call") && m_messageId != QLatin1String("meeting"))
+        m_onlineChosen = false;
 }
 
 void UserStatusManager::takeSnapshot()
@@ -648,12 +748,27 @@ void UserStatusManager::setStatusType(Status s)
     m_autoAwayActive = false;
     persistAutoAway(false);
     takeSnapshot();
+    const bool leaveMeeting = s == Status::Online && m_status == Status::Busy
+        && m_messageId == QLatin1String("meeting");
+    m_onlineChosen = s == Status::Online;
     m_lastUserChangeMs = QDateTime::currentMSecsSinceEpoch();
     m_status = s;
     m_statusLoaded = true;   // the user just told us what it is
     m_userDefined = true;
     emit statusChanged();  // optimistic
 
+    if (leaveMeeting) {
+        // "Online" while the calendar says "In a meeting": the user's own message, which the server set aside,
+        // comes back first (nothing happens when there is none), then Online as their choice.
+        m_api->delMustComplete(statusPath(QStringLiteral("/revert/meeting")), {}, this, [this](bool, int) {
+            putOnlineThen(true, [this](bool ok) {
+                if (!ok) { rollback(); emit error(tr("Couldn't update status — try again")); return; }
+                fetchCurrent();
+            });
+        });
+        return;
+    }
+    if (s == Status::Online) m_sinceOnlineSaid.start();
     QJsonObject body;
     body["statusType"] = statusKey(s);
     m_api->put(statusPath(QStringLiteral("/status")), body,
@@ -664,6 +779,7 @@ void UserStatusManager::setStatusType(Status s)
 
 void UserStatusManager::setPredefined(const QString &messageId, qint64 clearAt)
 {
+    const bool online = messageId != QLatin1String("meeting") && onlineGoesFirst();
     m_autoAwayActive = false;
     persistAutoAway(false);
     takeSnapshot();
@@ -674,20 +790,25 @@ void UserStatusManager::setPredefined(const QString &messageId, qint64 clearAt)
     }
     m_clearAt = clearAt;
     m_userDefined = true;
+    if (online) { m_status = Status::Online; m_onlineChosen = true; }
     emit statusChanged();
 
     QJsonObject body;
     body["messageId"] = messageId;
     body["clearAt"]   = clearAt > 0 ? QJsonValue(static_cast<double>(clearAt))
                                      : QJsonValue();
-    m_api->put(statusPath(QStringLiteral("/message/predefined")), body,
-        [this](bool ok, const QJsonObject &, int) {
-            if (!ok) { rollback(); emit error(tr("Couldn't set status message — try again")); }
-        });
+    putOnlineThen(online, [this, body](bool ok) {
+        if (!ok) { rollback(); emit error(tr("Couldn't set status message — try again")); return; }
+        m_api->put(statusPath(QStringLiteral("/message/predefined")), body,
+            [this](bool ok, const QJsonObject &, int) {
+                if (!ok) { rollback(); emit error(tr("Couldn't set status message — try again")); }
+            });
+    });
 }
 
 void UserStatusManager::setCustom(const QString &icon, const QString &text, qint64 clearAt)
 {
+    const bool online = onlineGoesFirst();
     m_autoAwayActive = false;
     persistAutoAway(false);
     takeSnapshot();
@@ -697,6 +818,7 @@ void UserStatusManager::setCustom(const QString &icon, const QString &text, qint
     m_messageId.clear();
     m_clearAt = clearAt;
     m_userDefined = true;
+    if (online) { m_status = Status::Online; m_onlineChosen = true; }
     emit statusChanged();
 
     QJsonObject body;
@@ -704,24 +826,33 @@ void UserStatusManager::setCustom(const QString &icon, const QString &text, qint
     body["message"] = text;
     body["clearAt"] = clearAt > 0 ? QJsonValue(static_cast<double>(clearAt))
                                    : QJsonValue();
-    m_api->put(statusPath(QStringLiteral("/message/custom")), body,
-        [this](bool ok, const QJsonObject &, int) {
-            if (!ok) { rollback(); emit error(tr("Couldn't set status message — try again")); }
-        });
+    putOnlineThen(online, [this, body](bool ok) {
+        if (!ok) { rollback(); emit error(tr("Couldn't set status message — try again")); return; }
+        m_api->put(statusPath(QStringLiteral("/message/custom")), body,
+            [this](bool ok, const QJsonObject &, int) {
+                if (!ok) { rollback(); emit error(tr("Couldn't set status message — try again")); }
+            });
+    });
 }
 
 void UserStatusManager::clearStatusMessage()
 {
+    // An automatic Away stays one: clearing old words does not say "I am here".
+    const bool online = !m_autoAwayActive && onlineGoesFirst();
     takeSnapshot();
     m_lastUserChangeMs = QDateTime::currentMSecsSinceEpoch();
     m_message.clear();
     m_icon.clear();
     m_messageId.clear();
     m_clearAt = 0;
+    if (online) { m_status = Status::Online; m_onlineChosen = true; }
     emit statusChanged();
 
-    m_api->del(statusPath(QStringLiteral("/message")),
-        [this](bool ok, const QJsonObject &, int) {
-            if (!ok) { rollback(); emit error(tr("Couldn't clear status — try again")); }
-        });
+    putOnlineThen(online, [this](bool ok) {
+        if (!ok) { rollback(); emit error(tr("Couldn't clear status — try again")); return; }
+        m_api->del(statusPath(QStringLiteral("/message")),
+            [this](bool ok, const QJsonObject &, int) {
+                if (!ok) { rollback(); emit error(tr("Couldn't clear status — try again")); }
+            });
+    });
 }
