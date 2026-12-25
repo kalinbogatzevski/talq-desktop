@@ -3,13 +3,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QUrlQuery>
-#include <QTimer>
 #include <QDebug>
 
 MessagePoller::MessagePoller(ApiClient *api, QObject *parent)
     : QObject(parent)
     , m_api(api)
 {
+    m_retryTimer.setSingleShot(true);
+    connect(&m_retryTimer, &QTimer::timeout, this, &MessagePoller::poll);
 }
 
 void MessagePoller::start(const QString &conversationToken, int lastKnownMessageId)
@@ -19,6 +20,7 @@ void MessagePoller::start(const QString &conversationToken, int lastKnownMessage
     m_token = conversationToken;
     m_lastKnownMessageId = lastKnownMessageId;
     m_loggedTransport = false;
+    m_refusalDelayMs = FIRST_RETRY_MS;
     m_polling = true;
     qDebug() << "Poller: starting for" << conversationToken << "lastKnown:" << lastKnownMessageId;
     poll();
@@ -28,6 +30,7 @@ void MessagePoller::stop()
 {
     m_stopping = true;
     m_polling = false;
+    m_retryTimer.stop();
     if (m_currentReply) {
         auto *reply = m_currentReply;
         m_currentReply = nullptr;
@@ -113,7 +116,8 @@ void MessagePoller::handlePollResponse()
         if (m_stopping || !m_polling)
             return;
         emit pollError(QStringLiteral("poll connection aborted; reconnecting"));
-        QTimer::singleShot(2000, this, &MessagePoller::poll);
+        if (m_polling)   // a slot of pollError may have stopped us
+            m_retryTimer.start(FIRST_RETRY_MS);
         return;
     }
 
@@ -123,7 +127,7 @@ void MessagePoller::handlePollResponse()
         emit pollError(errorMsg);
         // Retry after a short delay
         if (m_polling) {
-            QTimer::singleShot(2000, this, &MessagePoller::poll);
+            m_retryTimer.start(FIRST_RETRY_MS);
         }
         return;
     }
@@ -161,6 +165,7 @@ void MessagePoller::handlePollResponse()
 
     if (status == 304) {
         // No new messages (timeout expired) — poll again immediately
+        m_refusalDelayMs = FIRST_RETRY_MS;
         emit pollSuccess();
         if (m_polling) {
             poll();
@@ -168,27 +173,38 @@ void MessagePoller::handlePollResponse()
         return;
     }
 
-    if (status == 200) {
-        emit pollSuccess();
-        QJsonDocument doc = QJsonDocument::fromJson(body);
-        QJsonObject root = doc.object();
-        QJsonObject ocs = root["ocs"].toObject();
-        QJsonValue dataVal = ocs["data"];
+    const QJsonValue dataVal = status == 200
+        ? QJsonDocument::fromJson(body).object()["ocs"].toObject()["data"]
+        : QJsonValue();
+    // Anything else is no answer to the poll: a refusal (401 of a disabled account, 404 of a room
+    // that is gone), a server error, or a 200 that is somebody else's page. The server did not hold
+    // the request open, so asking again at once would ask without end.
+    if (!dataVal.isArray()) {
+        pollAfterRefusal();
+        qInfo() << "Poller: unexpected answer" << status << "for" << m_token
+                << "- next try in" << m_retryTimer.interval() << "ms";
+        return;
+    }
 
-        if (dataVal.isArray()) {
-            QJsonArray messages = dataVal.toArray();
-            if (!messages.isEmpty()) {
-                qDebug() << "Poller:" << messages.size() << "new message(s) in" << m_token
-                         << "lastKnown:" << m_lastKnownMessageId;
-                emit messagesReceived(messages);
-            }
-        }
-    } else if (status != 304) {
-        qDebug() << "Poller: unexpected status" << status << "for" << m_token;
+    m_refusalDelayMs = FIRST_RETRY_MS;
+    emit pollSuccess();
+    const QJsonArray messages = dataVal.toArray();
+    if (!messages.isEmpty()) {
+        qDebug() << "Poller:" << messages.size() << "new message(s) in" << m_token
+                 << "lastKnown:" << m_lastKnownMessageId;
+        emit messagesReceived(messages);
     }
 
     // Continue polling
     if (m_polling) {
         poll();
     }
+}
+
+void MessagePoller::pollAfterRefusal()
+{
+    if (!m_polling)
+        return;
+    m_retryTimer.start(m_refusalDelayMs);
+    m_refusalDelayMs = qMin(m_refusalDelayMs * 2, LONGEST_RETRY_MS);
 }

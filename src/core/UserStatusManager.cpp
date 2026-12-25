@@ -7,6 +7,7 @@
 #include <QDateTime>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QNetworkReply>
 #include <QDebug>
 #include <QGuiApplication>
 #include <QPalette>
@@ -193,6 +194,8 @@ void UserStatusManager::onLoggedOut()
     m_sinceMeetingOnline.invalidate();
     m_onlineChosen = false;
     m_sinceOnlineSaid.invalidate();
+    m_sinceMeetingCheck.invalidate();
+    ++m_meetingCheck;
     QSettings().remove(kKnownDndKey);
     m_status = Status::Offline;
     m_message.clear();
@@ -461,6 +464,7 @@ void UserStatusManager::doRefresh(bool keepAliveOnline, std::function<void()> do
         // Invisible the user chose (UserLiveStatusListener, PERSISTENT_STATUSES).
         if (keepAliveOnline)
             sendPresenceHeartbeat();
+        checkMeeting();
     });
 }
 
@@ -552,6 +556,82 @@ void UserStatusManager::putOnlineThen(bool needed, std::function<void(bool ok)> 
     m_api->put(statusPath(QStringLiteral("/status")), body, [this, next](bool ok, const QJsonObject &, int) {
         if (!ok) m_sinceOnlineSaid.invalidate();
         next(ok);
+    });
+}
+
+// "Busy, in a meeting" from the calendar, although nothing but an all-day entry (a public holiday) is in it: the
+// server takes that for a meeting, also at midnight when the next holiday begins, and nobody is in a meeting all day.
+// The calendars are asked, and when no event with a time is on, the user's own status comes back. Any doubt (a
+// request that fails, an answer that cannot be read) leaves the status alone.
+void UserStatusManager::checkMeeting()
+{
+    if (m_status != Status::Busy || m_messageId != QLatin1String("meeting") || m_callActive || !m_api->davUserKnown())
+        return;
+    // The server looks 5 minutes ahead, so a status brought back before the holiday begins is replaced once more:
+    // the next check comes after that. It also finds the end of a real meeting on such a day.
+    constexpr qint64 kRepeatMs = 310 * 1000;
+    if (m_sinceMeetingCheck.isValid() && m_sinceMeetingCheck.elapsed() < kRepeatMs)
+        return;
+    m_sinceMeetingCheck.start();
+    const quint64 run = ++m_meetingCheck;
+    QNetworkReply *reply = m_api->davRequest("PROPFIND",
+        talq::calendarbusy::kCalendars + ApiClient::encodeDavPath(m_api->davUser()) + QLatin1Char('/'),
+        talq::calendarbusy::calendarsQuery(),
+        {{"Depth", "1"}, {"Content-Type", "application/xml; charset=utf-8"}}, 15000, false);
+    ApiClient::bindReplyLifetime(reply, this);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, run]() {
+        QStringList calendars;
+        if (run != m_meetingCheck || ApiClient::httpStatusOf(reply) != 207
+            || !talq::calendarbusy::busyCalendars(reply->readAll(), &calendars))
+            return;
+        askNextCalendar(run, calendars, {});
+    });
+}
+
+void UserStatusManager::askNextCalendar(quint64 run, QStringList calendars, talq::calendarbusy::Events found)
+{
+    if (found.timed)
+        return;   // a real meeting
+    if (calendars.isEmpty()) {
+        if (found.allDay) endHolidayMeeting();
+        return;
+    }
+    const QString path = calendars.takeFirst();
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const QString format = QStringLiteral("yyyyMMdd'T'HHmmss'Z'");
+    QNetworkReply *reply = m_api->davRequest("REPORT", path,
+        talq::calendarbusy::eventsQuery(now.toString(format).toLatin1(), now.addSecs(5 * 60).toString(format).toLatin1()),
+        {{"Depth", "1"}, {"Content-Type", "application/xml; charset=utf-8"}}, 15000, false);
+    ApiClient::bindReplyLifetime(reply, this);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, run, calendars, found]() {
+        talq::calendarbusy::Events all = found;
+        if (run != m_meetingCheck || ApiClient::httpStatusOf(reply) != 207
+            || !talq::calendarbusy::addEventsOf(reply->readAll(), &all))
+            return;
+        askNextCalendar(run, calendars, all);
+    });
+}
+
+void UserStatusManager::endHolidayMeeting()
+{
+    // Not over a status the user picked, here or elsewhere, in the meantime.
+    if (m_status != Status::Busy || m_messageId != QLatin1String("meeting") || m_callActive
+        || QDateTime::currentMSecsSinceEpoch() - m_lastUserChangeMs < 10000)
+        return;
+    const quint64 run = m_meetingCheck;
+    // Brings back what the server set aside, and answers with it. An "In a meeting" the user picked themselves has
+    // nothing set aside: the answer is empty and it stays.
+    m_api->del(statusPath(QStringLiteral("/revert/meeting")), QJsonObject(), [this, run](bool ok, const QJsonObject &d, int) {
+        if (!ok || run != m_meetingCheck || !d.contains(QStringLiteral("status")))
+            return;
+        applyFromJson(d);
+        emit statusChanged();
+        qInfo() << "UserStatus: only an all-day event in the calendar, back to" << statusKey(m_status);
+        if (m_status != Status::Online)
+            return;
+        // As the user's choice, or the same entry would replace it again.
+        m_onlineChosen = true;
+        putOnlineThen(true, [this](bool said) { if (said && m_status == Status::Online) m_userDefined = true; });
     });
 }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.14.4 "Koleda" — STABLE (2026-12-25)
+
+### Fixed
+* **A public holiday no longer shows you as "In a meeting".** The next holiday in the calendar began at midnight and replaced
+  the status you had set. TalQ now looks at the calendar: while there are only all-day entries in it, your own status comes
+  back within a few minutes. A meeting with a time is still shown.
+* **No more nonstop requests after a refusal.** When the server refused an open conversation, for example because the account was
+  disabled for a while, TalQ asked again without a pause. It now waits 2 seconds, then longer, up to 30, and goes on by itself
+  when the server answers again.
+
 ## v1.14.3 "Koleda" — STABLE (2026-12-24)
 
 ### Fixed

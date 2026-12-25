@@ -8,6 +8,8 @@
 
 #include <functional>
 
+#include "core/CalendarBusy.h"
+
 class ApiClient;
 class AuthManager;
 class QColor;
@@ -164,6 +166,12 @@ private:
     void putOnlineThen(bool needed, std::function<void(bool ok)> next);
     bool m_onlineChosen = false;
     QElapsedTimer m_sinceOnlineSaid;
+    // The calendar's "In a meeting" that is only an all-day entry: see checkMeeting().
+    void checkMeeting();
+    void askNextCalendar(quint64 run, QStringList calendars, talq::calendarbusy::Events found);
+    void endHolidayMeeting();
+    QElapsedTimer m_sinceMeetingCheck;
+    quint64 m_meetingCheck = 0;         // the check on its way; a sign-out makes its answers void
     // Read-only, much faster poll of the server's status, so a change made on
     // ANOTHER device (Do Not Disturb above all) arrives in seconds. See
     // kStatusPollMs in the .cpp for why this is a poll and not a push.
