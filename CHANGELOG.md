@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.14.5 "Koleda" — STABLE (2026-12-27)
+
+### Fixed
+* **TalQ no longer grows by hundreds of megabytes after calls that nobody answered.** While a call rings, TalQ gets the call
+  ready so that an answer connects at once. When the call was not answered, that part was never closed. Since 1.11.10.
+
 ## v1.14.4 "Koleda" — STABLE (2026-12-25)
 
 ### Fixed

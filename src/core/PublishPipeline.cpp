@@ -1913,6 +1913,11 @@ void PublishPipeline::cleanup()
             t.start();
             for (GstElement *src : sources) {
                 gst_element_set_locked_state(src, TRUE);
+                // Flush first. In a call nobody answered webrtcbin holds its input back until there is an answer, and
+                // there is no queue on the way: the microphone's thread waits inside its push, and the NULL change
+                // waits for that thread, for good. Every such ring left a whole publisher behind (threads, encoder
+                // sessions, 100-450 MB). The flush makes the waiting push return.
+                gst_element_send_event(src, gst_event_new_flush_start());
                 gst_element_set_state(src, GST_STATE_NULL);
                 gst_object_unref(src);
             }
