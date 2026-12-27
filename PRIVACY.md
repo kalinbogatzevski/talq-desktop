@@ -101,6 +101,10 @@ your messages, calls, contacts, account details, or usage statistics.
   e-mail, and you can change it first. The developer then has what you sent, and
   your e-mail address, and uses them only to deal with the report.
 
+- **List of calls.** TalQ reads your calls from the call notices in your chats on your own Nextcloud server and keeps
+  the last 200 on your computer: which conversation, when, how it went and how long, without names. Reading them marks
+  nothing as read. Signing out removes the list.
+
 - **On-device only.** Your login credentials / session token, your settings, any
   cached chat history and avatars, and the local debug log (`talq_debug.log`)
   are stored **on your computer**. They are never uploaded by TalQ (the

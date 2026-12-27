@@ -44,6 +44,8 @@ class DebugLogSender;
 class QActionGroup;
 
 namespace talq {
+class CallHistory;
+class CallLog;
 class HomeScene;
 enum class FolderSyncSwitchEvent;   // core/FolderSyncUiLogic.h
 }
@@ -461,6 +463,20 @@ private:
     // Chat page
     QWidget *m_chatPage = nullptr;
     SidebarPainter *m_sidebar = nullptr;
+    // The account's calls, in the chat list's place while the phone button is on (CallsList).
+    talq::CallLog *m_callLog = nullptr;
+    talq::CallHistory *m_callHistory = nullptr;
+    class CallsList *m_callsList = nullptr;
+    class CallsButton *m_callsBtn = nullptr;
+    bool m_callsWanted = false;
+    int m_openCovered = 0;                   // how far the list reached when placeSidebar() last ran
+    bool m_listAsRail = false;               // as showListLooks() last drew it
+    void showCalls(bool on);
+    void applyCallsLook();
+    void placeCallsButton();
+    bool callsShown() const { return m_callsWanted && !m_listAsRail; }
+    class QLabel *m_callsTitle = nullptr;    // in the search's place when the button stays beside it
+    void callFromList(const QString &token);
     QLineEdit *m_searchField = nullptr;
     TopicListPanel *m_topicColumn = nullptr;   // the topics beside the messages
     TopicListPanel *m_topicPopup = nullptr;    // the same list, opened from the bar
@@ -503,7 +519,7 @@ private:
     QPushButton *m_statusPill = nullptr;     // glanceable "● Online ▾" readout
     StatusDot *m_statusDot = nullptr;        // overlay on own avatar
     StatusPopover *m_statusPopover = nullptr;
-    QWidget *m_navBox = nullptr;             // Home, New chat, Settings
+    QWidget *m_navBox = nullptr;             // Calls, Home, New chat, Settings
     QWidget *m_profileBar = nullptr;
     QWidget *m_searchRow = nullptr;
     QPushButton *m_filterBtn = nullptr;     // sidebar sort/filter menu trigger

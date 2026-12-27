@@ -53,6 +53,7 @@ public:
     QJsonObject lastMessageParams;
     int lastMessageThreadId = 0;
     int lastMessageId = 0;           // 0 = none / unknown
+    QString lastSystemMessage;       // what kind of notice it is ("call_ended"...); empty for a message
     // Whether that last entry is a message someone reads (core/ChatSyncLogic.h
     // lastEntryIsReadable): false for a system row (a reaction, which Talk makes
     // the lastMessage of a one-to-one room and counts as unread), a deleted

@@ -189,6 +189,7 @@ public:
     // fields at once (composer, info dialog, notice bar). False for an unknown
     // token, in which case `out` is left untouched and callers behave as before.
     bool conversationForToken(const QString &token, Conversation *out) const;
+    QVector<Conversation> all() const { return m_conversations; }
     // User ids of the people the user already has a one-to-one chat with.
     QSet<QString> oneToOnePartnerIds() const;
     // The user's "hide message content" switch for this room; false if unknown.

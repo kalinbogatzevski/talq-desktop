@@ -123,6 +123,7 @@ Conversation Conversation::fromJson(const QJsonObject &json)
         c.lastMessageAuthor = lastMsg["actorDisplayName"].toString();
         c.lastMessageSilent = lastMsg["silent"].toBool();
         c.lastMessageId = lastMsg["id"].toInt();
+        c.lastSystemMessage = lastMsg["systemMessage"].toString();
         c.lastMessageParams = lastMsg["messageParameters"].toObject();
         // The room's own actorType/actorId are THIS user's in the room. An absent
         // one never matches, so the entry is then judged as someone else's.

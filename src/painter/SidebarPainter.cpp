@@ -1910,6 +1910,17 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
 // Avatar painting
 // ═══════════════════════════════════════════════════════
 
+void SidebarPainter::paintPicture(QPainter *p, const QString &token, const QString &name, const QString &userId, int convType,
+                                  const QRectF &rect)
+{
+    ConversationLayout cl;
+    cl.token = token;
+    cl.displayName = name;
+    cl.participantUserId = userId;
+    cl.conversationType = convType;
+    paintAvatar(p, cl, rect);
+}
+
 void SidebarPainter::paintAvatar(QPainter *p, const ConversationLayout &cl, const QRectF &rect)
 {
     // Note to self (type 6) — special bookmark icon
@@ -2554,5 +2565,6 @@ void SidebarPainter::requestAvatar(const QString &userId, const QString &token, 
         qInfo().nospace() << "SidebarPainter: avatar fetched key=" << key
                           << " bytes=" << data.size();
         update(); // repaint with loaded avatar
+        emit pictureLoaded();
     });
 }

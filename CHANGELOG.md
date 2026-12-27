@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.14.6 "Koleda" — STABLE (2026-12-27)
+
+### Added
+* **Your calls in one list.** The phone button beside Home shows them in place of the chats: whom, when, how it went and how
+  long it took. A click opens the chat, the button at the end of the row calls. A group asks first, because that rings everyone.
+  They are the calls of your account, made or answered on any device, read from the chats of the last 60 days. New missed calls
+  are counted on the button. A call you declined is listed as missed: the server does not tell the two apart.
+
+### Fixed
+* Pieces of the chat list stayed on the home page for a moment after the list had opened over it and closed again.
+
 ## v1.14.5 "Koleda" — STABLE (2026-12-27)
 
 ### Fixed

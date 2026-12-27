@@ -4,6 +4,10 @@
 #include "core/Organisation.h"
 #include "CallWindow.h"
 #include "IncomingCallCard.h"
+#include "core/CallHistory.h"
+#include "core/CallLog.h"
+#include "core/FolderLogic.h"
+#include "ui/CallsList.h"
 #include "core/StickerStore.h"
 #include "SettingsDialog.h"
 #include "CodenameBlurb.h"
@@ -965,6 +969,7 @@ void MainWindow::buildChatPage()
     m_railSearchBtn->setAccessibleName(tr("Search"));
     m_railSearchBtn->hide();
     connect(m_railSearchBtn, &QPushButton::clicked, this, [this]() {
+        showCalls(false);
         openList(true);
         m_listSearch = true;
         m_searchField->setFocus();
@@ -980,6 +985,9 @@ void MainWindow::buildChatPage()
     searchRowLayout->addWidget(m_searchField, 1);
     searchRowLayout->addWidget(m_unreadBtn);
     searchRowLayout->addWidget(m_filterBtn);
+    m_callsTitle = new QLabel(tr("Calls"), sidebarCol);
+    m_callsTitle->hide();
+    searchRowLayout->insertWidget(0, m_callsTitle, 1);
     auto *searchRow = m_searchRow;
 
     // ── User profile header ──
@@ -1033,6 +1041,10 @@ void MainWindow::buildChatPage()
     navLayout->setContentsMargins(0, 0, 0, 0);
     navLayout->setSpacing(4);
     profileLayout->addWidget(m_navBox);
+
+    m_callsBtn = new CallsButton(m_navBox);
+    navLayout->addWidget(m_callsBtn);
+    connect(m_callsBtn, &QPushButton::clicked, this, [this]() { showCalls(!callsShown()); });
 
     auto *homeBtn = new QPushButton(QStringLiteral("\uE80F"), m_navBox);
     homeBtn->setObjectName("sbIcon");
@@ -1153,6 +1165,32 @@ void MainWindow::buildChatPage()
     m_sidebar->setShiftStatus(m_shiftStatus);
     m_sidebar->setTheme(m_themeId);
     sidebarLayout->addWidget(m_sidebar, 1);
+    m_callLog = new talq::CallLog(this);
+    m_callHistory = new talq::CallHistory(m_api, m_conversations, m_callLog, this);
+    m_callsList = new CallsList(m_callLog, m_conversations, m_sidebar, sidebarCol);
+    m_callsList->setTheme(m_themeId);
+    m_callsList->hide();
+    sidebarLayout->addWidget(m_callsList, 1);
+    connect(m_callsList, &CallsList::newMissedChanged, this, [this]() { m_callsBtn->setMissed(m_callsList->newMissed()); });
+    connect(m_callsList, &CallsList::callRequested, this, &MainWindow::callFromList);
+    connect(m_callsList, &CallsList::chatRequested, this, [this](const QString &token) {
+        m_listSearch = false;
+        openConversation(token);
+    });
+    connect(m_callHistory, &talq::CallHistory::readingChanged, this, [this]() { m_callsList->setReading(m_callHistory->reading()); });
+    // Whose calls: known once the server has said who we are; signed out, nothing of them stays.
+    const auto whose = [this]() {
+        const bool in = m_auth->isLoggedIn();
+        if (!in && !m_auth->isRestoringSession()) m_callLog->forget();
+        const QString user = in ? m_auth->userId() : QString();
+        m_callLog->setAccount(talq::accountScopeKey(m_auth->serverUrl(), user));
+        m_callHistory->setUser(user);
+        if (!in) showCalls(false);
+        else if (callsShown()) m_callHistory->catchUp();
+    };
+    connect(m_auth, &AuthManager::loggedInChanged, this, whose);
+    connect(m_auth, &AuthManager::userInfoChanged, this, whose);
+    if (m_auth->isLoggedIn()) whose();
     m_listTitle = new talq::ElidedLabel(profileBar);
     static_cast<QHBoxLayout *>(profileBar->layout())->insertWidget(1, m_listTitle, 1);
     m_listTitle->hide();
@@ -1316,7 +1354,8 @@ void MainWindow::buildChatPage()
     });
     connect(m_folderStrip, &FolderStrip::picked, this, [this](const QString &id) {
         // Its chats open beside it, with their names; the same folder again closes them.
-        const bool same = m_sidebar->shownFolder() == id;
+        const bool same = m_sidebar->shownFolder() == id && !m_callsWanted;
+        showCalls(false);
         m_sidebar->setShownFolder(id);
         m_settings.setValue(QStringLiteral("Sidebar/shownFolder"), id);
         refreshFolderStrip();
@@ -4125,6 +4164,87 @@ void MainWindow::showListLooks(bool rail)
     const QString what = open ? tr("Keep the whole chat list open") : tr("Show icons and counters only");
     m_railBtn->setToolTip(what + QStringLiteral(" (Ctrl+Shift+L)"));
     m_railBtn->setAccessibleName(what);
+    m_listAsRail = rail;
+    if (rail) m_callsWanted = false;   // the next time it opens, it is the chats again
+    applyCallsLook();
+}
+
+// The calls instead of the chats, or the chats again. Among the icons there is no room for them: the list opens.
+void MainWindow::showCalls(bool on)
+{
+    m_callsWanted = on;
+    if (on) {
+        if (!m_searchField->text().isEmpty()) m_searchField->clear();
+        m_callsList->setCallsAvailable(m_callManager && m_callManager->callsAvailable());
+        m_callHistory->catchUp();
+        if (m_listAsRail) {
+            openList(true);          // draws the looks, and with them the calls
+            m_peekTicks = 0;
+            m_peekTimer.start();
+        }
+    }
+    applyCallsLook();
+}
+
+void MainWindow::applyCallsLook()
+{
+    if (!m_callsList) return;
+    const bool show = callsShown();
+    if (show && m_searchField->hasFocus()) m_searchField->clearFocus();   // or it goes to whatever is next
+    m_callsList->setVisible(show);
+    m_sidebar->setVisible(!show);
+    placeCallsButton();
+    m_callsBtn->setTheme(PainterTheme(m_themeId, 1.0), show);
+    if (m_stripOn) nameChatList(m_listAsRail);
+}
+
+// Beside Home while the list is wide enough for the user's name as well; in a narrow one at the end of the search's row,
+// which then stays with a title while the calls show, so that the button does not move away under the mouse.
+void MainWindow::placeCallsButton()
+{
+    if (!m_callsBtn || !m_callsList) return;
+    const bool stacked = m_sidebarSqueezed;
+    const bool home = stacked || m_stripOn || m_sidebarCol->width() >= 330;
+    if (home && m_callsBtn->parentWidget() != m_navBox)
+        static_cast<QBoxLayout *>(m_navBox->layout())->insertWidget(0, m_callsBtn);
+    else if (!home && m_callsBtn->parentWidget() != m_searchRow)
+        m_searchRow->layout()->addWidget(m_callsBtn);
+    m_callsBtn->show();
+    const bool titled = callsShown() && !home;
+    m_callsTitle->setVisible(titled);
+    if (!m_listAsRail)
+        for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_unreadBtn, m_filterBtn }) w->setVisible(!titled);
+    m_searchRow->setVisible(!callsShown() || titled);
+    const int length = home ? 4 * 30 + 3 * 4 : 3 * 30 + 2 * 4;
+    const QSize size = stacked ? QSize(30, length) : QSize(length, 30);
+    if (m_navBox->size() != size) m_navBox->setFixedSize(size);
+}
+
+void MainWindow::callFromList(const QString &token)
+{
+    if (!m_callManager->callToken().isEmpty()) {
+        if (m_callWindow) {
+            m_callWindow->show();
+            m_callWindow->raise();
+            m_callWindow->activateWindow();
+        }
+        return;
+    }
+    Conversation c;
+    if (!m_conversations->conversationForToken(token, &c)) return;
+    if (c.type != Conversation::OneToOne && !c.hasCall) {
+        QMessageBox ask(QMessageBox::NoIcon, tr("Call"), tr("Call %1?").arg(c.displayName.toHtmlEscaped()), QMessageBox::Cancel, this);
+        ask.setInformativeText(tr("This rings everyone in the group."));
+        QPushButton *yes = ask.addButton(tr("Call"), QMessageBox::AcceptRole);
+        ask.setDefaultButton(yes);
+        ask.exec();
+        if (ask.clickedButton() != yes) return;
+    }
+    // The chat first, as "Call" in the chat list's menu does.
+    openConversation(token);
+    QTimer::singleShot(250, this, [this, token]() {
+        if (m_callManager->callToken().isEmpty()) m_callManager->startCall(token, /*video*/false);
+    });
 }
 
 void MainWindow::arrangeHeader()
@@ -4139,7 +4259,7 @@ void MainWindow::arrangeHeader()
     // Side by side over the whole list, one under the other at the foot of the icons.
     const bool stacked = m_sidebarSqueezed;
     static_cast<QBoxLayout *>(m_navBox->layout())->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
-    m_navBox->setFixedSize(stacked ? QSize(30, 98) : QSize(98, 30));
+    placeCallsButton();
     if (m_stripOn) {
         // The user is on the strip; here stands whose chats these are.
         m_folderStrip->setHead(m_profileAvatarLabel);
@@ -4176,6 +4296,7 @@ void MainWindow::nameChatList(bool rail)
     for (const FolderStrip::Item &it : m_folderStrip->items())
         if (it.id == shown && it.id != QLatin1String(SidebarPainter::kAllChats)) name = it.name;
     // Over the icons a small word, in the middle of them; over the open list its title.
+    if (m_callsWanted) name = tr("Calls");
     m_listTitle->setText(rail ? tr("Chats") : name);
     m_listTitle->setFixedWidth(rail ? talq::topicview::kRailWidth : QWIDGETSIZE_MAX);
     m_listTitle->setMinimumWidth(rail ? talq::topicview::kRailWidth : 0);
@@ -4196,7 +4317,18 @@ void MainWindow::placeSidebar()
     m_folderStrip->setVisible(m_stripShown > 0);
     pane.setLeft(pane.left() + m_stripShown);
     m_sidebarCol->setGeometry(pane.x(), pane.y(), qMax(pane.width(), m_openWidth), pane.height());
+    placeCallsButton();
     const bool over = m_openWidth > pane.width() && m_openShown > 0;
+    // What a shrinking mask uncovers is repainted through the parent, and that passes over a child that paints its whole
+    // ground itself (WA_OpaquePaintEvent): slices of the list stayed on the home page.
+    const int covered = over ? m_openShown : pane.width();
+    if (covered < m_openCovered) {
+        const QRect bare(pane.x() + covered, pane.y(), m_openCovered - covered + talq::EdgeShadow::kWidth, pane.height());
+        for (QWidget *w : m_chatPage->findChildren<QWidget *>())
+            if (w->testAttribute(Qt::WA_OpaquePaintEvent) && w->isVisible() && !m_sidebarCol->isAncestorOf(w))
+                w->update(QRect(w->mapFrom(m_chatPage, bare.topLeft()), bare.size()));
+    }
+    m_openCovered = covered;
     if (over && m_openShown < m_openWidth) m_sidebarCol->setMask(QRegion(0, 0, m_openShown, pane.height()));
     else                                   m_sidebarCol->clearMask();
     m_openShadow->setGeometry(pane.x() + m_openShown, pane.y(), talq::EdgeShadow::kWidth, pane.height());
@@ -5691,7 +5823,9 @@ void MainWindow::restyleChrome()
             b->setStyleSheet(iconQSS);
     if (m_navBox)     // on the strip it is no child of the list
         for (auto *b : m_navBox->findChildren<QPushButton*>())
-            b->setStyleSheet(iconQSS);
+            if (b != m_callsBtn) b->setStyleSheet(iconQSS);
+    if (m_callsBtn) m_callsBtn->setTheme(PainterTheme(m_themeId, 1.0), callsShown());
+    if (m_callsTitle) m_callsTitle->setStyleSheet(QStringLiteral("color: %1; font-size: 15px; font-weight: 600;").arg(PainterTheme(m_themeId, 1.0).textPrimary.name()));
 
     // Filter trigger: tint accent while a non-default sort/filter is active so
     // the funnel reads as "engaged" without opening the menu.
@@ -6290,6 +6424,7 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     m_settings.setValue("darkMode", m_darkMode);
     m_settings.endGroup();
     m_sidebar->setTheme(t);
+    m_callsList->setTheme(t);
     m_header->setTheme(t);
     m_chatPainter->setTheme(t);
     m_topicColumn->setTheme(t);

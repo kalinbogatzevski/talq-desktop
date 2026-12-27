@@ -107,6 +107,8 @@ public:
     // "room:"), so the lookup never matched. Null image = nothing held.
     struct HeldAvatar { QImage image; qint64 fetchedMs = 0; };
     HeldAvatar cachedAvatarFor(const QString &userId, const QString &token, int convType) const;
+    // A chat's picture as its row shows it, for the list of calls; pictureLoaded() says when one has come.
+    void paintPicture(QPainter *p, const QString &token, const QString &name, const QString &userId, int convType, const QRectF &rect);
     // Mark every cached row avatar stale so the next paint re-fetches it (the
     // current image stays visible until the new one loads). Called on window
     // focus so a changed group/user avatar shows up without a restart.
@@ -225,6 +227,7 @@ public:
 
 signals:
     void selectedIndexChanged();
+    void pictureLoaded();
 
     void conversationClicked(const QString &token, const QString &displayName,
                              const QString &participantUserId, int conversationType,
