@@ -475,7 +475,7 @@ private:
     void applyCallsLook();
     void placeCallsButton();
     bool callsShown() const { return m_callsWanted && !m_listAsRail; }
-    class QLabel *m_callsTitle = nullptr;    // in the search's place when the button stays beside it
+    QPushButton *m_callsBack = nullptr;      // "Back to chats", in the search's place while the calls show
     void callFromList(const QString &token);
     QLineEdit *m_searchField = nullptr;
     TopicListPanel *m_topicColumn = nullptr;   // the topics beside the messages

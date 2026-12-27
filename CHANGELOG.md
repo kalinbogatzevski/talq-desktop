@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.14.7 "Koleda" — STABLE (2026-12-27)
+
+### Fixed
+* **A clear way back from the list of calls:** "Back to chats" at its top. The small arrow there looked like it, but made the
+  chat list small and kept it so; it is away while the calls show. If that happened to you, Ctrl+Shift+L brings the whole
+  list back.
+
+### Changed
+* **The camera preview in Settings is always on** while the Camera section is open, with the background off too, and it shows
+  the camera you picked. Before, it came only with a blurred or picture background, and always from the first camera.
+
 ## v1.14.6 "Koleda" — STABLE (2026-12-27)
 
 ### Added

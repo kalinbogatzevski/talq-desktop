@@ -42,12 +42,15 @@ public:
     explicit BgPreviewSource(BackgroundEngine *engine, QObject *parent = nullptr);
     ~BgPreviewSource() override;
 
-    // Open the system default camera (mfvideosrc preferred) and start
+    // Open the camera of setDevice() (mfvideosrc preferred) and start
     // emitting imageReady at ~15 fps. Returns false if no camera could
     // be opened OR the chain failed to PLAY. On failure imageReady
     // never fires; the caller should display a placeholder.
     bool start();
     void stop();
+    // The camera picked in Settings, by its place in MediaDeviceManager's list, as a call opens it. While running it is
+    // changed at once.
+    void setDevice(int index);
     bool isRunning() const { return m_running; }
 
 signals:
@@ -75,4 +78,5 @@ private:
     GstElement       *m_source   = nullptr;
     GstElement       *m_appsink  = nullptr;
     bool              m_running  = false;
+    int               m_device   = 0;
 };

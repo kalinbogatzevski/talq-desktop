@@ -985,9 +985,14 @@ void MainWindow::buildChatPage()
     searchRowLayout->addWidget(m_searchField, 1);
     searchRowLayout->addWidget(m_unreadBtn);
     searchRowLayout->addWidget(m_filterBtn);
-    m_callsTitle = new QLabel(tr("Calls"), sidebarCol);
-    m_callsTitle->hide();
-    searchRowLayout->insertWidget(0, m_callsTitle, 1);
+    m_callsBack = new QPushButton(QStringLiteral("\u2190  ") + tr("Back to chats"), sidebarCol);
+    m_callsBack->setAccessibleName(tr("Back to chats"));
+    m_callsBack->setFixedHeight(32);
+    m_callsBack->setFocusPolicy(Qt::NoFocus);
+    m_callsBack->setCursor(Qt::PointingHandCursor);
+    m_callsBack->hide();
+    connect(m_callsBack, &QPushButton::clicked, this, [this]() { showCalls(false); });
+    searchRowLayout->insertWidget(0, m_callsBack, 1);
     auto *searchRow = m_searchRow;
 
     // ── User profile header ──
@@ -4198,8 +4203,9 @@ void MainWindow::applyCallsLook()
     if (m_stripOn) nameChatList(m_listAsRail);
 }
 
-// Beside Home while the list is wide enough for the user's name as well; in a narrow one at the end of the search's row,
-// which then stays with a title while the calls show, so that the button does not move away under the mouse.
+// Beside Home while the list is wide enough for the user's name as well; in a narrow one at the end of the search's row.
+// While the calls show, that row has the way back, and the arrow that makes the list small is away: it was taken for it,
+// and what it does is remembered.
 void MainWindow::placeCallsButton()
 {
     if (!m_callsBtn || !m_callsList) return;
@@ -4210,11 +4216,13 @@ void MainWindow::placeCallsButton()
     else if (!home && m_callsBtn->parentWidget() != m_searchRow)
         m_searchRow->layout()->addWidget(m_callsBtn);
     m_callsBtn->show();
-    const bool titled = callsShown() && !home;
-    m_callsTitle->setVisible(titled);
+    const bool calls = callsShown();
+    m_callsBack->setVisible(calls);
+    QSizePolicy keep = m_railBtn->sizePolicy();
+    keep.setRetainSizeWhenHidden(calls);     // or the phone button moves away under the mouse
+    m_railBtn->setSizePolicy(keep);
     if (!m_listAsRail)
-        for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_unreadBtn, m_filterBtn }) w->setVisible(!titled);
-    m_searchRow->setVisible(!callsShown() || titled);
+        for (QWidget *w : std::initializer_list<QWidget *>{ m_searchField, m_unreadBtn, m_filterBtn, m_railBtn }) w->setVisible(!calls);
     const int length = home ? 4 * 30 + 3 * 4 : 3 * 30 + 2 * 4;
     const QSize size = stacked ? QSize(30, length) : QSize(length, 30);
     if (m_navBox->size() != size) m_navBox->setFixedSize(size);
@@ -5825,7 +5833,12 @@ void MainWindow::restyleChrome()
         for (auto *b : m_navBox->findChildren<QPushButton*>())
             if (b != m_callsBtn) b->setStyleSheet(iconQSS);
     if (m_callsBtn) m_callsBtn->setTheme(PainterTheme(m_themeId, 1.0), callsShown());
-    if (m_callsTitle) m_callsTitle->setStyleSheet(QStringLiteral("color: %1; font-size: 15px; font-weight: 600;").arg(PainterTheme(m_themeId, 1.0).textPrimary.name()));
+    if (m_callsBack) {
+        const PainterTheme th(m_themeId, 1.0);
+        m_callsBack->setStyleSheet(QStringLiteral(
+            "QPushButton { border: none; background: transparent; color: %1; font-size: 14px; font-weight: 600; text-align: left; padding: 0 2px; border-radius: 8px; }"
+            "QPushButton:hover { background: %2; }").arg(th.textPrimary.name(), th.bgHover.name(QColor::HexArgb)));
+    }
 
     // Filter trigger: tint accent while a non-default sort/filter is active so
     // the funnel reads as "engaged" without opening the menu.

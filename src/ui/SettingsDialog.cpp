@@ -219,6 +219,7 @@ SettingsDialog::SettingsDialog(
 
     // Connect device manager signals to refresh combos
     connect(m_deviceManager, &MediaDeviceManager::devicesChanged, this, &SettingsDialog::populateDeviceCombos);
+    connect(m_deviceManager, &MediaDeviceManager::devicesChanged, this, [this]() { if (m_cameraShown) syncBgPreview(); });
 
     // Disable mouse-wheel scrolling on EVERY QComboBox in the dialog.
     // Reasoning is the same as for the BG mode combo: wheel-while-
@@ -687,6 +688,7 @@ void SettingsDialog::buildCamera()
             this, [this](int idx) {
                 m_deviceManager->setSelectedVideoInput(idx);
                 populateCameraQualityCombo();  // capabilities are per-camera
+                syncBgPreview();
             });
     camera->add(tr("Camera"), QString(), m_cameraCombo, tr("webcam"));
 
@@ -933,9 +935,8 @@ void SettingsDialog::buildBackground()
 
     // Live preview - shows the user's selected background applied to
     // their own camera in real time, so they can dial in Blur strength
-    // or pick an image without having to start a call. Default to
-    // hidden; revealed by syncBgPreview() once the user picks a
-    // non-Off mode. The widget is a plain QLabel with a fixed 16:9
+    // or pick an image without having to start a call. With the background
+    // off it is the plain camera. The widget is a plain QLabel with a fixed 16:9
     // aspect so the preview pipeline runs at a known size (640x360 →
     // scaled to 320x180 for display).
     m_bgPreviewLabel = new QLabel;
@@ -943,9 +944,7 @@ void SettingsDialog::buildBackground()
     m_bgPreviewLabel->setAlignment(Qt::AlignCenter);
     // Chrome (recessed ground + secondary placeholder text) is theme-driven;
     // styled together with the image grid below via styleBackgroundChrome().
-    m_bgPreviewLabel->setText(tr("Preview will appear when Blur or Image is selected"));
     m_bgPreviewLabel->setWordWrap(true);
-    m_bgPreviewLabel->hide();
     {
         background->below(m_bgPreviewLabel, Qt::AlignLeft);
     }
@@ -1344,23 +1343,9 @@ void SettingsDialog::syncBgPreview()
     if (m_blurRow)
         m_blurRow->setAvailable(enabled && type == QLatin1String("blur"));
 
-    // Off mode (or feature disabled) — tear down the preview and show the
-    // placeholder text. CRITICAL for a snappy dialog: do NOT construct the
-    // BackgroundEngine or the BgPreviewSource here, and do NOT open any
-    // camera pipeline. Off is the common case, and spinning up the engine +
-    // camera preview on the UI thread stalls the Settings-open for seconds
-    // (measured 5.7 s on an Intel iGPU box). This early-return is 0.60.0's
-    // behaviour; a proper fully-async raw-camera preview for Off is a
-    // separate follow-up (see TODO), deliberately out of scope here.
-    if (!enabled || type == QLatin1String("off")) {
-        if (m_bgPreviewSource)
-            m_bgPreviewSource->stop();
-        m_bgPreviewLabel->setPixmap(QPixmap());
-        m_bgPreviewLabel->setText(
-            tr("Preview will appear when Blur or Image is selected"));
-        m_bgPreviewLabel->hide();
-        return;
-    }
+    // Off: the plain camera. The engine is left alone (CallManager has set it to None, and frames pass through it as they
+    // are): starting it is what once held up the opening of Settings for seconds.
+    const bool background = enabled && type != QLatin1String("off");
 
     // On-mode (Blur / Image). 0.60.2 (2026-07-13 field RCA): the engine is
     // CallManager's, injected via setSharedBackgroundEngine() — ONE engine,
@@ -1375,15 +1360,15 @@ void SettingsDialog::syncBgPreview()
     // strength/path state cannot diverge. The fallback construction below
     // is defensive only (a dialog used standalone, e.g. in a harness) —
     // production always injects before the first syncBgPreview().
-    if (!m_bgPreviewEngine) {
+    if (background && !m_bgPreviewEngine) {
         qWarning() << "SettingsDialog: no shared BackgroundEngine injected —"
                       " constructing a private preview engine (fallback)";
         m_bgPreviewEngine = new BackgroundEngine(this);
     }
-    if (type == QLatin1String("image")) {
+    if (background && type == QLatin1String("image")) {
         m_bgPreviewEngine->setImagePath(imgUrl);
         m_bgPreviewEngine->setMode(BackgroundEngine::Mode::Image);
-    } else {
+    } else if (background) {
         m_bgPreviewEngine->setBlurStrength(strength);
         m_bgPreviewEngine->setMode(BackgroundEngine::Mode::Blur);
     }
@@ -1407,7 +1392,12 @@ void SettingsDialog::syncBgPreview()
         m_bgPreviewLabel->setText(
             tr("Live preview pauses during a call — your camera is in use.\n"
                "Your background still applies to the call."));
-        m_bgPreviewLabel->show();
+        return;
+    }
+    if (m_deviceManager->videoInputs().isEmpty()) {
+        if (m_bgPreviewSource)
+            m_bgPreviewSource->stop();
+        m_bgPreviewLabel->setText(tr("No camera found"));
         return;
     }
 
@@ -1415,7 +1405,7 @@ void SettingsDialog::syncBgPreview()
         m_bgPreviewSource = new BgPreviewSource(m_bgPreviewEngine, this);
         connect(m_bgPreviewSource, &BgPreviewSource::imageReady, this,
                 [this](const QImage &img) {
-            if (!m_bgPreviewLabel) return;
+            if (!m_bgPreviewLabel || !m_bgPreviewSource->isRunning()) return;   // one on its way after a stop
             m_bgPreviewLabel->setPixmap(QPixmap::fromImage(img).scaled(
                 m_bgPreviewLabel->size(),
                 Qt::KeepAspectRatio, Qt::SmoothTransformation));
@@ -1426,15 +1416,24 @@ void SettingsDialog::syncBgPreview()
             m_bgPreviewLabel->setPixmap(QPixmap());
             m_bgPreviewLabel->setText(
                 tr("Live preview unavailable: %1").arg(reason));
-            m_bgPreviewLabel->show();
         });
     }
 
-    m_bgPreviewLabel->show();
-    if (!m_bgPreviewSource->isRunning()) {
-        m_bgPreviewLabel->setText(tr("Starting camera preview…"));
-        m_bgPreviewSource->start();
-    }
+    const int device = qMax(0, m_deviceManager->selectedVideoInput());   // as CallManager::videoDeviceIndex()
+    const bool opens = !m_bgPreviewSource->isRunning() || device != m_previewDevice;
+    m_previewDevice = device;
+    if (!opens) return;
+    m_bgPreviewLabel->setText(tr("Starting camera preview…"));
+    QElapsedTimer t;
+    t.start();
+    m_bgPreviewSource->setDevice(device);
+    m_bgPreviewSource->start();
+    qInfo() << "SettingsDialog: camera preview opened in" << t.elapsed() << "ms, camera" << device;
+    // A camera another app holds gives neither a picture nor an error. (A first blurred picture can take 6 s.)
+    QTimer::singleShot(10000, m_bgPreviewSource, [this, device]() {
+        if (m_bgPreviewSource->isRunning() && device == m_previewDevice && m_bgPreviewLabel->pixmap().isNull())
+            m_bgPreviewLabel->setText(tr("No picture from the camera. Another app may be using it."));
+    });
 }
 
 void SettingsDialog::buildNotifications()

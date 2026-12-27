@@ -245,6 +245,7 @@ private:
     QLabel *m_nothing = nullptr;      // "no setting with that word"
     class QScrollArea *m_scroll = nullptr;
     bool m_micTesting = false;        // the level meter is on screen, so the microphone is open
+    int  m_previewDevice = 0;         // the camera the preview was opened with
     bool m_cameraShown = false;       // the Camera section is on screen, so the preview may run
 
     // Audio & Video tab

@@ -30,6 +30,15 @@ BgPreviewSource::~BgPreviewSource()
     stop();
 }
 
+void BgPreviewSource::setDevice(int index)
+{
+    if (index == m_device) return;
+    m_device = index;
+    if (!m_running) return;
+    stop();
+    start();
+}
+
 bool BgPreviewSource::start()
 {
     if (m_running) return true;
@@ -51,6 +60,8 @@ bool BgPreviewSource::start()
         stop();
         return false;
     }
+
+    g_object_set(m_source, "device-index", m_device, nullptr);
 
     GstElement *decode  = gst_element_factory_make("decodebin", "preview-decode");
     GstElement *convert = gst_element_factory_make("videoconvert", "preview-conv");
