@@ -9,6 +9,7 @@ enum class CallKind {
     Joined,      // a group call somebody else started, and we were in it
     Answered,    // a one-to-one call from the other person, and we were in it
     Missed,      // somebody else's, and we were not in it
+    Declined,    // missed because we said no, on this computer
 };
 
 } // namespace talq

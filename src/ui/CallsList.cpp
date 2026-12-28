@@ -326,7 +326,8 @@ void CallsList::paintEvent(QPaintEvent *)
 
         const bool own = r.kind == CallKind::Placed || r.kind == CallKind::Unanswered;
         QString words = r.kind == CallKind::Placed ? tr("You called") : r.kind == CallKind::Unanswered ? tr("No answer")
-                      : r.kind == CallKind::Joined ? tr("You joined") : missed ? tr("Missed") : tr("Answered");
+                      : r.kind == CallKind::Joined ? tr("You joined") : missed ? tr("Missed")
+                      : r.kind == CallKind::Declined ? tr("Declined") : tr("Answered");
         if (r.count > 1)        words += QStringLiteral(" (%1)").arg(r.count);
         else if (r.seconds > 0) words += QStringLiteral(" · ") + talq::formatClock(qint64(r.seconds) * 1000);
         // The way it went: up and to the right is out, down and to the left came in.

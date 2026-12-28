@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.14.8 "Koleda" — STABLE (2026-12-28)
+
+### Changed
+* A call you decline on this computer is listed as "Declined" and is not counted as a new missed call. Your other devices
+  still list it as missed: the server does not tell them.
+
+### Fixed
+* The call window shows whom you call from the list of calls or from a chat's menu, not just "Call".
+
 ## v1.14.7 "Koleda" — STABLE (2026-12-27)
 
 ### Fixed

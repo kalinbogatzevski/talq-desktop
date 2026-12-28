@@ -18,6 +18,7 @@ struct CallEntry {
     qint64 at = 0;       // when it began, unix seconds
     int seconds = 0;     // how long, 0 = nobody talked
     qint64 id = 0;       // the message it began with (or, when that is out of reach, ended with)
+    qint64 end = 0;      // unix seconds; not kept
 };
 
 struct CallScan {
@@ -69,6 +70,7 @@ inline CallScan callsIn(const QJsonArray &messages, const QString &token, bool o
             e.token = token;
             e.id = open ? startId : id;
             e.at = open ? startAt : at;
+            e.end = at;
             const bool nobody = what == QLatin1String("call_missed") || what == QLatin1String("call_tried");
             if (what == QLatin1String("call_tried"))       e.kind = CallKind::Unanswered;
             else if (what == QLatin1String("call_missed")) e.kind = CallKind::Missed;

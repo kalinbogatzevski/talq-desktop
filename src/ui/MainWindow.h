@@ -477,6 +477,7 @@ private:
     bool callsShown() const { return m_callsWanted && !m_listAsRail; }
     QPushButton *m_callsBack = nullptr;      // "Back to chats", in the search's place while the calls show
     void callFromList(const QString &token);
+    void startVoiceCall(const QString &token);
     QLineEdit *m_searchField = nullptr;
     TopicListPanel *m_topicColumn = nullptr;   // the topics beside the messages
     TopicListPanel *m_topicPopup = nullptr;    // the same list, opened from the bar

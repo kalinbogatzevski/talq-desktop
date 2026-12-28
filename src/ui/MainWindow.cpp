@@ -1672,8 +1672,7 @@ void MainWindow::buildChatPage()
                 // screen labelled with whatever was open before.
                 openConversation(ctxToken);
                 QTimer::singleShot(250, this, [this, ctxToken]() {
-                    if (m_callManager->callToken().isEmpty())
-                        m_callManager->startCall(ctxToken, /*video*/false);
+                    startVoiceCall(ctxToken);
                 });
             });
         }
@@ -3407,6 +3406,7 @@ void MainWindow::buildChatPage()
     m_ringCard->setTheme(m_themeId);
     connect(m_callManager, &CallManager::stateChanged, this, &MainWindow::followRing);
     connect(m_ringCard, &IncomingCallCard::answered, m_callManager, &CallManager::acceptCall);
+    connect(m_ringCard, &IncomingCallCard::declined, this, [this]() { m_callLog->declined(m_callManager->callToken()); });   // first: declineCall() lets go of the token
     connect(m_ringCard, &IncomingCallCard::declined, m_callManager, &CallManager::declineCall);
 
     // 0.40.15 — "Open background settings…" entry on the in-call
@@ -4251,8 +4251,17 @@ void MainWindow::callFromList(const QString &token)
     // The chat first, as "Call" in the chat list's menu does.
     openConversation(token);
     QTimer::singleShot(250, this, [this, token]() {
-        if (m_callManager->callToken().isEmpty()) m_callManager->startCall(token, /*video*/false);
+        startVoiceCall(token);
     });
+}
+
+void MainWindow::startVoiceCall(const QString &token)
+{
+    if (!m_callManager->callToken().isEmpty()) return;
+    Conversation c;   // the call window says whom it calls
+    if (m_conversations->conversationForToken(token, &c))
+        m_callManager->setRemotePeerInfo(c.displayName, c.type == Conversation::OneToOne ? c.name : QString());
+    m_callManager->startCall(token, /*video*/false);
 }
 
 void MainWindow::arrangeHeader()
@@ -9153,7 +9162,7 @@ void MainWindow::openNewChatDialog()
                 return;
             m_autoJoinedVoiceRooms.insert(token);
             qInfo() << "created voice room" << token << "— joining call";
-            m_callManager->startCall(token, /*video*/false);
+            startVoiceCall(token);
         });
     });
     dlg->exec();
