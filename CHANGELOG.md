@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.14.10 "Koleda" — STABLE (2026-12-30)
+
+### Fixed
+* Frames drawn with characters (┌ │ └ ─), as some bots send them, have unbroken lines in the chat. Before, there was a gap
+  between one line of text and the next.
+
 ## v1.14.9 "Koleda" — STABLE (2026-12-30)
 
 ### Added

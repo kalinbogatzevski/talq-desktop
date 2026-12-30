@@ -12,6 +12,7 @@
 #include <QTextDocumentFragment>
 #include <QTextFrame>
 #include <QTextLayout>
+#include <algorithm>
 #include <memory>
 
 namespace talq {
@@ -159,6 +160,28 @@ inline void layOutCodeUnwrapped(QTextDocument &doc)
     }
 }
 
+// Join the lines of a frame drawn with characters (┌ │ └), as bots send them.
+//
+// The vertical line of a font is as tall as that font's own line, and Inter's
+// lines are taller than those of the fonts that have these characters
+// (PainterTheme's interFont), so a frame fell apart into dashes. Text with such
+// characters gets its lines 8 % closer, which closes the gap at 100 to 200 %
+// screen scale. Code blocks are left alone: they are in one font throughout.
+inline void joinFrameLines(QTextDocument &doc)
+{
+    for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+        const QString text = b.text();
+        const bool frame = std::any_of(text.cbegin(), text.cend(), [](QChar c) {
+            return c.unicode() >= 0x2500 && c.unicode() <= 0x257F;
+        });
+        if (!frame || isCodeBlock(b))
+            continue;
+        QTextBlockFormat closer;
+        closer.setLineHeight(92, QTextBlockFormat::ProportionalHeight);
+        QTextCursor(b).mergeBlockFormat(closer);
+    }
+}
+
 // Build the QTextDocument a chat bubble paints its body from.
 //
 // This used to be a private static of LayoutEngine, which drags in the message
@@ -192,6 +215,7 @@ inline std::shared_ptr<QTextDocument> createBodyDoc(
     // Top-level code keeps its columns: one source line per line, scrolled
     // sideways by the chat when it is wider than the bubble.
     layOutCodeUnwrapped(*doc);
+    joinFrameLines(*doc);
 
     return doc;
 }

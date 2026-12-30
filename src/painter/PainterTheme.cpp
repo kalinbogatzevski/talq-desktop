@@ -619,7 +619,10 @@ static QFont interFont()
 {
     // Inter is registered in main.cpp. If the registration failed for some
     // reason, Qt's default font is used as a silent fallback.
-    QFont f(QStringLiteral("Inter"));
+    // Cascadia Mono (Windows 11) and Consolas are for the box-drawing characters
+    // Inter lacks: the font Windows would pick draws them much shorter than a
+    // line. joinFrameLines (BodyDoc.h) closes what is left of the gap.
+    QFont f(QStringList{ QStringLiteral("Inter"), QStringLiteral("Cascadia Mono"), QStringLiteral("Consolas") });
     f.setHintingPreference(QFont::PreferFullHinting);
     return f;
 }
