@@ -81,6 +81,9 @@ struct ConnectionHealthInputs {
     bool ctiEverConnected = false;
     bool ctiRefusedNoExtension = false;
     bool ctiRefusedUnauthorised = false;
+    // The ERP itself refused the key this computer is paired with (the shift status learns it).
+    // Counts with the caller cards switched off too: the key is also the one for shift status.
+    bool erpRefused = false;
     HealthMs ctiUnhealthyMs = 0;
 
     bool signalingUp = true;
@@ -155,7 +158,7 @@ inline HealthFault decideHealthFault(const ConnectionHealthInputs &in)
     // statement about reachability is worthless when the machine has no network.
     if (in.ctiInUse && in.ctiRefusedNoExtension)
         return HealthFault::CtiNoExtension;
-    if (in.ctiInUse && in.ctiRefusedUnauthorised)
+    if (in.erpRefused || (in.ctiInUse && in.ctiRefusedUnauthorised))
         return HealthFault::CtiUnauthorised;
 
     // Also terminal, and NOT gated on reachability below: a proxy that

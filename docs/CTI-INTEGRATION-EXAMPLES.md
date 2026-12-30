@@ -35,7 +35,7 @@ Standard library only, no dependencies. It fakes a ringing phone every 20
 seconds so you can see a card without wiring up telephony yet.
 
 Save as `demo_cti.py`, run `python3 demo_cti.py`, then in TalQ set
-**Settings → Phone** to `ws://127.0.0.1:8790` and
+**Settings → ERP pairing** to `ws://127.0.0.1:8790` and
 `http://127.0.0.1:8791`, and press **Pair**.
 
 > Loopback is the only place TalQ accepts unencrypted `ws://`/`http://`. That

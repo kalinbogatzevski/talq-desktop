@@ -38,7 +38,7 @@ call. It watches, and it draws what you send it.
 
 ## Configuration
 
-Under **Settings → Phone** the user supplies:
+Under **Settings → ERP pairing** the user supplies:
 
 | Field | Meaning |
 | --- | --- |

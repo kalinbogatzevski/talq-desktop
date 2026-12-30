@@ -54,10 +54,15 @@ public:
     void start();
     void stop();
 
+    // The ERP refused the key this computer is paired with (twice in a row). Holds for that key
+    // only: pairing again or unpairing ends it.
+    static bool keyRefused();
+
 signals:
     // Emitted once per applied batch, and only when something actually
     // changed -- a repaint of every surface is not free.
     void statusesChanged();
+    void refused();
 
 private:
     struct Entry {
@@ -80,11 +85,8 @@ private:
     QNetworkAccessManager *m_net = nullptr;
     bool                  m_inFlight = false;
 
-    // Latched on 401/403, cleared only by start().
-    //
-    // A revoked key must not re-issue a failing request every two minutes for
-    // the rest of the session. The token alone cannot tell us the key is dead:
-    // CtiService::onAuthenticationFailed only toasts and never calls
-    // clearToken(), so a non-empty token does NOT mean "paired".
-    bool                  m_authRejected = false;
+    // A key that got one 401/403. It is asked about once more a few seconds later, because a
+    // database error in the ERP can look the same; the second one makes it refused, and then it
+    // is not sent again.
+    QString               m_doubtedKey;
 };

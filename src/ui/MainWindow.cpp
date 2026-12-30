@@ -3561,6 +3561,9 @@ void MainWindow::buildChatPage()
     // Same settings, same credential -- start it where CTI starts so a fresh
     // pairing takes effect without an app restart.
     if (m_shiftStatus) {
+        // Home, the warning strip and Settings all listen to statusChanged.
+        connect(m_shiftStatus, &ShiftStatusService::refused, m_cti, &CtiService::statusChanged);
+        connect(m_cti, &CtiService::pairingSucceeded, m_shiftStatus, &ShiftStatusService::start);
         m_shiftStatus->start();
         observeShiftUsers();
     }
@@ -5450,6 +5453,7 @@ void MainWindow::refreshConnectionHealth()
     in.ctiEverConnected         = m_cti && m_cti->everConnected();
     in.ctiRefusedNoExtension    = (h == CtiClient::Health::RefusedNoExtension);
     in.ctiRefusedUnauthorised   = (h == CtiClient::Health::RefusedUnauthorised);
+    in.erpRefused               = ShiftStatusService::keyRefused();
     in.ctiUnhealthyMs           = m_cti ? m_cti->unhealthyForMs() : 0;
     in.signalingUp              = sigUp;
     in.signalingDownMs          = m_sigDownSince.isValid() ? m_sigDownSince.elapsed() : 0;
@@ -5508,9 +5512,9 @@ void MainWindow::refreshConnectionHealth()
         shortReason = tr("no extension linked");
         break;
     case talq::HealthFault::CtiUnauthorised:
-        text = tr("This computer is no longer authorised for call pop-ups, so you will "
-                  "not see who is calling. Pair it again in Settings.");
-        shortReason = tr("call pop-ups not authorised");
+        text = tr("This computer is no longer authorised, so you will not see who is "
+                  "calling or who is on shift. Pair it again in Settings.");
+        shortReason = tr("not authorised, pair again");
         break;
     case talq::HealthFault::ProxyAuthRequired:
         text = tr("Your network's proxy is asking TalQ for a username and password, "

@@ -3,6 +3,7 @@
 #include "core/Organisation.h"
 
 #include "core/CtiService.h"
+#include "core/ShiftStatusService.h"
 
 #include <QLineEdit>
 #include "painter/PainterTheme.h"
@@ -277,7 +278,7 @@ void SettingsDialog::buildWindow()
     section(Page::Sound,         QStringLiteral("\uE720"), tr("Sound"),           tr("Microphone and speaker for calls."));
     section(Page::Camera,        QStringLiteral("\uE714"), tr("Camera"),          tr("Your picture in calls, and what is behind you."));
     section(Page::Sharing,       QStringLiteral("\uE7F4"), tr("Screen sharing"),  tr("What others see when you share your screen."));
-    section(Page::Phone,         QStringLiteral("\uE717"), tr("Desk phone"),      tr("Who is calling your office phone."));
+    section(Page::Phone,         QStringLiteral("\uE717"), tr("ERP pairing"),     tr("Who is calling your office phone, and who is on shift."));
     section(Page::StartClose,    QStringLiteral("\uE7E8"), tr("Start and close"), tr("What happens when TalQ opens and closes."));
     section(Page::Sync,          QStringLiteral("\uE895"), tr("Sync"),            tr("The same TalQ on all your devices, through your own Nextcloud server."));
     section(Page::Updates,       QStringLiteral("\uE896"), tr("Updates"),         tr("New versions of TalQ."));
@@ -2480,6 +2481,8 @@ void SettingsDialog::refreshCtiStatusLabel()
     QString text;
     if (CtiService::token().isEmpty()) {
         text = tr("This device is not paired yet.");
+    } else if (ShiftStatusService::keyRefused()) {
+        text = tr("This device is no longer authorised. Pair it again.");
     } else if (CtiService::serverUrl().isEmpty()) {
         text = tr("Paired, but no call service address is set.");
     } else if (!m_cti) {
@@ -2577,7 +2580,7 @@ void SettingsDialog::buildPhone()
     buttonsLayout->addWidget(m_ctiPairBtn);
     Row *pairing = phone->add(tr("This computer"),
         tr("Pairing opens your browser and asks you to approve. Your extension comes from your account, not from this "
-           "computer."), buttons, tr("pair unpair authorise device"));
+           "computer."), buttons, tr("pair unpair authorise device ERP desk phone shift status"));
 
     m_ctiStatus = new QLabel;
     m_ctiStatus->setWordWrap(true);

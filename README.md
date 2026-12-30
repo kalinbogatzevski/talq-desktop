@@ -346,7 +346,7 @@ only `http`/`https` links are opened (a card is an unprompted pop-up), and the
 row count is capped (a card taller than the screen cannot be read or
 dismissed). Rows past the cap are announced, never silently dropped.
 
-Turn it on under **Settings → Phone**.
+Turn it on under **Settings → ERP pairing**.
 
 ## Status
 

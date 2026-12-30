@@ -28,6 +28,9 @@ namespace {
 // refresh() ends by calling it, and the 30 s fallback timer fires refresh()),
 // so riding it would roughly triple this feature's request rate for no gain.
 constexpr int kPollMs = 120000;
+constexpr int kAskAgainMs = 5000;
+
+QString g_refusedKey;
 
 bool isLoopback(const QUrl &url)
 {
@@ -52,12 +55,13 @@ ShiftStatusService::ShiftStatusService(QObject *parent)
     });
 }
 
+bool ShiftStatusService::keyRefused()
+{
+    return !g_refusedKey.isEmpty() && g_refusedKey == CtiService::token();
+}
+
 void ShiftStatusService::start()
 {
-    // A fresh pairing deserves a fresh chance: clear the latch so a previously
-    // revoked key that has since been re-paired starts working again without
-    // an app restart.
-    m_authRejected = false;
     if (!m_timer.isActive())
         m_timer.start();
     fetchDue();
@@ -150,7 +154,7 @@ void ShiftStatusService::observe(const QStringList &userIds)
 
 void ShiftStatusService::fetchDue()
 {
-    if (m_inFlight || m_authRejected)
+    if (m_inFlight || keyRefused())
         return;
 
     const QUrl base = CtiService::erpBaseUrl();
@@ -202,7 +206,8 @@ void ShiftStatusService::fetchDue()
     // Authorization header before the application sees it, and the request
     // then fails as a permission error rather than an auth one -- which looks
     // exactly like "this colleague has no data". Same rule as the CTI lookup.
-    req.setRawHeader("X-API-Key", CtiService::token().toUtf8());
+    const QString key = CtiService::token();
+    req.setRawHeader("X-API-Key", key.toUtf8());
     req.setRawHeader("Accept", "application/json");
     req.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
     req.setTransferTimeout(15'000);
@@ -211,24 +216,36 @@ void ShiftStatusService::fetchDue()
 
     m_inFlight = true;
     QNetworkReply *reply = m_net->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, asked]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, asked, key]() {
         reply->deleteLater();
         m_inFlight = false;
+        if (key != CtiService::token()) {   // paired again meanwhile: an answer about the old key
+            fetchDue();
+            return;
+        }
 
         const int status =
             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status == 401 || status == 403) {
-            // Go quiet for the session. Everything stays Unknown, which draws
-            // nothing -- indistinguishable from never having asked, which is
-            // exactly the intent.
-            TWARN("shift-status: credential rejected, no further polling this session");
-            m_authRejected = true;
+            if (m_doubtedKey != key) {
+                m_doubtedKey = key;
+                QTimer::singleShot(kAskAgainMs, this, &ShiftStatusService::fetchDue);
+                return;
+            }
+            TWARN("shift-status: the ERP refused the key twice, not asking again with it");
+            g_refusedKey = key;
+            // What was known is not kept: nobody will tell us when it changes.
+            m_cache.clear();
+            m_breakExpiry.stop();
+            emit statusesChanged();
+            emit refused();
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
             TLOG_NET("shift-status lookup failed:" << reply->errorString());
             return;   // fail closed and silent; the cache keeps what it had
         }
+        m_doubtedKey.clear();
         applyReply(reply->readAll(), asked);
     });
 }

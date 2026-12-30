@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.14.9 "Koleda" — STABLE (2026-12-30)
+
+### Added
+* **Add a whole sticker set from the chat.** Click a sticker someone sent: if it is from a public set you do not have, "Add all
+  stickers" under it brings the set to your own stickers. The name of the set and who made it are shown too.
+
+### Changed
+* "Desk phone" in Settings is now called "ERP pairing": the one pairing there brings both the card of who is calling and who
+  is on shift. A search for "desk phone" still finds it.
+* When the ERP no longer accepts this computer, TalQ says so for the shift status too, and takes away the lights it can no
+  longer keep up to date. Before, they stayed as they were, without a word.
+
+### Fixed
+* After such a refusal, pairing again brings the shift status back at once, not only after a restart of TalQ.
+
 ## v1.14.8 "Koleda" — STABLE (2026-12-28)
 
 ### Changed
