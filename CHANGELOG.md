@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.15.2 "Surva" — BETA (2026-12-31)
+
+### Fixed
+* When a server no longer accepts your sign-in (your access was ended, for example), TalQ notices it while it runs, not only at
+  the next start. The account's chats, saved messages, list of calls and saved sign-in are deleted from this computer. With one
+  account the sign-in page follows. With several, the next account is shown, and the refused one stays in the list, to sign in
+  again. This also works for an account that is not on screen. During a call, TalQ waits for its end.
+* Removing an account that is not on screen left its list of calls on the computer.
+
 ## v1.15.1 "Surva" — BETA (2026-12-31)
 
 ### Added

@@ -828,6 +828,18 @@ MainWindow::MainWindow(
         refreshAccounts();
     });
     connect(m_auth, &AuthManager::accountRemoved, this, [this](const QString &slot) { m_sidebar->forgetAccount(slot); });
+    connect(m_auth, &AuthManager::accountRefused, this, [this](const QString &slot) { m_sidebar->forgetAccount(slot); });
+    // Its access was ended while it is on screen. Not in a call: the next look at the list asks again.
+    connect(m_conversations, &ConversationListModel::unauthorized, this, [this]() {
+        if (m_callManager->state() == CallManager::Idle) m_auth->confirmSignIn();
+    });
+    connect(m_auth, &AuthManager::signInRefused, this, [this]() {
+        if (m_callManager->state() != CallManager::Idle) return;
+        closeOpenChat();             // what is in the composer becomes the chat's draft
+        m_messages->parkOutbox();
+        if (!m_composerDrafts.isEmpty()) m_parkedDrafts.insert(m_auth->slot(), m_composerDrafts);
+        m_auth->leaveRefused();
+    });
     connect(m_auth, &AuthManager::userInfoChanged, this, &MainWindow::refreshAccounts);
     connect(m_auth, &AuthManager::serverInfoChanged, this, &MainWindow::refreshAccounts);
     connect(m_auth, &AuthManager::accountChangeFailed, this, [this](const QString &name, bool refused) {

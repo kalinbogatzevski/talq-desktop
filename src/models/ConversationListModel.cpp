@@ -162,7 +162,7 @@ void ConversationListModel::refresh()
     // list (fetchUserStatuses) is EMPTY on a server that limits account search to shared groups.
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("includeStatus"), QStringLiteral("true"));
-    m_api->getArray("apps/spreed/api/v4/room", query, [this, isInitialLoad, seq](bool ok, const QJsonArray &data, int) {
+    m_api->getArray("apps/spreed/api/v4/room", query, [this, isInitialLoad, seq](bool ok, const QJsonArray &data, int status) {
         m_loading = false;
         m_loadWatchdog.stop();
         // If a refresh was requested while this one was in flight, honour it
@@ -177,6 +177,7 @@ void ConversationListModel::refresh()
 
         if (!ok) {
             emit errorOccurred("Failed to load conversations");
+            if (status == 401) emit unauthorized();
             return;
         }
 

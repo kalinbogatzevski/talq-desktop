@@ -466,19 +466,22 @@ void AuthManager::resolveDeferredUserInfo()
 
 void AuthManager::failUserInfo(int statusCode)
 {
-    if (m_background) {   // nothing is given up or changed to: who runs it says so and tries again
+    if (m_background) {   // nothing is changed to: who runs it says so and tries again
+        if (statusCode == 401 && !m_password.isEmpty() && !dropRefusedPassword(m_password))
+            statusCode = 0;       // signed in again while this was asked: the next try has the new password
         m_restoringSession = false;
         emit restoringChanged();
         emit accountChangeFailed(accountName(), statusCode == 401 || statusCode == 403);
         return;
     }
     // The account changed to does not answer: back to the one it came from, which is still signed in.
-    // Only its password goes when the server refused it; the account stays in the list, to sign in again.
+    // Only its password goes when the server refused it (401; a 403 can come from any gateway on the way); the
+    // account stays in the list, to sign in again.
     if (m_changing && m_returnSlot) {
         const QString name = accountName();
         const bool refused = statusCode == 401 || statusCode == 403;
-        if (refused)
-            deletePasswordSecure(m_slot);
+        if (statusCode == 401)
+            dropRefusedPassword(m_password);
         m_restoringSession = false;
         useSlot(*m_returnSlot);
         m_returnSlot.reset();
@@ -492,7 +495,7 @@ void AuthManager::failUserInfo(int statusCode)
     const bool refused = statusCode == 401 || statusCode == 403;
     const QVector<talq::accounts::Account> all = talq::accounts::list(m_settings);
     if (m_restoringSession && !m_adding && all.size() > 1) {
-        if (statusCode == 401) deletePasswordSecure(m_slot);
+        if (statusCode == 401) dropRefusedPassword(m_password);
         m_tried.append(m_slot);
         for (const talq::accounts::Account &a : all) {
             if (m_tried.contains(a.slot)) continue;
@@ -507,6 +510,7 @@ void AuthManager::failUserInfo(int statusCode)
         // None of them: the sign-in page, for the one it began with.
         if (m_tried.first() != m_slot) useSlot(m_tried.first());
     } else if (refused) {
+        dropRefusedPassword(m_password);
         clearCredentials();
     }
     m_tried.clear();
@@ -767,9 +771,79 @@ void AuthManager::forgetNewAccount()
     if (m_adding) clearCredentials();
 }
 
+void AuthManager::confirmSignIn()
+{
+    if (!m_loggedIn || m_background || m_changing || m_restoringSession || m_confirming || m_api->doorAuthHold()) return;
+    m_confirming = true;
+    m_api->fetchCurrentUser([this, slot = m_slot, password = m_password](bool ok, const QJsonObject &, int statusCode) {
+        m_confirming = false;
+        // Through a door it is 0 until home or a second entry has said the same (EntryController).
+        if (ok || statusCode != 401 || !m_loggedIn || slot != m_slot || password != m_password) return;
+        QTimer::singleShot(0, this, [this, slot]() {
+            if (m_loggedIn && !m_changing && !m_restoringSession && slot == m_slot) emit signInRefused();
+        });
+    });
+}
+
+void AuthManager::leaveRefused()
+{
+    if (!m_loggedIn || m_changing || m_restoringSession) return;
+    const QString slot = m_slot, name = accountName(), password = m_password, kept = loadPasswordSecure(m_slot);
+    const bool renewed = !kept.isEmpty() && kept != password;   // signed in again meanwhile: with that one, then
+    QString next = slot;
+    bool any = renewed;
+    if (!renewed) {
+        for (const talq::accounts::Account &a : talq::accounts::list(m_settings)) {
+            if (a.slot == slot) continue;
+            next = a.slot;
+            any = true;
+            break;
+        }
+    }
+    qInfo() << "Accounts: the server no longer accepts the one on screen" << (renewed ? "as it was; it has a newer sign-in" : "");
+    m_returnSlot.reset();
+    m_changing = any;
+    m_keepsSession = true;      // what it had unsent stays with it
+    endSession();
+    m_keepsSession = false;
+    if (!renewed) dropRefusedPassword(password);
+    if (any) {
+        m_tried.clear();
+        if (!renewed) {
+            m_tried.append(slot);
+            emit accountChangeFailed(name, true);
+        }
+        useSlot(next);
+        tryRestore();
+        return;
+    }
+    clearCredentials();
+    useSlot(QString());
+    setError("Authentication failed. Please log in again.");
+}
+
+bool AuthManager::dropRefusedPassword(const QString &refused)
+{
+    const QString kept = loadPasswordSecure(m_slot);
+    if (!kept.isEmpty() && kept != refused) return false;
+    deletePasswordSecure(m_slot);
+    forgetCalls(m_slot);
+    emit accountRefused(m_slot);
+    return true;
+}
+
+// The list of calls (CallLog) of an account that is not on screen; the window forgets that of the one that is.
+void AuthManager::forgetCalls(const QString &slot)
+{
+    const talq::accounts::Account a = talq::accounts::read(m_settings, slot);
+    if (const QString scope = talq::accountScopeKey(a.serverUrl, a.userId); !scope.isEmpty())
+        QSettings().remove(QStringLiteral("Calls/") + scope);
+}
+
 void AuthManager::removeAccount(const QString &slot)
 {
     if (slot == m_slot || !talq::accounts::isSlot(slot)) return;
+    forgetCalls(slot);
     talq::accounts::remove(m_settings, slot);
     deletePasswordSecure(slot);
     talq::accounts::removeDataDir(slot);

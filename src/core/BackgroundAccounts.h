@@ -76,6 +76,8 @@ private:
     Running *find(const QString &slot) const;
     void start(const QString &slot, const QString &name);
     void end(Running &r);
+    void goQuiet(Running &r);
+    void dropRing(const Running &r);
     void onCall(const QString &slot, const QString &name, const QString &token, int flags);
     // Who is in the call now: somebody else and not this person themself, or it is no ring (any more).
     void checkRing();

@@ -1039,6 +1039,7 @@ int main(int argc, char *argv[])
         s.remove(QStringLiteral("Topics/seen/") + slot);
         s.remove(QStringLiteral("Topics/hidden/") + slot);
     });
+    QObject::connect(&auth, &AuthManager::accountRefused, &cache, &MessageCache::forgetAccount);
     applyAccount();
     QObject::connect(&auth, &AuthManager::accountChanged, &messages, applyAccount);
     QObject::connect(&auth, &AuthManager::loggedInChanged, &conversations, [&auth, &conversations]() {

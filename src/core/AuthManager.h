@@ -143,6 +143,11 @@ public:
     // For an account that is not on screen (core/BackgroundAccounts.h): tryRestore() signs this one in, and when
     // that fails says so with accountChangeFailed() and leaves everything as it is.
     void useInBackground(const QString &slot);
+    // Something was answered with 401 while signed in: asks who this is, and only a 401 to that means the
+    // password is no longer taken: signInRefused(), upon which the window puts its things aside and calls
+    // leaveRefused(). With other accounts the next one follows, else the sign-in page.
+    void confirmSignIn();
+    void leaveRefused();
     // Forgets an account that is not on screen, with what it keeps here. Its server is not asked.
     void removeAccount(const QString &slot);
 
@@ -156,6 +161,10 @@ signals:
     void statusChanged();
     void serverInfoChanged();
     void accountRemoved(const QString &slot);                    // signed out or removed; "" is the first one
+    // Its server no longer takes its password, which is gone from here: what it shows of its chats must go too.
+    // The account and what it had unsent stay, to sign in again.
+    void accountRefused(const QString &slot);
+    void signInRefused();                                        // the one on screen, see confirmSignIn()
     void accountChanged();                                       // slot(): before the account signs in
     void accountChangeFailed(const QString &name, bool refused); // refused: it has to sign in again
 
@@ -178,6 +187,9 @@ private:
     void setWaiting(bool v);
     void saveCredentials();
     void clearCredentials();
+    // The server said 401 to this password of the account in slot(). False: a newer sign-in has replaced it meanwhile.
+    bool dropRefusedPassword(const QString &refused);
+    void forgetCalls(const QString &slot);
     void endSession();
     void useSlot(const QString &slot);
     QString accountName() const;
@@ -200,6 +212,7 @@ private:
     bool m_background = false;
     bool m_changing = false;
     bool m_keepsSession = false;
+    bool m_confirming = false;       // confirmSignIn() has asked
     std::optional<QString> m_returnSlot;
     QStringList m_tried;             // slots that could not sign in, one after the other (failUserInfo)
     int m_loginGen = 0;              // answers of a browser sign-in that was given up are for nobody

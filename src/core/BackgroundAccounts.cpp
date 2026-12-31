@@ -126,11 +126,17 @@ void BackgroundAccounts::start(const QString &slot, const QString &name)
     connect(r.auth, &AuthManager::accountChangeFailed, r.owner, [this, &r](const QString &, bool refused) {
         r.refused = refused;
         qInfo() << "Accounts: one in the background" << (refused ? "has to sign in again" : "cannot be reached, trying later");
+        if (refused) goQuiet(r);
         emit changed();
         if (refused) return;
         r.retryMs = r.retryMs ? qMin(r.retryMs * 2, kLastRetryMs) : kFirstRetryMs;
         QTimer::singleShot(r.retryMs, r.auth, [auth = r.auth]() { auth->tryRestore(); });
     });
+    // Cut off while it runs: asked once more, for the person this time, and that answer counts.
+    connect(r.chats, &ConversationListModel::unauthorized, r.owner, [&r]() {
+        if (!r.refused && !r.auth->isRestoringSession()) r.auth->tryRestore();
+    });
+    connect(r.auth, &AuthManager::accountRefused, r.owner, [this](const QString &slot) { emit m_active->accountRefused(slot); });
     connect(r.auth, &AuthManager::serverInfoChanged, this, [this]() {
         // A server has said what it is called: the popups say so too, of every account (two can have one name).
         const QSettings settings(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
@@ -150,13 +156,29 @@ void BackgroundAccounts::start(const QString &slot, const QString &name)
     r.auth->tryRestore();
 }
 
+void BackgroundAccounts::dropRing(const Running &r)
+{
+    if (m_ring.slot != r.slot || m_ring.token.isEmpty()) return;
+    const bool shown = m_ring.shown;
+    stopRinging();
+    if (shown) emit ringEnded();
+}
+
+// Refused by its server: nothing of its chats is shown, and it is not asked again (a server slows down everybody
+// at an address that keeps sending a wrong password). restart() brings it back.
+void BackgroundAccounts::goQuiet(Running &r)
+{
+    dropRing(r);
+    r.push->stop();
+    r.status->onLoggedOut();
+    r.api->cancelAll();         // a list asked for before must not come in after this
+    r.chats->forgetAccount();
+    r.api->setCredentials({}, {});
+}
+
 void BackgroundAccounts::end(Running &r)
 {
-    if (m_ring.slot == r.slot && !m_ring.token.isEmpty()) {
-        const bool shown = m_ring.shown;
-        stopRinging();
-        if (shown) emit ringEnded();
-    }
+    dropRing(r);
     r.push->stop();
     r.chats->stopAutoRefresh();
     for (QObject *o : { static_cast<QObject *>(r.auth), static_cast<QObject *>(r.chats), static_cast<QObject *>(r.push) })

@@ -272,6 +272,8 @@ signals:
     void countChanged();
     void totalUnreadChanged();
     void errorOccurred(const QString &error);
+    // The server answered the list with 401: maybe it no longer takes the password.
+    void unauthorized();
     // Emitted when a conversation gets new unread messages (see NewUnreadInfo).
     // The room list carries only the LAST message of a room, so what a popup can be
     // decided from is limited; main.cpp reads the real messages when that is not
