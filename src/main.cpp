@@ -262,6 +262,7 @@ private:
 #include "core/BackgroundAccounts.h"
 #include "core/DebugLogSender.h"
 #include "core/MessageCache.h"
+#include "core/OutboxStore.h"
 #include "core/NotificationManager.h"
 #include "core/ToastGatePolicy.h"
 #include "core/ChatSoundLogic.h"
@@ -1030,7 +1031,10 @@ int main(int argc, char *argv[])
     };
     QObject::connect(&auth, &AuthManager::accountRemoved, &cache, [&cache](const QString &slot) {
         cache.forgetAccount(slot);
-        if (slot.isEmpty()) return;      // the first one's are kept, as they always were
+        if (slot.isEmpty()) {            // which topics it hid and read stays, as always: room and message numbers only
+            talq::outboxstore::remove(talq::outboxstore::defaultPath());
+            return;
+        }
         QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
         s.remove(QStringLiteral("Topics/seen/") + slot);
         s.remove(QStringLiteral("Topics/hidden/") + slot);
@@ -1600,6 +1604,13 @@ int main(int argc, char *argv[])
                      [announceUnread](ApiClient *from, const QString &slot, const QString &account,
                                       const QString &userId, const NewUnreadInfo &info) {
         announceUnread({from, slot, account}, userId, info);
+    });
+    // Not on screen, so nothing else would tell of it before the account is opened.
+    QObject::connect(&otherAccounts, &BackgroundAccounts::callMissed, &notifications,
+                     [&notifications](const QString &slot, const QString &account, const QString &token,
+                                      const QString &name, bool group) {
+        notifications.notifyOtherAccount(name, (group ? QObject::tr("Missed group call on %1") : QObject::tr("Missed call on %1")).arg(account),
+                                         slot + QLatin1Char('|') + token);
     });
     QObject::connect(&otherAccounts, &BackgroundAccounts::cameOnScreen, &conversations,
                      &ConversationListModel::takeAccount);

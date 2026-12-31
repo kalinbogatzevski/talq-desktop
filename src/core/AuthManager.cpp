@@ -320,6 +320,10 @@ void AuthManager::pollForCredentials()
             setStatus({});
             return;
         }
+        // The answer names the account's server and name itself. Only the server that was asked (or the
+        // organisation's, checked below) is believed about an account that is here already: another one
+        // could name it with a password of its own making and so sign it out.
+        bool asked = talq::org::sameServer(server, m_serverUrl);
         if (Organisation *org = signInOrganisation()) {
             // L3 (#185): a "server" on one of the organisation's accepted doors is
             // stored as the organisation's own server. The account's address stays
@@ -342,12 +346,14 @@ void AuthManager::pollForCredentials()
                 return;
             }
             server = canonical;
+            asked = true;
         }
 
         // Store and apply credentials
         ++m_loginGen;        // one answer is enough
-        if (const QString slot = slotForSignIn(server, loginName); slot != m_slot)
+        if (const QString slot = slotForSignIn(server, loginName, asked); slot != m_slot)
             useSlot(slot);
+        m_unasked = !asked;
         m_serverUrl = server;
         m_user = loginName;
         m_password = appPassword;
@@ -364,16 +370,16 @@ void AuthManager::pollForCredentials()
 
 // Signed in from the sign-in page while the account that belongs there only could not be reached: it stays, and
 // somebody else gets a place of their own.
-QString AuthManager::slotForSignIn(const QString &server, const QString &loginName) const
+QString AuthManager::slotForSignIn(const QString &server, const QString &loginName, bool asked) const
 {
     if (m_adding) return m_slot;
     const QVector<talq::accounts::Account> all = talq::accounts::list(m_settings);
     for (const talq::accounts::Account &a : all) {
-        if (talq::org::sameServer(a.serverUrl, server) && a.loginName.compare(loginName, Qt::CaseInsensitive) == 0)
+        if (asked && talq::org::sameServer(a.serverUrl, server) && a.loginName.compare(loginName, Qt::CaseInsensitive) == 0)
             return a.slot;
     }
     // With one account it is as it always was: the new sign-in takes its place.
-    if (all.size() < 2 || all.size() >= talq::accounts::kMax || !talq::accounts::isSignedIn(m_settings, m_slot))
+    if (all.size() < 2 || (asked && all.size() >= talq::accounts::kMax) || !talq::accounts::isSignedIn(m_settings, m_slot))
         return m_slot;
     return talq::accounts::newSlot(m_settings);
 }
@@ -535,6 +541,20 @@ void AuthManager::finishUserInfo(const QJsonObject &data)
     if (m_displayName.isEmpty())
         m_displayName = m_userId;
     talq::accounts::saveIdentity(m_settings, m_slot, m_userId, m_displayName);
+
+    // A server can have more than one address, so the one that was asked may give another as the account's own.
+    // Its password works there, and it is somebody who is here already: the new sign-in goes to their place.
+    QString known;
+    if (std::exchange(m_unasked, false) && !m_background && !m_adding
+        && talq::accounts::isDuplicate(m_settings, m_slot, &known)) {
+        const QString temporary = m_slot;
+        talq::accounts::save(m_settings, { known, m_serverUrl, m_user, {}, {} });
+        talq::accounts::saveIdentity(m_settings, known, m_userId, m_displayName);
+        savePasswordSecure(known, m_password);
+        useSlot(known);
+        talq::accounts::remove(m_settings, temporary);
+        deletePasswordSecure(temporary);
+    }
 
     emit userInfoChanged();
     setLoggedIn(true);

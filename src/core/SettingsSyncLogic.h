@@ -206,7 +206,7 @@ inline QStringList vocabulary(const QString &key)
         return {QStringLiteral("full"), QStringLiteral("topics"), QStringLiteral("icons")};
     // Where the signed-in accounts are, with two or more of them (core/Accounts.h).
     if (key == QLatin1String("account_view"))
-        return {QStringLiteral("column"), QStringLiteral("menu")};
+        return {QStringLiteral("column"), QStringLiteral("menu"), QStringLiteral("list")};
     if (key == QLatin1String("topic_view"))
         return {QStringLiteral("bar"), QStringLiteral("column"), QStringLiteral("list")};
     if (key == QLatin1String("list_sort"))

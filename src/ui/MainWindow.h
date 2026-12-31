@@ -239,13 +239,15 @@ private:
     void switchToLogin();
     void addAccount();
     void showAccountsMenu(const QPoint &globalPos);
-    void pickAccount(const QString &slot);
+    bool pickAccount(const QString &slot);   // true: it is on screen, or on its way
     void signInAccount(bool again);
     void offerSignInAgain(const QString &slot);
     void closeAccountDialogs();
     void refreshAccounts();                  // who there is and what is unread: the column, the dot on the own picture
     void placeAccounts();                    // the column, or the menu: the choice, and whether it fits
-    bool accountsInMenu() const;             // two or more, and no column
+    bool accountsInMenu() const;             // two or more, and neither column nor tabs
+    void applyTogether();                    // the chats of all accounts in the list, or only the one's on screen
+    void showTogether(bool all);
     void setAccountView(talq::accounts::View view);
     void showAccountIdentity();              // the name and picture of the account that is being changed to
     void applyShiftAccount();
@@ -540,6 +542,7 @@ private:
     StatusDot *m_statusDot = nullptr;        // overlay on own avatar
     StatusDot *m_otherDot = nullptr;         // on it too: something unread in an account that is in the menu
     class AccountStrip *m_accountStrip = nullptr;
+    class AccountTabs *m_accountTabs = nullptr;
     int m_accountCount = 0;
     QHash<QString, QPixmap> m_ownPictures;   // by account slot
     StatusPopover *m_statusPopover = nullptr;

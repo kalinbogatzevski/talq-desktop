@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.15.1 "Surva" — BETA (2026-12-31)
+
+### Added
+* **All chats in one list.** A third way to see several accounts: the chats of all of them together, newest first, each with a
+  small tag of its account. Tabs above the list show all, or one account alone, with what is unread in each. Click a chat, and
+  TalQ changes to its account by itself. Choose it in Settings > Appearance > Accounts, or with a right click on your picture.
+* A missed call to an account that is not on screen is announced: "Missed call on …". A click opens the chat.
+
+### Changed
+* When you change the account, the home page says "Connecting", not "No answer".
+* Signing out also deletes the saved messages of that account from this computer.
+
+### Fixed
+* A server you signed in to could name another of your accounts and so replace its saved sign-in with one that does not work.
+* Removing the first account left its saved messages on the computer.
+
+### Known in this beta
+* During a call you stay in its account.
+* ERP pairing, shift status and the sync of settings belong to the first account. Folders and tags are not shown while all
+  chats are in one list.
+
 ## v1.15.0 "Surva" — BETA (2026-12-31)
 
 ### Added

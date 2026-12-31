@@ -23,8 +23,7 @@ QColor over(const QColor &ground, const QColor &c, qreal share)
 void paintMark(QPainter &p, const QRectF &box, const AccountStrip::Item &item, int index, const PainterTheme &t,
                const QFont &font, const QColor &ground, bool hovered)
 {
-    static constexpr int order[] = { 0, 2, 4, 1, 3 };      // neighbours unlike each other
-    const QColor hue = PainterTheme::topicColor(order[index % int(std::size(order))]);
+    const QColor hue = AccountStrip::hue(index);
     const QColor fill = over(ground, hue, hovered ? 0.30 : 0.18);
     const qreal radius = box.width() * 0.3;
     p.setPen(Qt::NoPen);
@@ -44,6 +43,12 @@ void paintMark(QPainter &p, const QRectF &box, const AccountStrip::Item &item, i
     p.drawText(box, Qt::AlignCenter, item.letters);
 }
 } // namespace
+
+QColor AccountStrip::hue(int index)
+{
+    static constexpr int order[] = { 0, 2, 4, 1, 3 };      // neighbours unlike each other
+    return PainterTheme::topicColor(order[index % int(std::size(order))]);
+}
 
 AccountStrip::AccountStrip(QWidget *parent) : QWidget(parent)
 {

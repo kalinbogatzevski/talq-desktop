@@ -3,20 +3,21 @@
 #include <QWidget>
 #include <QVector>
 #include <QHash>
+#include <QPointer>
 #include <QSet>
 #include <QImage>
 #include <vector>
 #include "PainterTheme.h"
 #include "SidebarRowLayout.h"
+#include "core/ApiClient.h"
 #include "core/FolderLogic.h"
+#include "models/ConversationListModel.h"
 
 class QTimer;
 class QDragEnterEvent;
 class QDragMoveEvent;
 class QDragLeaveEvent;
 class QDropEvent;
-class ConversationListModel;
-class ApiClient;
 class SignalingClient;
 class ShiftStatusService;
 class QNetworkReply;
@@ -50,6 +51,12 @@ struct ConversationLayout {
     QStringList tagIds;         // Talk 24 conversation tags (empty pre-24)
     int attributes = 0;         // Talk 24/25 room bit-flags (channel, classified, preserved...)
     bool hasCall = false;       // a call is running in this room (drawn as a green handset)
+
+    // Of another account, where the chats of all are together (setAccounts): its place among the others,
+    // and its token there. `token` has the account in front then, as one room can be in two accounts.
+    int account = -1;           // -1 = the account on screen, kComing = that one while its list is on the way
+    static constexpr int kComing = -2;
+    QString room;
 
     // Computed
     QString timeString;
@@ -113,8 +120,28 @@ public:
     // current image stays visible until the new one loads). Called on window
     // focus so a changed group/user avatar shows up without a restart.
     void invalidateAvatars() { m_avatarFetchedMs.clear(); update(); }
-    // Another account: a user name there can be somebody else's. An answer still on its way finds its marker gone.
     void forgetAvatars() { m_avatarCache.clear(); m_avatarPending.clear(); invalidateAvatars(); }
+    // Another account on screen: a user name there can be somebody else's, so each has its own pictures.
+    void setOwnSlot(const QString &slot);
+    // Signed out or removed: nothing of it stays, as the next account may get its place.
+    void forgetAccount(const QString &slot);
+
+    // ── The chats of all accounts in one list ──
+    // Beside the chats of the account on screen, those of the others, each with a tag of its account. Only looked
+    // at and picked here: a click says which account and chat (otherChatClicked), the rest is done once that one is
+    // on screen. Folders and tags belong to one account and make no headers meanwhile. `chats` may be null or not
+    // read yet: then the rows of keepRows() stand in for it.
+    struct OtherAccount {
+        QString slot;
+        QString name;
+        QColor hue;
+        QPointer<ConversationListModel> chats;
+        QPointer<ApiClient> api;
+    };
+    void setAccounts(bool together, const QString &ownName, const QColor &ownHue, const QVector<OtherAccount> &others);
+    bool together() const { return m_together && !m_others.isEmpty(); }
+    // The account on screen is left: its rows stay until its list is read again beside the next one's.
+    void keepRows();
 
     // Cache stats (for DebugMonitor)
     int avatarCacheCount() const { return m_avatarCache.size(); }
@@ -238,6 +265,8 @@ signals:
                              const QString &statusIcon);
 
     void personClicked(const QString &userId);
+    void otherChatClicked(const QString &slot, const QString &token);
+    void otherChatMenuRequested(const QString &slot, const QString &token, const QPoint &globalPos);
 
     void contextMenuRequested(int modelIndex, int notificationLevel, qreal globalX, qreal globalY);
 
@@ -339,7 +368,7 @@ private:
     // Single-sourced because the row build, the drag, and revealToken must all agree on it.
     bool foldersBranchActive() const
     {
-        return m_groupMode == GroupFolders && !m_folders.isEmpty();
+        return m_groupMode == GroupFolders && !m_folders.isEmpty() && !together();
     }
     // A text search shows every folder open (stored state untouched), so a hit
     // inside a closed folder is never hidden; this is the state as DISPLAYED.
@@ -379,12 +408,22 @@ private:
     void paintScrollbar(QPainter *p);
 
     // ── Avatar loading ──
-    QImage fetchAvatar(const QString &userId, const QString &token, int convType, int size);
-    void requestAvatar(const QString &userId, const QString &token, int convType, int size);
-    QString avatarCacheKey(const QString &userId, const QString &token, int convType) const;
+    // `account`: among m_others, -1 = the one on screen.
+    QImage fetchAvatar(const QString &userId, const QString &token, int convType, int size, int account = -1);
+    void requestAvatar(const QString &userId, const QString &token, int convType, int size, int account);
+    QString avatarCacheKey(const QString &userId, const QString &token, int convType, int account = -1) const;
+    static ConversationLayout readRow(const ConversationListModel *model, int row);
+    void paintAccountTag(QPainter *p, const ConversationLayout &cl, const QRectF &rect, const QFont &font);
+    QString accountNameOf(const ConversationLayout &cl) const { return cl.account < 0 ? m_ownName : m_others[cl.account].name; }
+    QColor accountHueOf(const ConversationLayout &cl) const { return cl.account < 0 ? m_ownHue : m_others[cl.account].hue; }
 
     // ── State ──
     ConversationListModel *m_model = nullptr;
+    QString m_ownSlot, m_ownName;
+    QColor m_ownHue;
+    bool m_together = false;
+    QVector<OtherAccount> m_others;
+    QHash<QString, QVector<ConversationLayout>> m_keptRows;   // slot -> rows as last shown, until its list is read
     ApiClient *m_api = nullptr;
     SignalingClient *m_signaling = nullptr;
     ShiftStatusService *m_shiftStatus = nullptr;

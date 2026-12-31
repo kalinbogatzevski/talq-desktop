@@ -65,6 +65,7 @@
 #include "core/FolderIcons.h"
 #include "ui/ElidedLabel.h"
 #include "ui/AccountStrip.h"
+#include "ui/AccountTabs.h"
 #include "ui/FolderStrip.h"
 #include "ui/ListFade.h"
 #include "ui/TopicListPanel.h"
@@ -807,7 +808,12 @@ MainWindow::MainWindow(
             if (!talq::accounts::isSignedIn(accounts, slot)) m_ownPictures.remove(slot);
         }
         // User names, file and message numbers belong to one server: the next one has others by the same.
-        m_sidebar->forgetAvatars();
+        m_sidebar->setOwnSlot(m_auth->slot());
+        // The people a search found are of the account before; the same name here can be somebody else.
+        m_peopleTimer.stop();
+        ++m_peopleGen;
+        m_sidebar->setPeople({});
+        m_searchField->clear();
         m_header->forgetAvatars();
         m_chatPainter->forgetAccount();
         if (m_home) m_home->forgetPictures();
@@ -821,6 +827,7 @@ MainWindow::MainWindow(
         showAccountIdentity();
         refreshAccounts();
     });
+    connect(m_auth, &AuthManager::accountRemoved, this, [this](const QString &slot) { m_sidebar->forgetAccount(slot); });
     connect(m_auth, &AuthManager::userInfoChanged, this, &MainWindow::refreshAccounts);
     connect(m_auth, &AuthManager::serverInfoChanged, this, &MainWindow::refreshAccounts);
     connect(m_auth, &AuthManager::accountChangeFailed, this, [this](const QString &name, bool refused) {
@@ -1000,8 +1007,10 @@ void MainWindow::buildChatPage()
     m_unreadBtn->setCheckable(true);
     m_unreadBtn->setAccessibleName(tr("Unread only"));
     connect(m_unreadBtn, &QPushButton::clicked, this, &MainWindow::toggleUnreadView);
-    if (m_conversations)
+    if (m_conversations) {
         connect(m_conversations, &ConversationListModel::totalUnreadChanged, this, &MainWindow::styleUnreadButton);
+        connect(m_conversations, &ConversationListModel::totalUnreadChanged, this, &MainWindow::refreshAccounts);   // the tabs
+    }
 
     m_railBtn = new QPushButton(sidebarCol);   // minify, or the pin (showListLooks)
     m_railBtn->setObjectName("sbIcon");
@@ -1168,6 +1177,15 @@ void MainWindow::buildChatPage()
 
     sidebarLayout->addWidget(profileBar);
     sidebarLayout->addWidget(searchRow);
+    m_accountTabs = new AccountTabs(sidebarCol);
+    m_accountTabs->setTheme(m_themeId);
+    m_accountTabs->hide();
+    sidebarLayout->addWidget(m_accountTabs);
+    connect(m_accountTabs, &AccountTabs::allPicked, this, [this]() { showTogether(true); });
+    connect(m_accountTabs, &AccountTabs::picked, this, [this](const QString &slot) {
+        if (pickAccount(slot)) showTogether(false);
+    });
+    connect(m_accountTabs, &AccountTabs::menuWanted, this, &MainWindow::showAccountsMenu, Qt::QueuedConnection);
 
     // People from the server's directory who have no one-to-one chat yet: the
     // sidebar shows them as a "Start a new chat" section while a search is on.
@@ -1272,6 +1290,26 @@ void MainWindow::buildChatPage()
     connect(m_conversations, &ConversationListModel::countChanged,
             this, &MainWindow::observeShiftUsers);
 
+    m_sidebar->setOwnSlot(m_auth->slot());
+    connect(m_sidebar, &SidebarPainter::otherChatClicked, this, [this](const QString &slot, const QString &token) {
+        m_listSearch = false;
+        if (m_otherAccounts && m_otherAccounts->needsSignIn(slot)) pickAccount(slot);
+        else                                                       changeAccount(slot, token);
+    });
+    connect(m_sidebar, &SidebarPainter::otherChatMenuRequested, this,
+            [this](const QString &slot, const QString &token, const QPoint &pos) {
+        // What a chat's menu does is done by its own account: once it is on screen.
+        const QSettings kept(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+        const QVector<talq::accounts::Account> all = talq::accounts::list(kept);
+        QString name;
+        for (const talq::accounts::Account &a : all)
+            if (a.slot == slot) name = talq::accounts::tagName(a, all);
+        auto *menu = new QMenu(this);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        connect(menu->addAction(tr("Open in %1").arg(name.replace(QLatin1Char('&'), QStringLiteral("&&")))), &QAction::triggered,
+                this, [this, slot, token]() { changeAccount(slot, token); }, Qt::QueuedConnection);
+        menu->popup(pos);
+    });
     connect(m_searchField, &QLineEdit::textChanged, m_sidebar, &SidebarPainter::setFilterText);
     connect(m_sidebar, &SidebarPainter::conversationClicked, this,
             [this](const QString &token, const QString &name, const QString &userId, int convType,
@@ -4287,6 +4325,8 @@ void MainWindow::applyCallsLook()
     if (show && m_searchField->hasFocus()) m_searchField->clearFocus();   // or it goes to whatever is next
     m_callsList->setVisible(show);
     m_sidebar->setVisible(!show);
+    m_accountTabs->setVisible(m_accountCount > 1 && !show && !m_listAsRail
+                              && talq::accounts::view(m_settings) == talq::accounts::View::List);
     placeCallsButton();
     m_callsBtn->setTheme(PainterTheme(m_themeId, 1.0), show);
     if (m_stripOn) nameChatList(m_listAsRail);
@@ -4449,7 +4489,7 @@ void MainWindow::placeSidebar()
 bool MainWindow::folderStripWanted() const
 {
     return m_sidebar && m_folders && m_sidebar->groupMode() == SidebarPainter::GroupFolders
-        && !m_folders->state().folders.isEmpty();
+        && !m_folders->state().folders.isEmpty() && !m_sidebar->together();
 }
 
 int MainWindow::railWidth() const
@@ -5260,6 +5300,7 @@ bool MainWindow::changeAccount(const QString &slot, const QString &openToken)
     const QHash<QString, QString> drafts = m_composerDrafts;
     if (!drafts.isEmpty()) m_parkedDrafts.insert(left, drafts);
     m_openAfterChange = openToken;
+    m_sidebar->keepRows();
     if (!m_auth->changeAccount(slot)) {
         m_parkedDrafts.remove(left);
         m_openAfterChange.clear();
@@ -5367,14 +5408,17 @@ void MainWindow::signInAccount(bool again)
     refreshAccounts();
 }
 
-void MainWindow::pickAccount(const QString &slot)
+bool MainWindow::pickAccount(const QString &slot)
 {
-    if (m_otherAccounts && m_otherAccounts->needsSignIn(slot))
+    if (m_otherAccounts && m_otherAccounts->needsSignIn(slot)) {
         QTimer::singleShot(0, this, [this, slot]() { offerSignInAgain(slot); });
-    else if (slot != m_auth->slot())
-        changeAccount(slot);
-    else if (!m_auth->isLoggedIn() && !m_auth->isRestoringSession())
+        return false;
+    }
+    if (slot != m_auth->slot())
+        return changeAccount(slot);
+    if (!m_auth->isLoggedIn() && !m_auth->isRestoringSession())
         m_auth->tryRestore();       // from the sign-in page: its server did not answer before
+    return true;
 }
 
 void MainWindow::offerSignInAgain(const QString &slot)
@@ -5444,12 +5488,13 @@ void MainWindow::showAccountsMenu(const QPoint &globalPos)
                                       &MainWindow::openStatusPopover, Qt::QueuedConnection);
         using talq::accounts::View;
         const View now = talq::accounts::view(m_settings);
-        if (all.size() > 1 && now == View::Menu)
-            connect(menu.addAction(tr("Show the accounts in a column")), &QAction::triggered, this,
-                    [this]() { setAccountView(View::Column); });
-        else if (all.size() > 1 && !accountsInMenu())
-            connect(menu.addAction(tr("Show the accounts in a menu on your picture")), &QAction::triggered, this,
-                    [this]() { setAccountView(View::Menu); });
+        const auto offer = [&](View v, const QString &text) {
+            if (all.size() > 1 && now != v)
+                connect(menu.addAction(text), &QAction::triggered, this, [this, v]() { setAccountView(v); });
+        };
+        offer(View::Column, tr("Show the accounts in a column"));
+        if (!accountsInMenu()) offer(View::Menu, tr("Show the accounts in a menu on your picture"));
+        offer(View::List, tr("Show all chats in one list"));
     }
     QAction *add = menu.addAction(tr("Add an account…"));
     add->setEnabled(all.size() < talq::accounts::kMax);
@@ -5460,7 +5505,42 @@ void MainWindow::showAccountsMenu(const QPoint &globalPos)
 
 bool MainWindow::accountsInMenu() const
 {
-    return m_accountCount > 1 && m_accountStrip->isHidden();
+    return m_accountCount > 1 && m_accountStrip->isHidden()
+        && talq::accounts::view(m_settings) != talq::accounts::View::List;
+}
+
+void MainWindow::showTogether(bool all)
+{
+    if (m_settings.value(talq::accounts::togetherKey(), true).toBool() == all) return;
+    m_settings.setValue(talq::accounts::togetherKey(), all);
+    refreshAccounts();
+}
+
+void MainWindow::applyTogether()
+{
+    const bool list = m_accountCount > 1 && talq::accounts::view(m_settings) == talq::accounts::View::List;
+    m_accountTabs->setVisible(list && !m_listAsRail && !callsShown());
+    const bool all = list && m_settings.value(talq::accounts::togetherKey(), true).toBool();
+    QVector<SidebarPainter::OtherAccount> others;
+    QString ownName;
+    QColor ownHue;
+    if (all && m_otherAccounts) {
+        const QSettings kept(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+        const QVector<talq::accounts::Account> accounts = talq::accounts::list(kept);
+        for (int i = 0; i < accounts.size(); ++i) {
+            const talq::accounts::Account &a = accounts[i];
+            const QString name = talq::accounts::tagName(a, accounts);
+            if (a.slot == m_auth->slot()) {
+                ownName = name;
+                ownHue = AccountStrip::hue(i);
+            } else {
+                others.append({ a.slot, name, AccountStrip::hue(i), m_otherAccounts->chatsOf(a.slot), m_otherAccounts->apiOf(a.slot) });
+            }
+        }
+    }
+    const bool before = m_sidebar->together();
+    m_sidebar->setAccounts(all, ownName, ownHue, others);
+    if (before != m_sidebar->together()) refreshFolderStrip();   // folders are one account's: none beside the one list
 }
 
 void MainWindow::setAccountView(talq::accounts::View view)
@@ -5491,6 +5571,13 @@ void MainWindow::refreshAccounts()
         items.append(it);
     }
     m_accountStrip->setItems(items, all.size() < talq::accounts::kMax);
+    QVector<AccountTabs::Item> tabs;
+    for (int i = 0; i < items.size(); ++i) {
+        AccountTabs::Item tab{ items[i], talq::accounts::tagName(all[i], all) };
+        if (tab.account.shown) tab.account.unread = m_conversations->totalUnread();
+        tabs.append(tab);
+    }
+    m_accountTabs->setItems(tabs, m_settings.value(talq::accounts::togetherKey(), true).toBool());
     placeAccounts();
 }
 
@@ -5509,6 +5596,7 @@ void MainWindow::placeAccounts()
         QTimer::singleShot(0, this, &MainWindow::applyTopicView);
     }
     m_otherDot->setVisible(accountsInMenu() && m_otherAccounts && m_otherAccounts->totalUnread() > 0);
+    applyTogether();
 }
 
 // At once, before the server has answered: from what was saved at the last sign-in.
@@ -5632,19 +5720,23 @@ void MainWindow::refreshHome()
     using State = Scene::State;
     QVector<Scene::PlanetInfo> planets(Scene::PlanetCount);
 
-    m_home->setGreeting(m_auth ? m_auth->displayName().section(QLatin1Char(' '), 0, 0) : QString());
+    // While the account is being changed nothing is wrong yet: the next one is on its way.
+    const bool coming = m_auth && (m_auth->isChangingAccount() || m_auth->isRestoringSession());
+    const QString person = m_auth && m_auth->displayName().isEmpty() && coming ? m_profileNameLabel->text()
+                         : m_auth ? m_auth->displayName() : QString();
+    m_home->setGreeting(person.section(QLatin1Char(' '), 0, 0));
 
     QString url = m_auth ? m_auth->serverUrl() : QString();
     url.remove(QRegularExpression(QStringLiteral("^https?://")));
     const bool serverOn = !url.isEmpty() && (!m_api || m_api->isServerReachable());
     auto &server = planets[Scene::Server];
     server.name = tr("Server");
-    server.word = serverOn ? tr("Connected") : tr("No answer");
-    server.meaning = serverOn ? tr("Your messages and chats come from here")
-                              : tr("The server does not answer. TalQ keeps trying");
-    server.state = serverOn ? State::Well : State::Trouble;
+    server.word = coming ? tr("Connecting") : serverOn ? tr("Connected") : tr("No answer");
+    server.meaning = coming || serverOn ? tr("Your messages and chats come from here")
+                                        : tr("The server does not answer. TalQ keeps trying");
+    server.state = coming ? State::Connecting : serverOn ? State::Well : State::Trouble;
     server.help = tr("Check that this computer is online. If other pages open, the server itself may be down.");
-    if (!serverOn) server.action = tr("Try again");
+    if (!serverOn && !coming) server.action = tr("Try again");
     server.facts = { { tr("Address"), url } };
     if (m_auth) {
         server.facts.append({ QStringLiteral("Nextcloud"), m_auth->nextcloudVersion() });
@@ -5778,7 +5870,7 @@ void MainWindow::refreshHomeChats()
     std::stable_sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
     QVector<talq::HomeScene::Waiting> chats;
     for (const auto &f : found) chats << f.second;
-    m_home->setWaiting(chats, m_homeListKnown || m_conversations->rowCount() > 0);
+    m_home->setWaiting(chats, (m_homeListKnown && m_conversations->loadedOnce()) || m_conversations->rowCount() > 0);
 }
 
 // React to the REST layer's reachability verdict the common chat-app way: just show or
@@ -6875,6 +6967,7 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     nameChatList(m_sidebarSqueezed && !m_listOpen);
     m_folderStrip->setTheme(t);
     m_accountStrip->setTheme(t);
+    m_accountTabs->setTheme(t);
     m_topicPopup->setTheme(t);
     if (m_callWindow) m_callWindow->setTheme(t);
     if (m_ringCard) m_ringCard->setTheme(t);

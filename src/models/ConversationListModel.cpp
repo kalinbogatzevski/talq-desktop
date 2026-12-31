@@ -457,11 +457,11 @@ void ConversationListModel::forgetAccount()
         m_loading = false;
         emit loadingChanged();
     }
+    m_callStateSeeded = false;         // before the reset, as in takeAccount()
     beginResetModel();
     m_conversations.clear();
     endResetModel();
     m_callState.clear();
-    m_callStateSeeded = false;
     m_userStatuses.clear();
     m_readAnsweredAt.clear();
     m_hiddenTokens.clear();
@@ -474,13 +474,13 @@ void ConversationListModel::takeAccount(const ConversationListModel *from)
 {
     forgetAccount();
     if (!from || !from->m_callStateSeeded) return;
+    m_callState = from->m_callState;
+    m_userStatuses = from->m_userStatuses;
+    m_hiddenTokens = from->m_hiddenTokens;
+    m_callStateSeeded = true;          // before the reset: who draws the list asks loadedOnce() in it
     beginResetModel();
     m_conversations = from->m_conversations;
     endResetModel();
-    m_callState = from->m_callState;
-    m_callStateSeeded = true;
-    m_userStatuses = from->m_userStatuses;
-    m_hiddenTokens = from->m_hiddenTokens;
     recountUnread();
     emit countChanged();
 }

@@ -181,7 +181,8 @@ private:
     void endSession();
     void useSlot(const QString &slot);
     QString accountName() const;
-    QString slotForSignIn(const QString &server, const QString &loginName) const;
+    QString slotForSignIn(const QString &server, const QString &loginName, bool asked) const;
+    bool m_unasked = false;      // signed in at an address other than the asked one: see finishUserInfo()
     // The organisation, when this sign-in is on its server. An added account may be on any other one.
     Organisation *signInOrganisation() const;
 

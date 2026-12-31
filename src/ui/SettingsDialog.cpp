@@ -1651,6 +1651,7 @@ void SettingsDialog::buildAppearance()
     m_accountViewCombo = new Combo;
     m_accountViewCombo->addItem(tr("A column on the left"), talq::accounts::id(talq::accounts::View::Column));
     m_accountViewCombo->addItem(tr("A menu on your picture"), talq::accounts::id(talq::accounts::View::Menu));
+    m_accountViewCombo->addItem(tr("All chats in one list"), talq::accounts::id(talq::accounts::View::List));
     connect(m_accountViewCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         m_settings.setValue(talq::accounts::viewKey(), m_accountViewCombo->currentData().toString());
         emit accountViewChanged();

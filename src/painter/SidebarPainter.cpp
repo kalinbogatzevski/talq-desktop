@@ -105,6 +105,74 @@ void SidebarPainter::setModel(ConversationListModel *mdl)
     rebuildLayouts();
 }
 
+void SidebarPainter::setOwnSlot(const QString &slot)
+{
+    if (slot == m_ownSlot) return;
+    // Its rows were here already, as another account's: they stay until its list is on screen itself.
+    QVector<ConversationLayout> rows;
+    for (const ConversationLayout &cl : std::as_const(m_layouts)) {
+        if (cl.account < 0 || m_others[cl.account].slot != slot) continue;
+        rows.append(cl);
+        rows.last().token = cl.room;
+    }
+    if (!rows.isEmpty()) m_keptRows.insert(slot, rows);
+    m_ownSlot = slot;
+    m_avatarPending.clear();     // asked as the account before; an answer finds its marker gone
+    update();
+}
+
+void SidebarPainter::forgetAccount(const QString &slot)
+{
+    const QString of = slot + QLatin1Char('|');
+    m_keptRows.remove(slot);
+    const auto drop = [&of](auto &hash) { hash.removeIf([&of](const auto &it) { return it.key().startsWith(of); }); };
+    drop(m_avatarCache);
+    drop(m_avatarPending);
+    drop(m_avatarFetchedMs);
+    update();
+}
+
+void SidebarPainter::setAccounts(bool together, const QString &ownName, const QColor &ownHue,
+                                 const QVector<OtherAccount> &others)
+{
+    bool same = together == m_together && ownName == m_ownName && ownHue == m_ownHue && others.size() == m_others.size();
+    for (int i = 0; same && i < others.size(); ++i) {
+        same = others[i].slot == m_others[i].slot && others[i].name == m_others[i].name && others[i].hue == m_others[i].hue
+            && others[i].chats == m_others[i].chats && others[i].api == m_others[i].api;
+    }
+    if (same) return;
+    const bool was = this->together();
+    for (const OtherAccount &o : std::as_const(m_others))
+        if (o.chats) disconnect(o.chats, nullptr, this, nullptr);
+    m_together = together;
+    m_ownName = ownName;
+    m_ownHue = ownHue;
+    m_others = others;
+    if (this->together()) {
+        for (const OtherAccount &o : std::as_const(m_others)) {
+            if (!o.chats) continue;
+            connect(o.chats, &QAbstractItemModel::dataChanged, this, &SidebarPainter::onDataChanged);
+            connect(o.chats, &QAbstractItemModel::modelReset, this, &SidebarPainter::onModelReset);
+            connect(o.chats, &QAbstractItemModel::rowsInserted, this, &SidebarPainter::onRowsInserted);
+            connect(o.chats, &QAbstractItemModel::rowsRemoved, this, &SidebarPainter::onRowsRemoved);
+        }
+    } else {
+        m_keptRows.clear();
+        if (!was) return;        // the list is as it was
+        m_scrollY = 0;
+    }
+    rebuildLayouts();
+}
+
+void SidebarPainter::keepRows()
+{
+    if (!together()) return;
+    QVector<ConversationLayout> rows;
+    for (const ConversationLayout &cl : std::as_const(m_layouts))
+        if (cl.account < 0) rows.append(cl);
+    m_keptRows.insert(m_ownSlot, rows);
+}
+
 void SidebarPainter::setApi(ApiClient *api)
 {
     if (api == m_api) return;
@@ -255,6 +323,37 @@ void SidebarPainter::onRowsRemoved(const QModelIndex &, int, int)
 // Layout
 // ═══════════════════════════════════════════════════════
 
+ConversationLayout SidebarPainter::readRow(const ConversationListModel *model, int row)
+{
+    const QModelIndex idx = model->index(row);
+    ConversationLayout cl;
+    cl.token = model->data(idx, ConversationListModel::TokenRole).toString();
+    cl.displayName = model->data(idx, ConversationListModel::DisplayNameRole).toString();
+    cl.lastMessage = model->data(idx, ConversationListModel::LastMessageRole).toString();
+    cl.lastAuthor = model->data(idx, ConversationListModel::LastAuthorRole).toString();
+    cl.userStatus = model->data(idx, ConversationListModel::UserStatusRole).toString();
+    cl.userStatusMessage = model->data(idx, ConversationListModel::UserStatusMessageRole).toString();
+    cl.userStatusIcon    = model->data(idx, ConversationListModel::UserStatusIconRole).toString();
+    cl.participantUserId = model->data(idx, ConversationListModel::ActorIdRole).toString();
+    cl.conversationType = model->data(idx, ConversationListModel::TypeRole).toInt();
+    cl.unreadCount = model->data(idx, ConversationListModel::UnreadCountRole).toInt();
+    cl.unreadMention = model->data(idx, ConversationListModel::UnreadMentionRole).toBool();
+    cl.unreadMentionDirect = model->data(idx, ConversationListModel::UnreadMentionDirectRole).toBool();
+    cl.mutedCount = model->data(idx, ConversationListModel::MutedUnreadRole).toInt();
+    cl.isArchived = model->data(idx, ConversationListModel::ArchivedRole).toBool();
+    cl.isFavorite = model->data(idx, ConversationListModel::FavoriteRole).toBool();
+    cl.lastActivity = model->data(idx, ConversationListModel::LastActivityRole).toLongLong();
+    cl.notificationLevel = model->data(idx, ConversationListModel::NotificationLevelRole).toInt();
+    cl.tagIds = model->data(idx, ConversationListModel::TagIdsRole).toStringList();
+    cl.attributes = model->data(idx, ConversationListModel::AttributesRole).toInt();
+    cl.hasCall = model->data(idx, ConversationListModel::HasCallRole).toBool();
+
+    cl.timeString = PainterTheme::formatRelativeTime(cl.lastActivity);
+    cl.previewText = PainterTheme::formatPreviewText(cl.lastAuthor, cl.lastMessage);
+
+    return cl;
+}
+
 void SidebarPainter::rebuildLayouts()
 {
     // Preserve selection across rebuilds: save the selected token
@@ -279,34 +378,32 @@ void SidebarPainter::rebuildLayouts()
     int count = m_model->rowCount();
     m_layouts.reserve(count);
 
-    for (int i = 0; i < count; ++i) {
-        QModelIndex idx = m_model->index(i);
-        ConversationLayout cl;
-        cl.token = m_model->data(idx, ConversationListModel::TokenRole).toString();
-        cl.displayName = m_model->data(idx, ConversationListModel::DisplayNameRole).toString();
-        cl.lastMessage = m_model->data(idx, ConversationListModel::LastMessageRole).toString();
-        cl.lastAuthor = m_model->data(idx, ConversationListModel::LastAuthorRole).toString();
-        cl.userStatus = m_model->data(idx, ConversationListModel::UserStatusRole).toString();
-        cl.userStatusMessage = m_model->data(idx, ConversationListModel::UserStatusMessageRole).toString();
-        cl.userStatusIcon    = m_model->data(idx, ConversationListModel::UserStatusIconRole).toString();
-        cl.participantUserId = m_model->data(idx, ConversationListModel::ActorIdRole).toString();
-        cl.conversationType = m_model->data(idx, ConversationListModel::TypeRole).toInt();
-        cl.unreadCount = m_model->data(idx, ConversationListModel::UnreadCountRole).toInt();
-        cl.unreadMention = m_model->data(idx, ConversationListModel::UnreadMentionRole).toBool();
-        cl.unreadMentionDirect = m_model->data(idx, ConversationListModel::UnreadMentionDirectRole).toBool();
-        cl.mutedCount = m_model->data(idx, ConversationListModel::MutedUnreadRole).toInt();
-        cl.isArchived = m_model->data(idx, ConversationListModel::ArchivedRole).toBool();
-        cl.isFavorite = m_model->data(idx, ConversationListModel::FavoriteRole).toBool();
-        cl.lastActivity = m_model->data(idx, ConversationListModel::LastActivityRole).toLongLong();
-        cl.notificationLevel = m_model->data(idx, ConversationListModel::NotificationLevelRole).toInt();
-        cl.tagIds = m_model->data(idx, ConversationListModel::TagIdsRole).toStringList();
-        cl.attributes = m_model->data(idx, ConversationListModel::AttributesRole).toInt();
-        cl.hasCall = m_model->data(idx, ConversationListModel::HasCallRole).toBool();
-
-        cl.timeString = PainterTheme::formatRelativeTime(cl.lastActivity);
-        cl.previewText = PainterTheme::formatPreviewText(cl.lastAuthor, cl.lastMessage);
-
-        m_layouts.append(cl);
+    for (int i = 0; i < count; ++i)
+        m_layouts.append(readRow(m_model, i));       // a row's place here is its place in the model
+    if (together() && !m_model->loadedOnce()) {
+        for (ConversationLayout cl : m_keptRows.value(m_ownSlot)) {
+            cl.account = ConversationLayout::kComing;
+            m_layouts.append(cl);
+        }
+    }
+    // After them those of the other accounts; the sorting below mixes them.
+    for (int a = 0; together() && a < m_others.size(); ++a) {
+        const OtherAccount &o = m_others[a];
+        const auto add = [this, a, &o](ConversationLayout cl) {
+            cl.account = a;
+            if (cl.room.isEmpty()) cl.room = cl.token;
+            cl.token = QLatin1Char('@') + o.slot + QLatin1Char('/') + cl.room;
+            m_layouts.append(cl);
+        };
+        if (o.chats && o.chats->loadedOnce()) {
+            m_keptRows.remove(o.slot);
+            for (int i = 0, n = o.chats->rowCount(); i < n; ++i)
+                add(readRow(o.chats, i));
+        } else {
+            const QVector<ConversationLayout> kept = m_keptRows.value(o.slot);
+            for (const ConversationLayout &cl : kept)
+                add(cl);
+        }
     }
 
     // Build visible indices (text filter + filter mode)
@@ -357,7 +454,7 @@ void SidebarPainter::rebuildLayouts()
             else if (m_tagFilterId == QLatin1String("!other"))
                 tagOk = cl.tagIds.isEmpty();
             else
-                tagOk = cl.tagIds.contains(m_tagFilterId);
+                tagOk = cl.account < 0 && cl.tagIds.contains(m_tagFilterId);   // a tag is one account's
             if (!tagOk)
                 continue;
         }
@@ -374,10 +471,17 @@ void SidebarPainter::rebuildLayouts()
     // section, so with folders the float stays on: each folder is a stable
     // slice of this sorted list, which puts a favourite at the top of ITS
     // folder (and keeps it floating in the flat list when there are no folders).
-    const bool groupFavs = (m_filterMode != FilterFavorites) && m_groupMode != GroupTags;
+    const bool groupFavs = (m_filterMode != FilterFavorites) && (m_groupMode != GroupTags || together());
     const int sortMode = m_sortMode;
+    // One chat can be in two accounts, with the same time: then the accounts decide, always in the same order, so a
+    // row stays where it is when its account comes on screen.
+    const auto later = [this](const ConversationLayout &x, const ConversationLayout &y) {
+        if (x.lastActivity != y.lastActivity) return x.lastActivity > y.lastActivity;
+        const auto slot = [this](const ConversationLayout &c) { return c.account < 0 ? m_ownSlot : m_others[c.account].slot; };
+        return x.account != y.account && slot(x) < slot(y);
+    };
     std::stable_sort(matching.begin(), matching.end(),
-                     [&L, groupFavs, sortMode](int a, int b) {
+                     [&L, groupFavs, sortMode, later](int a, int b) {
         const ConversationLayout &x = L[a];
         const ConversationLayout &y = L[b];
         if (groupFavs && x.isFavorite != y.isFavorite)
@@ -391,11 +495,11 @@ void SidebarPainter::rebuildLayouts()
             if (xu != yu) return xu;        // unread first
             if (xu && x.unreadCount != y.unreadCount)
                 return x.unreadCount > y.unreadCount;
-            return x.lastActivity > y.lastActivity;
+            return later(x, y);
         }
         case SortRecent:
         default:
-            return x.lastActivity > y.lastActivity;
+            return later(x, y);
         }
     });
 
@@ -545,7 +649,7 @@ void SidebarPainter::buildChatRows(const QVector<int> &matching)
     // sidebar-row-layout-test pins that the geometry still matches the old
     // `visibleIdx * rowH` arithmetic exactly. (Folder mode with no folder
     // lands here too: groupByTag() is false, so it is the flat list.)
-    if (!groupByTag() || m_tags.isEmpty()) {
+    if (!groupByTag() || m_tags.isEmpty() || together()) {
         m_rows.reserve(matching.size());
         for (int idx : matching) {
             talq::SidebarRow r;
@@ -1286,6 +1390,16 @@ void SidebarPainter::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
 
+    if (cl.account != -1) {              // another account's: what is done with it is done over there
+        if (cl.account >= 0) {
+            const QString slot = m_others[cl.account].slot, room = cl.room;     // copies: the answer rebuilds the rows
+            if (event->button() == Qt::RightButton)     emit otherChatMenuRequested(slot, room, event->globalPosition().toPoint());
+            else if (event->button() == Qt::LeftButton) emit otherChatClicked(slot, room);
+        }
+        event->accept();
+        return;
+    }
+
     if (event->button() == Qt::RightButton) {
         // Map to global for context menu
         QPointF global = mapToGlobal(event->position());
@@ -1621,6 +1735,13 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
         nameRight -= kindW + PainterTheme::spacingSmall;
     }
 
+    // With the chats of several accounts together, whose this one is: a small tag right after the name.
+    qreal tagW = 0;
+    if (together()) {
+        tagW = qMin<qreal>(timeFM.horizontalAdvance(accountNameOf(cl)) + 12, 92);
+        nameRight -= tagW + PainterTheme::spacingSmall;
+    }
+
     // A call is running in this chat: a green handset left of the time (and of
     // the room kind), on the top row, where it cannot meet the unread, muted or
     // mention counts of the row below. Reserved here so the name elides around it.
@@ -1648,6 +1769,12 @@ void SidebarPainter::paintRowNormal(QPainter *p, const ConversationLayout &cl, i
     p->setPen(m_theme.textPrimary);
     p->setFont(nameFont);
     p->drawText(nameDrawRect, Qt::AlignLeft | Qt::AlignVCenter, elidedName);
+
+    if (tagW > 0) {
+        const qreal h = m_theme.fontSizeTiny + 6;
+        paintAccountTag(p, cl, QRectF(nameLeft + nameFM.horizontalAdvance(elidedName) + PainterTheme::spacingSmall,
+                                      nameDrawRect.center().y() - h / 2, tagW, h), timeFont);
+    }
 
     if (!kindLabel.isEmpty()) {
         p->setPen(selected ? m_theme.textSecondary : m_theme.textMuted);
@@ -1762,6 +1889,20 @@ void SidebarPainter::paintRowGround(QPainter *p, qreal rowTop, bool selected, bo
     p->drawRoundedRect(QRectF(0, rowTop + RowHeight * 0.25, SelectionBarWidth, RowHeight * 0.5), 2, 2);
 }
 
+void SidebarPainter::paintAccountTag(QPainter *p, const ConversationLayout &cl, const QRectF &rect, const QFont &font)
+{
+    const QColor hue = accountHueOf(cl);
+    QColor line = hue, fill = hue;
+    line.setAlphaF(0.45);
+    fill.setAlphaF(0.12);
+    p->setPen(QPen(line, 1));
+    p->setBrush(fill);
+    p->drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4);
+    p->setFont(font);
+    p->setPen(PainterTheme::readableOn(hue, m_theme.bgSidebar));
+    p->drawText(rect, Qt::AlignCenter, QFontMetrics(font).elidedText(accountNameOf(cl), Qt::ElideRight, int(rect.width()) - 10));
+}
+
 // The picture with the person's shift (bottom left) and presence (bottom right).
 void SidebarPainter::paintAvatarMarked(QPainter *p, const ConversationLayout &cl, const QRectF &avatarRect)
 {
@@ -1781,7 +1922,7 @@ void SidebarPainter::paintAvatarMarked(QPainter *p, const ConversationLayout &cl
     // accidental: two greens means "at work AND reachable", which is exactly
     // the state you are scanning the list for.
     talq::ShiftState shiftState = talq::ShiftState::Unknown;
-    if (m_shiftStatus && cl.conversationType == 1 && !cl.participantUserId.isEmpty())
+    if (m_shiftStatus && cl.account < 0 && cl.conversationType == 1 && !cl.participantUserId.isEmpty())
         shiftState = m_shiftStatus->stateFor(cl.participantUserId);
 
     // Off-shift also dims the avatar. The marker says which state it is; the
@@ -1849,6 +1990,17 @@ void SidebarPainter::paintRowSqueezed(QPainter *p, const ConversationLayout &cl,
     // Where the whole row has it (paintRowNormal), so it stays put when the words come and go.
     QRectF avatarRect(PainterTheme::spacingLarge, rowTop + (rowH - AvatarSize) / 2.0, AvatarSize, AvatarSize);
     paintAvatarMarked(p, cl, avatarRect);
+
+    // Another account's chat among the icons: a small square of its colour, bottom left (the shift's place, which
+    // only the chats on screen have).
+    if (cl.account >= 0) {
+        const QRectF box(avatarRect.left() - 1, avatarRect.bottom() - StatusDotSize + 1, StatusDotSize, StatusDotSize);
+        p->setPen(Qt::NoPen);
+        p->setBrush(m_theme.bgSidebar);
+        p->drawRoundedRect(box.adjusted(-1.5, -1.5, 1.5, 1.5), 3.5, 3.5);
+        p->setBrush(accountHueOf(cl));
+        p->drawRoundedRect(box, 2.5, 2.5);
+    }
 
     // A call is running in this chat: a green disc with a handset on the
     // avatar's top-left, the corner the unread count (top-right) leaves free.
@@ -1942,7 +2094,8 @@ void SidebarPainter::paintAvatar(QPainter *p, const ConversationLayout &cl, cons
     }
 
     int size = static_cast<int>(rect.width());
-    QImage img = fetchAvatar(cl.participantUserId, cl.token, cl.conversationType, size);
+    QImage img = fetchAvatar(cl.participantUserId, cl.account < 0 ? cl.token : cl.room, cl.conversationType, size,
+                             qMax(-1, cl.account));
 
     if (!img.isNull()) {
         p->drawImage(rect, img);
@@ -1971,7 +2124,7 @@ void SidebarPainter::paintAvatar(QPainter *p, const ConversationLayout &cl, cons
     // TalQ marker: small "Q" pill on the top-right of the avatar when
     // this conversation's primary participant is known to be using TalQ.
     // Only meaningful for 1-on-1 chats (conversationType == 1).
-    if (m_signaling && cl.conversationType == 1 && !cl.participantUserId.isEmpty()) {
+    if (m_signaling && cl.account < 0 && cl.conversationType == 1 && !cl.participantUserId.isEmpty()) {
         const QString info = m_signaling->peerClientInfo(cl.participantUserId);
         if (info.startsWith("TalQ")) {
             const qreal badgeSize = qMax(qreal(12), rect.width() * 0.35);
@@ -2449,12 +2602,13 @@ void SidebarPainter::paintScrollbar(QPainter *p)
 // Avatar image loading
 // ═══════════════════════════════════════════════════════
 
-QString SidebarPainter::avatarCacheKey(const QString &userId, const QString &token, int convType) const
+QString SidebarPainter::avatarCacheKey(const QString &userId, const QString &token, int convType, int account) const
 {
+    const QString of = (account < 0 ? m_ownSlot : m_others[account].slot) + QLatin1Char('|');
     // For 1:1 chats, use the userId. For groups, use the token (room avatar).
     if (talq::avatarfetch::isPersonPicture(convType, userId))
-        return QStringLiteral("user:") + userId;
-    return QStringLiteral("room:") + token;
+        return of + QStringLiteral("user:") + userId;
+    return of + QStringLiteral("room:") + token;
 }
 
 SidebarPainter::HeldAvatar SidebarPainter::cachedAvatarFor(const QString &userId,
@@ -2470,9 +2624,9 @@ SidebarPainter::HeldAvatar SidebarPainter::cachedAvatarFor(const QString &userId
 // download's timeout, when an "in flight" marker stops being believed, what a failed
 // refresh may do to a picture we hold) live in core/AvatarFetchPolicy.h, shared with
 // the header and the chat bubbles so the three cannot drift apart.
-QImage SidebarPainter::fetchAvatar(const QString &userId, const QString &token, int convType, int size)
+QImage SidebarPainter::fetchAvatar(const QString &userId, const QString &token, int convType, int size, int account)
 {
-    QString key = avatarCacheKey(userId, token, convType);
+    QString key = avatarCacheKey(userId, token, convType, account);
     auto it = m_avatarCache.find(key);
     if (it != m_avatarCache.end()) {
         const QImage &cached = it.value();
@@ -2481,20 +2635,21 @@ QImage SidebarPainter::fetchAvatar(const QString &userId, const QString &token, 
         // retries on the shorter error backoff instead of staying blank.
         if (talq::avatarfetch::due(cached.isNull(), m_avatarFetchedMs.value(key, 0),
                                    QDateTime::currentMSecsSinceEpoch()))
-            requestAvatar(userId, token, convType, size);
+            requestAvatar(userId, token, convType, size, account);
         // Return cached, but re-scale if size differs
         if (cached.isNull()) return cached;
         if (cached.width() == size) return cached;
         return cached.scaled(size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
 
-    requestAvatar(userId, token, convType, size);
+    requestAvatar(userId, token, convType, size, account);
     return QImage();
 }
 
-void SidebarPainter::requestAvatar(const QString &userId, const QString &token, int convType, int size)
+void SidebarPainter::requestAvatar(const QString &userId, const QString &token, int convType, int size, int account)
 {
-    QString key = avatarCacheKey(userId, token, convType);
+    ApiClient *const api = account < 0 ? m_api : m_others[account].api.data();
+    QString key = avatarCacheKey(userId, token, convType, account);
     const qint64 started = QDateTime::currentMSecsSinceEpoch();
     // A download in flight is not doubled -- but the marker is believed for a minute
     // only. One that never finishes used to block every later refresh of this picture
@@ -2505,7 +2660,7 @@ void SidebarPainter::requestAvatar(const QString &userId, const QString &token, 
                                      started))
         return;
     // Between two accounts there is nobody to ask as; the failure would be remembered for a minute.
-    if (!m_api || !m_api->isAuthenticated())
+    if (!api || !api->isAuthenticated())
         return;
 
     m_avatarPending.insert(key, started);
@@ -2525,7 +2680,7 @@ void SidebarPainter::requestAvatar(const QString &userId, const QString &token, 
     }
 
     // With a transfer timeout: a stalled download errors out instead of hanging.
-    QNetworkReply *reply = m_api->getAbsoluteUrl(url, talq::avatarfetch::kTransferTimeoutMs);
+    QNetworkReply *reply = api->getAbsoluteUrl(url, talq::avatarfetch::kTransferTimeoutMs);
 
     connect(reply, &QNetworkReply::finished, this, [this, reply, key, size, started, convType]() {
         reply->deleteLater();

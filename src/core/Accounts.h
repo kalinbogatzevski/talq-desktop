@@ -195,16 +195,28 @@ inline QString letters(const Account &a, const QVector<Account> &all)
     return QString(mine.at(0).toUpper());
 }
 
+// The same as short as a tag on a chat needs it: whose it is when two are on one server, else the server.
+inline QString tagName(const Account &a, const QVector<Account> &all)
+{
+    return sharesServer(a, all) ? person(a) : title(a, all);
+}
+
 // Where the accounts are on screen, with two or more of them: a column at the window's left edge (the default),
-// or a menu on the user's own picture, which is also what a window too narrow for the column has. Kept with the
-// app's other looks (the "TalQ" store), and synced.
-enum class View { Column, Menu };
+// a menu on the user's own picture, which is also what a window too narrow for the column has, or the chats of all
+// in one list with a tab for each. Kept with the app's other looks (the "TalQ" store), and synced.
+enum class View { Column, Menu, List };
 inline QString viewKey() { return QStringLiteral("Accounts/view"); }
-inline QString id(View v) { return v == View::Menu ? QStringLiteral("menu") : QStringLiteral("column"); }
+inline QString id(View v)
+{
+    return v == View::Menu ? QStringLiteral("menu") : v == View::List ? QStringLiteral("list") : QStringLiteral("column");
+}
 inline View view(const QSettings &looks)
 {
-    return looks.value(viewKey()).toString() == QLatin1String("menu") ? View::Menu : View::Column;
+    const QString kept = looks.value(viewKey()).toString();
+    return kept == QLatin1String("menu") ? View::Menu : kept == QLatin1String("list") ? View::List : View::Column;
 }
+// In the one list: everybody's chats, or only the account's on screen (of this computer alone, not synced).
+inline QString togetherKey() { return QStringLiteral("Accounts/together"); }
 
 // The sign-in data only; the files of the account are for removeDataDir().
 inline void remove(QSettings &s, const QString &slot)

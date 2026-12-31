@@ -34,8 +34,7 @@ void MessageCache::setAccount(const QString &slot)
 
 void MessageCache::forgetAccount(const QString &slot)
 {
-    if (!slot.isEmpty())
-        QMetaObject::invokeMethod(m_worker, [w = m_worker, slot]() { w->doForgetAccount(slot); }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, slot]() { w->doForgetAccount(slot); }, Qt::QueuedConnection);
 }
 
 void MessageCache::loadMessages(const QString &token, int limit)
@@ -293,8 +292,14 @@ void MessageCacheWorker::doClearConversation(const QString &token)
 
 void MessageCacheWorker::doForgetAccount(const QString &slot)
 {
-    // A slot is eight of 0-9a-f (core/Accounts.h): nothing in it means anything to LIKE.
     QSqlQuery q(m_db);
+    if (slot.isEmpty()) {   // the first account: every row that has no slot in front
+        q.exec(QStringLiteral("DELETE FROM messages WHERE token NOT LIKE '%/%'"));
+        q.exec(QStringLiteral("DELETE FROM thread_index WHERE token NOT LIKE '%/%'"));
+        q.exec(QStringLiteral("DELETE FROM cache_meta WHERE key LIKE 'lastCommonRead\\_%' ESCAPE '\\' AND key NOT LIKE '%/%'"));
+        return;
+    }
+    // A slot is eight of 0-9a-f (core/Accounts.h): nothing in it means anything to LIKE.
     for (const char *sql : { "DELETE FROM messages WHERE token LIKE ?", "DELETE FROM thread_index WHERE token LIKE ?",
                              "DELETE FROM cache_meta WHERE key LIKE ?" }) {
         q.prepare(QLatin1String(sql));

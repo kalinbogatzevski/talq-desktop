@@ -34,6 +34,9 @@ public:
 
     int unreadOf(const QString &slot) const;
     int totalUnread() const;
+    // Its chat list and its connection, for the one list of all chats; null when it does not run.
+    ConversationListModel *chatsOf(const QString &slot) const;
+    ApiClient *apiOf(const QString &slot) const;
     // The server no longer takes its password: it has to sign in again.
     bool needsSignIn(const QString &slot) const;
 
@@ -54,6 +57,8 @@ signals:
     // Somebody calls. One ring at a time; ringEnded() when it stops for any reason but stopRinging().
     void ringing(const QString &slot, const QString &account, const QString &token, const QString &name, bool group, bool video);
     void ringEnded();
+    // Rang here and nobody took it, on no device: the caller gave up, or it rang as long as TalQ rings.
+    void callMissed(const QString &slot, const QString &account, const QString &token, const QString &name, bool group);
 
 private:
     struct Running {

@@ -30,6 +30,8 @@ public:
     void setTheme(PainterTheme::Theme t);
     void setItems(const QVector<Item> &items, bool canAdd);
 
+    // The colour of the account at place `index`.
+    static QColor hue(int index);
     // The mark of the account at place `index`, for the menu. `side`: with room for the ring.
     static QPixmap mark(const Item &item, int index, const PainterTheme &theme, int side, qreal dpr);
 

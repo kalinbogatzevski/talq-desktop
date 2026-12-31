@@ -131,7 +131,14 @@ void BackgroundAccounts::start(const QString &slot, const QString &name)
         r.retryMs = r.retryMs ? qMin(r.retryMs * 2, kLastRetryMs) : kFirstRetryMs;
         QTimer::singleShot(r.retryMs, r.auth, [auth = r.auth]() { auth->tryRestore(); });
     });
-    connect(r.auth, &AuthManager::serverInfoChanged, this, &BackgroundAccounts::changed);   // its server's name
+    connect(r.auth, &AuthManager::serverInfoChanged, this, [this]() {
+        // A server has said what it is called: the popups say so too, of every account (two can have one name).
+        const QSettings settings(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+        const QVector<talq::accounts::Account> all = talq::accounts::list(settings);
+        for (const talq::accounts::Account &a : all)
+            if (Running *one = find(a.slot)) one->name = talq::accounts::shortName(a, all);
+        emit changed();
+    });
     connect(r.push, &PushClient::pushReceived, r.chats, [chats = r.chats]() { chats->refresh(); });
     connect(r.chats, &ConversationListModel::totalUnreadChanged, this, &BackgroundAccounts::changed);
     connect(r.chats, &ConversationListModel::newUnreadMessage, this, [this, &r](const NewUnreadInfo &info) {
@@ -164,6 +171,18 @@ int BackgroundAccounts::unreadOf(const QString &slot) const
 {
     const Running *r = find(slot);
     return r ? r->chats->totalUnread() : 0;
+}
+
+ConversationListModel *BackgroundAccounts::chatsOf(const QString &slot) const
+{
+    const Running *r = find(slot);
+    return r ? r->chats : nullptr;
+}
+
+ApiClient *BackgroundAccounts::apiOf(const QString &slot) const
+{
+    const Running *r = find(slot);
+    return r ? r->api : nullptr;
 }
 
 int BackgroundAccounts::totalUnread() const
@@ -204,13 +223,16 @@ void BackgroundAccounts::checkRing()
 {
     Running *r = find(m_ring.slot);
     if (!r || m_ring.token.isEmpty()) return;
-    const auto over = [this]() {
-        const bool shown = m_ring.shown;
+    const auto over = [this](bool missed) {
+        const Ring ring = m_ring;
+        const Running *who = find(ring.slot);
+        const QString account = who ? who->name : QString();
         stopRinging();
-        if (shown) emit ringEnded();
+        if (ring.shown) emit ringEnded();
+        if (missed && ring.shown) emit callMissed(ring.slot, account, ring.token, ring.name, ring.group);
     };
     if (++m_ring.checks > kRingChecksMax) {
-        over();
+        over(true);
         return;
     }
     r->api->getArray(QStringLiteral("apps/spreed/api/v4/call/") + m_ring.token,
@@ -225,7 +247,7 @@ void BackgroundAccounts::checkRing()
             (me ? self : other) = true;
         }
         if (self || !other) {
-            over();               // answered on another device, or the caller hung up
+            over(!self);          // answered on another device, or the caller hung up
             return;
         }
         if (m_ring.shown) return;
