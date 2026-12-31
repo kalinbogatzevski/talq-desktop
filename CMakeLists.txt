@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(talq VERSION 1.14.10 LANGUAGES CXX)
+project(talq VERSION 1.15.0 LANGUAGES CXX)
 
 # The compiler cache, where there is one: every build folder gets it, not only the release
 # script's. The test programs share most of their files with the app, and a file that was
@@ -89,6 +89,7 @@ qt_add_executable(talq
     src/main.cpp
     src/core/ApiClient.cpp
     src/core/AuthManager.cpp
+    src/core/BackgroundAccounts.cpp
     src/core/MessageCache.cpp
     src/core/MessagePoller.cpp
     src/core/NotificationManager.cpp
@@ -185,6 +186,7 @@ qt_add_executable(talq
     src/ui/MainWindow.cpp
     src/ui/ComposerWidget.cpp
     src/ui/LoginWidget.cpp
+    src/ui/AddAccountDialog.cpp
     src/ui/OrganisationDialog.cpp
     src/ui/SplashArt.cpp
     src/ui/HomeScene.cpp
@@ -271,6 +273,8 @@ qt_add_executable(talq
     src/ui/TopicMenu.h
     src/ui/ElidedLabel.h
     src/ui/ListFade.h
+    src/ui/AccountStrip.h
+    src/ui/AccountStrip.cpp
     src/ui/FolderStrip.h
     src/ui/FolderStrip.cpp
     src/core/FolderIcons.h
@@ -566,9 +570,13 @@ string(TIMESTAMP TALQ_BUILD_TS "%m%d-%H%M")
 # 1.10.x KEEPS "Koleda": the stable line that promotes the 1.9.x beta, 2026-12-20. The build that
 # goes to the Microsoft Store.
 #
-# 1.11.x KEEPS "Koleda" (before 26 December). Odd minor: beta.
+# 1.11.x KEEPS "Koleda" (before 26 December). Odd minor: beta. So do 1.12, 1.13 and 1.14, the last line of 2026.
+#
+# 1.15.x IS "Surva" -- the Bulgarian New Year greeting, 1 January: children go from house to house and tap people
+# on the back with a decorated cornel branch (survachka), wishing them health. Kalin's pick, 2026-12-30, for the
+# first beta of 2027. Odd minor: beta.
 set_source_files_properties(src/core/Version.cpp PROPERTIES COMPILE_DEFINITIONS
-      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Koleda\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
+      "TALQ_VERSION=\"${PROJECT_VERSION}\";TALQ_VERSION_NAME=\"Surva\";TALQ_BUILD_TS=\"${TALQ_BUILD_TS}\""
 )
 
 # Pre-release flag: when build-release.sh is invoked with --beta it

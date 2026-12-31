@@ -45,7 +45,8 @@ IncomingCallCard::IncomingCallCard(QWidget *parent)
     connect(m_video, &QPushButton::clicked, this, [this]() { emit answered(true); });
 }
 
-void IncomingCallCard::ring(const QString &name, const QString &id, bool group, const QString &caller, bool video)
+void IncomingCallCard::ring(const QString &name, const QString &id, bool group, const QString &caller, bool video,
+                            const QString &account)
 {
     m_name = name.isEmpty() ? tr("Call") : name;
     m_id = id;
@@ -55,6 +56,7 @@ void IncomingCallCard::ring(const QString &name, const QString &id, bool group, 
                        ? (video ? tr("%1 started a video call") : tr("%1 started a call")).arg(caller)
            : group ? (video ? tr("Incoming group video call") : tr("Incoming group call"))
                    : (video ? tr("Incoming video call") : tr("Incoming call"));
+    if (!account.isEmpty()) m_line += QStringLiteral("  \u00B7  ") + account;
     // One filled button: a call with video is answered with it, or by voice only.
     m_video->setVisible(video);
     m_voice->setProperty("variant", video ? "default" : "primary");

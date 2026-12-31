@@ -231,6 +231,8 @@ void HeaderPainter::setIsTyping(bool v) {
 void HeaderPainter::setCallState(int v) {
     if (m_callState == v) return;
     m_callState = v;
+    // The next call starts at 0:00: while it rings nobody counts yet, and the last call's time stood there.
+    if (v == 0) m_callDuration = 0;
     update();
 }
 
@@ -283,7 +285,9 @@ void HeaderPainter::setApi(ApiClient *api) {
 
 void HeaderPainter::setShiftStatus(ShiftStatusService *shiftStatus) {
     if (shiftStatus == m_shiftStatus) return;
+    if (m_shiftStatus) disconnect(m_shiftStatus, nullptr, this, nullptr);
     m_shiftStatus = shiftStatus;
+    update();
     // Repaint when a batch lands, so the chip appears without waiting for the
     // next conversation switch — same reasoning as setSignaling below.
     if (m_shiftStatus) {
@@ -1131,7 +1135,8 @@ void HeaderPainter::requestAvatar()
                                      pending != m_avatarPending.constEnd() ? pending.value() : 0,
                                      started))
         return;
-    if (!m_api)
+    // Between two accounts there is nobody to ask as; the failure would be remembered for a minute.
+    if (!m_api || !m_api->isAuthenticated())
         return;
 
     m_avatarPending.insert(key, started);
@@ -1158,8 +1163,10 @@ void HeaderPainter::requestAvatar()
             [this, reply, key, groupShape, started]() {
         reply->deleteLater();
         // Only the download that owns the marker releases it.
-        if (m_avatarPending.value(key, -1) == started)
-            m_avatarPending.remove(key);
+        // One without a marker, or with a newer one's, is of no use any more (forgetAvatars).
+        if (m_avatarPending.value(key, -1) != started)
+            return;
+        m_avatarPending.remove(key);
         const qint64 done = QDateTime::currentMSecsSinceEpoch();
 
         // A failed refresh never blanks a picture we already hold; it is asked for

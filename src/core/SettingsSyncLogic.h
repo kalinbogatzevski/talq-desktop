@@ -9,7 +9,7 @@
 //
 // WHAT IS SYNCED. Ten settings ("The keys"): theme, chat_background, list_sort, list_filter,
 // message_sound, ringtone, count_muted, (since #225) call_background, the call background in
-// calls, (since 1.11.1) chat_list and topic_view, and (since 1.14.0) the added sticker sets, one key each. One hidden file in the user's OWN Nextcloud Files,
+// calls, (since 1.11.1) chat_list and topic_view, (since 1.15.0) account_view, and (since 1.14.0) the added sticker sets, one key each. One hidden file in the user's OWN Nextcloud Files,
 // /.talq-settings.json, next to the folders file and independent of it.
 //
 // THE MODEL. Each key is a scalar with its value, the wall-clock time of the change ("t", ms since
@@ -137,6 +137,7 @@ using LocalMap = QMap<QString, SettingValue>;     // key -> native wire value; a
 inline const QStringList &knownKeys()
 {
     static const QStringList keys{
+        QStringLiteral("account_view"),
         QStringLiteral("call_background"), QStringLiteral("chat_background"), QStringLiteral("chat_list"),
         QStringLiteral("count_muted"),     QStringLiteral("list_filter"),     QStringLiteral("list_sort"),
         QStringLiteral("message_sound"),   QStringLiteral("ringtone"),        QStringLiteral("theme"),
@@ -203,6 +204,9 @@ inline QStringList vocabulary(const QString &key)
     // keeps the value for the others, as with any value it cannot show.
     if (key == QLatin1String("chat_list"))
         return {QStringLiteral("full"), QStringLiteral("topics"), QStringLiteral("icons")};
+    // Where the signed-in accounts are, with two or more of them (core/Accounts.h).
+    if (key == QLatin1String("account_view"))
+        return {QStringLiteral("column"), QStringLiteral("menu")};
     if (key == QLatin1String("topic_view"))
         return {QStringLiteral("bar"), QStringLiteral("column"), QStringLiteral("list")};
     if (key == QLatin1String("list_sort"))

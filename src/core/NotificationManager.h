@@ -112,6 +112,9 @@ public:
     // Disturb must not swallow it -- a share that silently failed is worse than
     // a toast -- but it never makes a sound in DND. Use sparingly: anything
     // that came from another person or from the server belongs in notify().
+    // Something from an account that is not on screen. It has its own Do Not Disturb, which the caller has asked;
+    // the one of the account on screen says nothing about it.
+    void notifyOtherAccount(const QString &title, const QString &message, const QString &token, const QString &soundId = QString());
     void notifyFeedback(const QString &title, const QString &message, bool alwaysSound = false, const QString &token = QString());
     Q_INVOKABLE void clearNotifications();
     Q_INVOKABLE void updateUnreadCount(int count);

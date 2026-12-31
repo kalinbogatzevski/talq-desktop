@@ -17,15 +17,16 @@
 
 namespace {
 
+// `account`: "" for the first account, "<slot>/" for another (core/Accounts.h): two of them can be in the same chat.
 // What is saved for room `token` (see loadTopicSeen and loadHiddenTopics): per topic the newest
 // message seen in it here ("threadId:seenId" pairs, 0 being General), and the topics hidden here.
-QHash<int, int> savedTopicSeen(const QString &token)
+QHash<int, int> savedTopicSeen(const QString &account, const QString &token)
 {
     QHash<int, int> out;
     if (token.isEmpty()) return out;
     QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
     const QStringList pairs =
-        s.value(QStringLiteral("Topics/seen/") + token).toStringList();
+        s.value(QStringLiteral("Topics/seen/") + account + token).toStringList();
     for (const QString &pair : pairs) {
         const int colon = pair.indexOf(QLatin1Char(':'));
         if (colon <= 0) continue;
@@ -39,22 +40,22 @@ QHash<int, int> savedTopicSeen(const QString &token)
     return out;
 }
 
-void writeTopicSeen(const QString &token, const QHash<int, int> &seen)
+void writeTopicSeen(const QString &account, const QString &token, const QHash<int, int> &seen)
 {
     QStringList pairs;
     for (auto it = seen.cbegin(); it != seen.cend(); ++it)
         pairs << QStringLiteral("%1:%2").arg(it.key()).arg(it.value());
     QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
-    s.setValue(QStringLiteral("Topics/seen/") + token, pairs);
+    s.setValue(QStringLiteral("Topics/seen/") + account + token, pairs);
 }
 
-QSet<int> savedHiddenTopics(const QString &token)
+QSet<int> savedHiddenTopics(const QString &account, const QString &token)
 {
     QSet<int> out;
     if (token.isEmpty()) return out;
     QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
     const QStringList ids =
-        s.value(QStringLiteral("Topics/hidden/") + token).toStringList();
+        s.value(QStringLiteral("Topics/hidden/") + account + token).toStringList();
     for (const QString &id : ids) {
         bool ok = false;
         const int v = id.toInt(&ok);
@@ -295,7 +296,7 @@ void ThreadListModel::markAllSeen(const QString &token, int upTo)
     // this it stayed after the server's own number went to 0. A room this model does not hold is
     // changed in what was saved for it; its topics never seen here count from the room marker.
     const bool held = token == m_token;
-    QHash<int, int> seen = held ? m_topicSeen : savedTopicSeen(token);
+    QHash<int, int> seen = held ? m_topicSeen : savedTopicSeen(m_account, token);
     if (held) {
         for (const ThreadInfo &t : m_threads)
             if (t.threadId > 0 && !seen.contains(t.threadId))
@@ -311,7 +312,7 @@ void ThreadListModel::markAllSeen(const QString &token, int upTo)
     m_unreadCaps.remove(token);
     if (!held) {
         if (raised) {
-            writeTopicSeen(token, seen);
+            writeTopicSeen(m_account, token, seen);
             emit seenSaved(token);
         }
         return;
@@ -365,8 +366,8 @@ talq::SeenFloors ThreadListModel::seenFloors(const QString &token, talq::MutedBu
     if (token.isEmpty()) return seen;
     // The room this model holds from memory; any other from what was saved for it.
     const bool held = token == m_token;
-    const QHash<int, int> topicSeen = held ? m_topicSeen : savedTopicSeen(token);
-    const QSet<int> hidden = held ? m_hiddenTopics : savedHiddenTopics(token);
+    const QHash<int, int> topicSeen = held ? m_topicSeen : savedTopicSeen(m_account, token);
+    const QSet<int> hidden = held ? m_hiddenTopics : savedHiddenTopics(m_account, token);
     const QSet<int> silenced = talq::topiclevels::silencedIds(
         held ? m_topicLevels : talq::topiclevels::loadLevels(levelsKeyFor(token)));
     for (auto it = topicSeen.cbegin(); it != topicSeen.cend(); ++it)
@@ -456,7 +457,7 @@ bool ThreadListModel::mergeServerSeen(const QString &token, const talq::SeenFloo
 {
     if (token.isEmpty() || server.empty()) return false;
     const bool held = token == m_token;
-    const QHash<int, int> before = held ? m_topicSeen : savedTopicSeen(token);
+    const QHash<int, int> before = held ? m_topicSeen : savedTopicSeen(m_account, token);
     talq::SeenFloors local;
     for (auto it = before.cbegin(); it != before.cend(); ++it)
         local[it.key()] = it.value();
@@ -466,7 +467,7 @@ bool ThreadListModel::mergeServerSeen(const QString &token, const talq::SeenFloo
     for (const auto &[bucket, id] : local)
         merged.insert(bucket, id);
     if (!held) {
-        writeTopicSeen(token, merged);
+        writeTopicSeen(m_account, token, merged);
         emit seenSaved(token);
         return true;
     }
@@ -684,13 +685,13 @@ void ThreadListModel::unhideAllTopics()
 
 void ThreadListModel::loadHiddenTopics()
 {
-    m_hiddenTopics = savedHiddenTopics(m_token);
+    m_hiddenTopics = savedHiddenTopics(m_account, m_token);
 }
 
 void ThreadListModel::loadTopicSeen()
 {
     m_topicSeenDirty = false;
-    m_topicSeen = savedTopicSeen(m_token);
+    m_topicSeen = savedTopicSeen(m_account, m_token);
 }
 
 void ThreadListModel::saveTopicSeen()
@@ -701,7 +702,7 @@ void ThreadListModel::saveTopicSeen()
     for (auto it = m_topicSeen.cbegin(); it != m_topicSeen.cend(); ++it)
         pairs << QStringLiteral("%1:%2").arg(it.key()).arg(it.value());
     QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
-    s.setValue(QStringLiteral("Topics/seen/") + m_token, pairs);
+    s.setValue(QStringLiteral("Topics/seen/") + m_account + m_token, pairs);
     emit seenSaved(m_token);
 }
 
@@ -745,7 +746,7 @@ void ThreadListModel::saveHiddenTopics()
     for (int id : m_hiddenTopics)
         ids << QString::number(id);
     QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
-    s.setValue(QStringLiteral("Topics/hidden/") + m_token, ids);
+    s.setValue(QStringLiteral("Topics/hidden/") + m_account + m_token, ids);
 }
 
 // Ask the server for its own list of recently-active threads, then scan.

@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "core/Accounts.h"
 #include "core/TopicView.h"
 #include "core/Organisation.h"
 
@@ -1647,6 +1648,15 @@ void SettingsDialog::buildAppearance()
     });
     look->add(tr("Topics of a chat"), tr("For one chat: the \u22EF above its topics, or a right click on \u201CMain chat\u201D under it. In a narrow window a column becomes the bar."), m_topicViewCombo, tr("threads"));
 
+    m_accountViewCombo = new Combo;
+    m_accountViewCombo->addItem(tr("A column on the left"), talq::accounts::id(talq::accounts::View::Column));
+    m_accountViewCombo->addItem(tr("A menu on your picture"), talq::accounts::id(talq::accounts::View::Menu));
+    connect(m_accountViewCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        m_settings.setValue(talq::accounts::viewKey(), m_accountViewCombo->currentData().toString());
+        emit accountViewChanged();
+    });
+    m_accountViewRow = look->add(tr("Accounts"), tr("Where you change from one account to another. In a narrow window the column becomes the menu."), m_accountViewCombo, tr("servers switch multi"));
+
     m_linkPreviews = new Switch;
     connect(m_linkPreviews, &QCheckBox::toggled, this, [this](bool checked) {
         m_settings.beginGroup("General");
@@ -2294,6 +2304,14 @@ void SettingsDialog::loadGeneralSettings()
         m_themeCombo->setCurrentIndex(idx < 0 ? 2 : idx);
         m_themeCombo->blockSignals(false);
         if (m_themeCards) m_themeCards->update();
+    }
+
+    if (m_accountViewCombo) {
+        const QSignalBlocker quiet(m_accountViewCombo);
+        m_accountViewCombo->setCurrentIndex(qMax(0, m_accountViewCombo->findData(
+            talq::accounts::id(talq::accounts::view(m_settings)))));
+        const QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+        m_accountViewRow->setAvailable(talq::accounts::list(accounts).size() > 1);
     }
 
     if (m_chatListCombo && m_topicViewCombo) {

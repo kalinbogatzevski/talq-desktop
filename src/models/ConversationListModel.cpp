@@ -448,6 +448,43 @@ void ConversationListModel::stopAutoRefresh()
     m_statusPollTimer.stop();
 }
 
+void ConversationListModel::forgetAccount()
+{
+    stopAutoRefresh();
+    m_loadWatchdog.stop();
+    m_pendingRefresh = false;
+    if (m_loading) {
+        m_loading = false;
+        emit loadingChanged();
+    }
+    beginResetModel();
+    m_conversations.clear();
+    endResetModel();
+    m_callState.clear();
+    m_callStateSeeded = false;
+    m_userStatuses.clear();
+    m_readAnsweredAt.clear();
+    m_hiddenTokens.clear();
+    m_totalUnread = 0;
+    emit totalUnreadChanged();
+    emit countChanged();
+}
+
+void ConversationListModel::takeAccount(const ConversationListModel *from)
+{
+    forgetAccount();
+    if (!from || !from->m_callStateSeeded) return;
+    beginResetModel();
+    m_conversations = from->m_conversations;
+    endResetModel();
+    m_callState = from->m_callState;
+    m_callStateSeeded = true;
+    m_userStatuses = from->m_userStatuses;
+    m_hiddenTokens = from->m_hiddenTokens;
+    recountUnread();
+    emit countChanged();
+}
+
 QString ConversationListModel::tokenAt(int index) const
 {
     if (index >= 0 && index < m_conversations.size())
@@ -1269,6 +1306,13 @@ void ConversationListModel::setImportant(int idx, bool important)
             m_conversations[i].important = important;
             emit dataChanged(index(i), index(i), {ImportantRole});
         });
+}
+
+bool ConversationListModel::callRingsForToken(const QString &token) const
+{
+    const int i = indexOfToken(token);
+    if (i < 0 || m_conversations[i].type == Conversation::OneToOne) return true;
+    return m_conversations[i].notificationCalls && m_conversations[i].notificationLevel != 3;
 }
 
 bool ConversationListModel::notificationCallsAt(int idx) const

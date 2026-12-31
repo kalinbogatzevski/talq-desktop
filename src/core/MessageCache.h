@@ -27,6 +27,10 @@ public:
     explicit MessageCache(QObject *parent = nullptr);
     ~MessageCache() override;
 
+    // Whose messages these are (core/Accounts.h): two accounts on one server can be in the same chat, each with its
+    // own reactions and read marks. The first account's (empty slot) are where they always were.
+    void setAccount(const QString &slot);
+    void forgetAccount(const QString &slot);
     void loadMessages(const QString &token, int limit = 200);
     void saveMessages(const QString &token, const QVector<Message> &messages);
     void saveThreadIndex(const QString &token, const QVector<QJsonObject> &threads);
@@ -48,6 +52,7 @@ public slots:
     void clearAll();
 
 private:
+    QString m_scope;
     QThread m_workerThread;
     MessageCacheWorker *m_worker;
 };
@@ -69,6 +74,7 @@ public:
     Q_INVOKABLE void doDeleteMessage(const QString &token, int messageId);
     Q_INVOKABLE void doClearConversation(const QString &token);
     Q_INVOKABLE void doClearAll();
+    void doForgetAccount(const QString &slot);
     Q_INVOKABLE void doInit();
     Q_INVOKABLE void doSaveThreadIndex(const QString &token, const QVector<QJsonObject> &threads);
     Q_INVOKABLE QVector<QJsonObject> doLoadThreadIndex(const QString &token);

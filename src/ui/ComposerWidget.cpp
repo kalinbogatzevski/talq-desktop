@@ -1673,7 +1673,7 @@ void ComposerWidget::requestMentionAvatar(const QString &userId)
     QNetworkReply *reply = api->getAbsoluteUrl(path);
     connect(reply, &QNetworkReply::finished, this, [this, reply, userId]() {
         reply->deleteLater();
-        m_mentionAvatarPending.remove(userId);
+        if (!m_mentionAvatarPending.remove(userId)) return;    // asked for on another account (forgetAccount)
         if (reply->error() != QNetworkReply::NoError) {
             m_mentionAvatarCache[userId] = QImage();
             return;

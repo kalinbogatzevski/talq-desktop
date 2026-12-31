@@ -193,14 +193,22 @@ void DebugLogSender::accountChanged()
 
 void DebugLogSender::pushHideRule()
 {
+    m_conversations->setDebugRoomRule(hideRuleFor(m_auth->serverUrl(), m_auth->userId()));
+}
+
+talq::debuglog::HideRule DebugLogSender::hideRuleFor(const QString &server, const QString &userId)
+{
     talq::debuglog::HideRule rule;
-    const talq::org::BrandPayload *p = payload();
-    if (p && orgAccount() && !m_auth->userId().isEmpty() && !isReceiver()) {
+    const Organisation *org = Organisation::instance();
+    const talq::org::BrandPayload *p = org ? org->payload() : nullptr;
+    if (p && !p->logTo.isEmpty() && talq::org::sameServer(p->server, server) && !userId.isEmpty()
+        && !p->logTo.contains(userId)) {
         rule.active = true;
         rule.prefix = talq::debuglog::roomPrefix(p->logRoom);
-        rule.storedToken = storedToken();
+        const QString key = talq::debuglog::roomTokenKey(talq::accountScopeKey(server, userId));
+        rule.storedToken = key.isEmpty() ? QString() : QSettings().value(key).toString();
     }
-    m_conversations->setDebugRoomRule(rule);
+    return rule;
 }
 
 QString DebugLogSender::tokenKey() const

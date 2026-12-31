@@ -172,6 +172,8 @@ public:
     // Called when the window regains focus so an avatar changed elsewhere
     // shows up without a restart.
     void invalidateAvatars() { m_avatarFetchedMs.clear(); update(); }
+    // Another account: user names, file and message numbers are its server's own, so nothing kept by them stays.
+    void forgetAccount();
     int previewCacheCount() const { return m_previewCache.size(); }
     qint64 previewCacheBytes() const;
     int layoutCacheCount() const { return m_layoutCache.size(); }
@@ -677,6 +679,7 @@ private:
     // cache: a topic switch or the model's trim of old rows keeps the chat open.
     QHash<int, qreal> m_albumAspect;
     QSet<int> m_previewPending;            // in-flight preview requests
+    int m_accountGen = 0;                  // forgetAccount(): answers asked for before it are dropped
     // An album's tiles, each preview scaled and CROPPED to its tile once
     // (paintAlbumTile), by file id: only what is painted. Redone when the preview
     // or the tile size changes; cleared on a chat switch. Past 64 the tile drawn

@@ -163,47 +163,65 @@ QVector<QPair<QString, QString>> CallManager::ringtones()
     };
 }
 
+void CallManager::ringForOtherAccount(bool on)
+{
+    if (m_state != Idle) return;   // the sound is this call's
+    if (on) playIncomingRing(/*quiet*/false);
+    else    stopRingtone();
+}
+
+void CallManager::playIncomingRing(bool quiet)
+{
+#ifdef Q_OS_WIN
+    static QByteArray incoming = generateIncomingRingtone();
+    // Incoming ring is user-selectable (Calls/incomingRingtone). A
+    // bundled CC0 ring loads from :/sounds/ring_<id>.wav; "default"
+    // uses the synthesized tone; "none" stays silent. The outgoing
+    // (calling…) tone is not customizable.
+    QSettings s("TalQ", "TalQ");
+    s.beginGroup("Calls");
+    const QString id = s.value("incomingRingtone", "classic").toString();
+    s.endGroup();
+    if (id == "none") return;
+    // Silent (the call window still pops up) while another app has the mic --
+    // a ring during another app's call would go straight to the headset. Away
+    // alone does NOT silence it: auto-away from inactivity is exactly when a
+    // ring must be heard. MicInUsePolicy.h. Do Not Disturb never gets here:
+    // ringIncomingCall refuses the call before it enters Incoming. This
+    // check is the safety net for any other route into the Incoming state.
+    if (quiet) {
+        qInfo() << "CallManager: incoming ring silent -- status is Do Not Disturb";
+        return;
+    }
+    QString micUser;
+    if (talq::anotherAppUsingMic(&micUser)) {
+        qInfo() << "CallManager: incoming ring silent -- mic in use by" << micUser;
+        return;
+    }
+    if (id != "default") {
+        QFile f(QStringLiteral(":/sounds/ring_%1.wav").arg(id));
+        if (f.open(QIODevice::ReadOnly)) {
+            // Keep the buffer alive: SND_ASYNC reads from it after we return.
+            PlaySoundA(nullptr, nullptr, 0);
+            m_ringtoneData = f.readAll();
+            PlaySoundA(m_ringtoneData.constData(), nullptr,
+                       SND_MEMORY | SND_ASYNC | SND_LOOP);
+            return;
+        }
+        // fall through to the synthesized ring if the file is missing
+    }
+    PlaySoundA(incoming.constData(), nullptr, SND_MEMORY | SND_ASYNC | SND_LOOP);
+#else
+    Q_UNUSED(quiet)
+#endif
+}
+
 void CallManager::startRingtone() {
 #ifdef Q_OS_WIN
     static QByteArray outgoing = generateOutgoingTone();
     static QByteArray incoming = generateIncomingRingtone();
     if (m_state == Incoming) {
-        // Incoming ring is user-selectable (Calls/incomingRingtone). A
-        // bundled CC0 ring loads from :/sounds/ring_<id>.wav; "default"
-        // uses the synthesized tone; "none" stays silent. The outgoing
-        // (calling…) tone is not customizable.
-        QSettings s("TalQ", "TalQ");
-        s.beginGroup("Calls");
-        const QString id = s.value("incomingRingtone", "classic").toString();
-        s.endGroup();
-        if (id == "none") return;
-        // Silent (the call window still pops up) while another app has the mic --
-        // a ring during another app's call would go straight to the headset. Away
-        // alone does NOT silence it: auto-away from inactivity is exactly when a
-        // ring must be heard. MicInUsePolicy.h. Do Not Disturb never gets here:
-        // ringIncomingCall refuses the call before it enters Incoming. This
-        // check is the safety net for any other route into the Incoming state.
-        if (m_doNotDisturb) {
-            qInfo() << "CallManager: incoming ring silent -- status is Do Not Disturb";
-            return;
-        }
-        QString micUser;
-        if (talq::anotherAppUsingMic(&micUser)) {
-            qInfo() << "CallManager: incoming ring silent -- mic in use by" << micUser;
-            return;
-        }
-        if (id != "default") {
-            QFile f(QStringLiteral(":/sounds/ring_%1.wav").arg(id));
-            if (f.open(QIODevice::ReadOnly)) {
-                // Keep the buffer alive: SND_ASYNC reads from it after we return.
-                m_ringtoneData = f.readAll();
-                PlaySoundA(m_ringtoneData.constData(), nullptr,
-                           SND_MEMORY | SND_ASYNC | SND_LOOP);
-                return;
-            }
-            // fall through to the synthesized ring if the file is missing
-        }
-        PlaySoundA(incoming.constData(), nullptr, SND_MEMORY | SND_ASYNC | SND_LOOP);
+        playIncomingRing(m_doNotDisturb);
         return;
     }
     // Outgoing (calling…) tone is user-selectable too (Calls/outgoingRingtone) —
@@ -2366,7 +2384,7 @@ void CallManager::setState(CallState newState)
     emit stateChanged();
 }
 
-void CallManager::startCall(const QString &token, bool withVideo, bool startMuted)
+void CallManager::startCall(const QString &token, bool withVideo, bool startMuted, bool answering)
 {
     if (m_state != Idle) return;
     TLOG_CALL("startCall token=" << token << "withVideo=" << withVideo
@@ -2374,7 +2392,7 @@ void CallManager::startCall(const QString &token, bool withVideo, bool startMute
               << "sigSession=" << m_signaling->sessionId().left(20));
     m_callToken = token;
     m_callJoinAttempts = 0;
-    resetCallJoinState(/*outgoing*/true);
+    resetCallJoinState(/*outgoing*/!answering);
     m_lastRingoutToken.clear();   // #bug4 -- a manual (re)dial supersedes any pending late-answer window
     m_peerGraceActive = false; m_peerGraceTimer.stop();   // #bug3 -- fresh call, no stale grace
     m_withVideo = withVideo;
@@ -2399,7 +2417,7 @@ void CallManager::startCall(const QString &token, bool withVideo, bool startMute
     // join". A room that is not in the conversation list yet is one this app
     // has just created (a new group, a voice room); every one-to-one call
     // starts from a listed room.
-    setState(isOneToOneCall() ? Outgoing : Connecting);
+    setState(isOneToOneCall() && !answering ? Outgoing : Connecting);
     setStatusDetail("Joining room");
     m_ringTimeout.start();   // one-to-one: the ring-out; group: a join watchdog (see its handler)
 

@@ -177,6 +177,10 @@ public:
     explicit AnimatedSplash(const QPixmap &canvas)
         : QSplashScreen(canvas)
     {
+        // The status line at the foot: small, it stands over the picture.
+        QFont small = font();
+        small.setPixelSize(10);
+        setFont(small);
         bool animate = true;
 #ifdef Q_OS_WIN
         BOOL on = TRUE;
@@ -211,11 +215,13 @@ protected:
     {
         p->save();
         p->setRenderHint(QPainter::Antialiasing);
+        const qreal t = m_tick && m_tick->isActive() ? m_clock.elapsed() / 1000.0 : 0.0;
+        // A release line may have two figures of its own there instead of the waveform.
+        const bool pair = talq::drawSplashPair(*p, t);
         p->setPen(Qt::NoPen);
-        const qreal t = m_clock.elapsed() / 1000.0;
         const qreal total = kBars * kBarW + (kBars - 1) * kGap;
-        const qreal x0 = (380.0 - total) / 2.0, cy = m_wave.center().y();
-        for (int i = 0; i < kBars; ++i) {
+        const qreal x0 = (380.0 - total) / 2.0, cy = 250.0;
+        for (int i = 0; !pair && i < kBars; ++i) {
             // A slow wave travelling left to right (one pass in about 1.4 s),
             // highest in the middle so the row keeps the shape of a voice.
             const qreal phase = t * 4.5 - i * 0.7;
@@ -228,6 +234,16 @@ protected:
             p->drawRoundedRect(QRectF(x0 + i * (kBarW + kGap), cy - h / 2.0, kBarW, h),
                                kBarW / 2.0, kBarW / 2.0);
         }
+        // The status line stands on whatever the picture has at its foot, snow too: a dark
+        // pill behind it keeps it readable.
+        if (!message().isEmpty()) {
+            const QFontMetricsF fm(font());
+            const QRectF pill(0, 0, fm.horizontalAdvance(message()) + 18.0, fm.height() + 4.0);
+            p->setBrush(QColor(0x08, 0x16, 0x38, 170));
+            p->drawRoundedRect(pill.translated((width() - pill.width()) / 2.0,
+                                               height() - 5.0 - fm.height() - 2.0),
+                               pill.height() / 2.0, pill.height() / 2.0);
+        }
         p->restore();
         QSplashScreen::drawContents(p);   // the status line ("Starting TalQ…")
     }
@@ -235,13 +251,16 @@ protected:
 private:
     QElapsedTimer m_clock;
     QTimer *m_tick = nullptr;
-    // The row's box: where "Connecting..." used to be, under the version.
-    const QRectF m_wave{0, 240, 380, 20};
+    // The moving part's box, under the version: the waveform, or the two figures.
+    const QRectF m_wave{0, 218, 380, 42};
 };
 } // namespace
 
+#include "core/Accounts.h"
 #include "core/ApiClient.h"
 #include "core/AuthManager.h"
+#include "core/BackgroundAccounts.h"
+#include "core/DebugLogSender.h"
 #include "core/MessageCache.h"
 #include "core/NotificationManager.h"
 #include "core/ToastGatePolicy.h"
@@ -876,7 +895,7 @@ int main(int argc, char *argv[])
             if (!said && splashKeep && took.elapsed() > 1500) {
                 said = true;
                 splashKeep->showMessage(QStringLiteral("Getting sound and video ready…"),
-                                        Qt::AlignBottom | Qt::AlignHCenter, QColor("#8a8680"));
+                                        Qt::AlignBottom | Qt::AlignHCenter, QColor("#f2efe9"));
             }
             app.processEvents(QEventLoop::AllEvents, 20);
             QThread::msleep(10);
@@ -1002,6 +1021,25 @@ int main(int argc, char *argv[])
     MessageCache cache;
     MessageListModel messages(&api, &cache);
     ThreadListModel threads(&api);
+    // Another account on screen (core/Accounts.h): its unsent messages have a file of their own, and nothing
+    // of the last account's chat list is compared with the next one's.
+    const auto applyAccount = [&auth, &messages, &threads, &cache]() {
+        messages.setOutboxDir(auth.slot().isEmpty() ? QString() : talq::accounts::dataDir(auth.slot()));
+        threads.setAccount(auth.slot());
+        cache.setAccount(auth.slot());
+    };
+    QObject::connect(&auth, &AuthManager::accountRemoved, &cache, [&cache](const QString &slot) {
+        cache.forgetAccount(slot);
+        if (slot.isEmpty()) return;      // the first one's are kept, as they always were
+        QSettings s(QStringLiteral("TalQ"), QStringLiteral("TalQ"));
+        s.remove(QStringLiteral("Topics/seen/") + slot);
+        s.remove(QStringLiteral("Topics/hidden/") + slot);
+    });
+    applyAccount();
+    QObject::connect(&auth, &AuthManager::accountChanged, &messages, applyAccount);
+    QObject::connect(&auth, &AuthManager::loggedInChanged, &conversations, [&auth, &conversations]() {
+        if (!auth.isLoggedIn()) conversations.forgetAccount();
+    });
     threads.setCache(&cache);
     threads.setConversations(&conversations);  // pull the room read marker for per-topic unread counts
     messages.setThreadListModel(&threads);     // seen points per topic cap the room's read marker
@@ -1098,7 +1136,7 @@ int main(int argc, char *argv[])
     if (splashKeep) {
         splashKeep->showMessage(
             QStringLiteral("Detecting camera and microphone…"),
-            Qt::AlignBottom | Qt::AlignHCenter, QColor("#8a8680"));
+            Qt::AlignBottom | Qt::AlignHCenter, QColor("#f2efe9"));
         app.processEvents();
         std::atomic<bool> warmDone{false};
         QThread *warm = QThread::create([&deviceManager, &warmDone]() {
@@ -1124,7 +1162,7 @@ int main(int argc, char *argv[])
         delete warm;
         splashKeep->showMessage(
             QStringLiteral("Starting TalQ…"),
-            Qt::AlignBottom | Qt::AlignHCenter, QColor("#8a8680"));
+            Qt::AlignBottom | Qt::AlignHCenter, QColor("#f2efe9"));
         app.processEvents();
     }
 
@@ -1220,6 +1258,11 @@ int main(int argc, char *argv[])
             pendingAddCallerToken.clear();
             return;
         }
+        // "slot|token": a chat of an account that is not on screen.
+        if (const qsizetype bar = token.indexOf(QLatin1Char('|')); bar >= 0) {
+            window.changeAccount(token.left(bar), token.mid(bar + 1));
+            return;
+        }
         window.openConversation(token);
     });
 
@@ -1272,19 +1315,26 @@ int main(int argc, char *argv[])
     constexpr int kMaxTopicLookups = 8;
     // `chatType` (Conversation::Type) picks the popup's sound with the batch's kind (#187,
     // core/ChatSoundLogic.h): Direct when any message the gate lets through is Direct.
-    auto raiseChatToast = [&api, &notifications, &messages, &window](const QVector<ToastItem> &items,
-                                                                    bool alwaysSound, const QString &token,
-                                                                    int roomLevel, int chatType) {
+    // `from`: whose chat it is. An account that is not on screen (core/BackgroundAccounts.h) is named in the
+    // popup, and the click finds it again by the slot in the popup's token.
+    struct ToastSource {
+        ApiClient *api;
+        QString slot;
+        QString account;     // empty: the account on screen
+    };
+    auto raiseToastOf = [&notifications, &messages, &window](const ToastSource &from, const QVector<ToastItem> &items,
+                                                             bool alwaysSound, const QString &token,
+                                                             int roomLevel, int chatType) {
         // The open chat while the window has focus: NotificationManager::deliver drops
         // that popup AND its sound whatever is decided here, so do not spend a topic
         // lookup (and a round trip) on it. Same rule as deliver(); keep them together.
         if (!alwaysSound && window.isActiveWindow())
             return;
-        auto finish = [&notifications, &messages, items, alwaysSound, token, roomLevel, chatType](const QHash<int, int> &threadLevels) {
+        auto finish = [&notifications, &messages, from, items, alwaysSound, token, roomLevel, chatType](const QHash<int, int> &threadLevels) {
             // The topic lookups take a moment. A popup for ANOTHER chat (alwaysSound)
             // must not appear for one the user has opened meanwhile: with the window
             // focused on it, alwaysSound would still sound and show it.
-            if (alwaysSound && token == messages.conversationToken())
+            if (alwaysSound && from.account.isEmpty() && token == messages.conversationToken())
                 return;
             QVector<talq::toastgate::Candidate> candidates;
             candidates.reserve(items.size());
@@ -1310,8 +1360,13 @@ int main(int argc, char *argv[])
             // The popup text is the newest message that passes; its SOUND is the whole batch's: a
             // mention of you that is not the newest still plays the Direct sound.
             const bool direct = talq::chatsound::batchIsDirect(chatType, roomLevel, candidates, threadLevels);
-            notifications.notify(shown.title, text, alwaysSound, token,
-                                 notifications.soundForChat(token, chatType, direct));
+            if (from.account.isEmpty())
+                notifications.notify(shown.title, text, alwaysSound, token,
+                                     notifications.soundForChat(token, chatType, direct));
+            else
+                notifications.notifyOtherAccount(shown.title + QStringLiteral("  \u00B7  ") + from.account, text,
+                                                 from.slot + QLatin1Char('|') + token,
+                                                 notifications.soundForChat(QString(), chatType, direct));
         };
 
         QVector<int> topics;     // distinct, newest first
@@ -1332,7 +1387,7 @@ int main(int argc, char *argv[])
         auto levels = std::make_shared<QHash<int, int>>();
         auto pending = std::make_shared<int>(topics.size());
         for (int threadId : topics) {
-            api.fetchThread(token, threadId, [finish, levels, pending, threadId](bool ok, const QJsonObject &data, int) {
+            from.api->fetchThread(token, threadId, [finish, levels, pending, threadId](bool ok, const QJsonObject &data, int) {
                 if (ok)
                     levels->insert(threadId, data.value(QStringLiteral("attendee")).toObject()
                                                  .value(QStringLiteral("notificationLevel")).toInt(0));
@@ -1340,6 +1395,11 @@ int main(int argc, char *argv[])
                     finish(*levels);
             });
         }
+    };
+
+    auto raiseChatToast = [&api, raiseToastOf](const QVector<ToastItem> &items, bool alwaysSound, const QString &token,
+                                               int roomLevel, int chatType) {
+        raiseToastOf({&api, {}, {}}, items, alwaysSound, token, roomLevel, chatType);
     };
 
     // Notify on new polled messages in active conversation
@@ -1414,11 +1474,10 @@ int main(int argc, char *argv[])
     auto catchUpSeen = std::make_shared<QHash<QString, int>>();
 
     // Notify on new messages in OTHER conversations
-    QObject::connect(&conversations, &ConversationListModel::newUnreadMessage,
-                     &notifications, [&messages, &auth, &api, raiseChatToast, catchUpSeen](const NewUnreadInfo &info) {
+    auto announceUnread = [&messages, raiseToastOf, catchUpSeen](const ToastSource &from, const QString &me,
+                                                                 const NewUnreadInfo &info) {
         const QString token = info.token;
-        if (token == messages.conversationToken()) return;
-        const QString me = auth.userId();
+        if (from.account.isEmpty() && token == messages.conversationToken()) return;
         // `info.lastMessage` is the server's own lastMessage.message for a room that is
         // not open (ConversationListModel::refresh <- Conversation::fromJson),
         // so it is what the sender TYPED: not HTML, not escaped. Stripping tags
@@ -1463,7 +1522,7 @@ int main(int argc, char *argv[])
                                               cheap.gate.mentionsMe,
                                               info.unreadMention && !info.newUnreadMention,
                                               newUnread, info.threadId)) {
-            raiseChatToast(QVector<ToastItem>{cheap}, true, token, info.notificationLevel, info.type);
+            raiseToastOf(from, QVector<ToastItem>{cheap}, true, token, info.notificationLevel, info.type);
             return;
         }
 
@@ -1486,10 +1545,13 @@ int main(int argc, char *argv[])
                     << kCatchUpMax;
         // Room for the system rows, reactions and our own messages that sit between them.
         const int limit = qBound(20, wanted * 2 + 10, 100);
-        const int floor = qMax(info.previousLastMessageId, catchUpSeen->value(info.token, 0));
-        api.fetchLatestMessages(token, limit,
-            [raiseChatToast, catchUpSeen, cheap, info, me, token, shortText, wanted, limit, floor]
+        const QString seenKey = from.slot + QLatin1Char('|') + token;    // two accounts can be in the same chat
+        const int floor = qMax(info.previousLastMessageId, catchUpSeen->value(seenKey, 0));
+        from.api->fetchLatestMessages(token, limit,
+            [from, raiseToastOf, catchUpSeen, seenKey, cheap, info, me, token, shortText, wanted, limit, floor]
             (bool ok, const QJsonArray &page, int) {
+            if (!ok && from.api->property("talqClosing").toBool())
+                return;      // cut off because its account comes on screen, which shows the message itself
             QVector<ToastItem> items;
             bool useCheap = !ok;
             if (ok) {
@@ -1498,7 +1560,7 @@ int main(int argc, char *argv[])
                 const talq::toastgate::CatchUpResult r = talq::toastgate::catchUpMessages(
                     page, me, floor, info.lastMessageId, wanted, limit, info.lastReadMessage);
                 if (r.highestId > 0)
-                    catchUpSeen->insert(token, qMax(catchUpSeen->value(token, 0), r.highestId));
+                    catchUpSeen->insert(seenKey, qMax(catchUpSeen->value(seenKey, 0), r.highestId));
                 for (const talq::toastgate::CatchUpMessage &m : r.messages) {
                     ToastItem it;
                     it.title = info.name;
@@ -1520,9 +1582,31 @@ int main(int argc, char *argv[])
                 qInfo() << "NotificationManager: chat popup skipped -- nothing new worth a popup";
                 return;
             }
-            raiseChatToast(items, true, token, info.notificationLevel, info.type);
+            raiseToastOf(from, items, true, token, info.notificationLevel, info.type);
         });
+    };
+    QObject::connect(&conversations, &ConversationListModel::newUnreadMessage, &notifications,
+                     [&api, &auth, announceUnread](const NewUnreadInfo &info) {
+        announceUnread({&api, auth.slot(), {}}, auth.userId(), info);
     });
+
+    // The accounts that are not on screen: their messages are announced as well, their calls ring, and their
+    // unread numbers count.
+    BackgroundAccounts otherAccounts(&auth);
+    otherAccounts.setHideRule(&DebugLogSender::hideRuleFor);
+    otherAccounts.setCountMutedChats(notifications.countMutedChats());
+    window.setBackgroundAccounts(&otherAccounts);
+    QObject::connect(&otherAccounts, &BackgroundAccounts::newUnread, &notifications,
+                     [announceUnread](ApiClient *from, const QString &slot, const QString &account,
+                                      const QString &userId, const NewUnreadInfo &info) {
+        announceUnread({from, slot, account}, userId, info);
+    });
+    QObject::connect(&otherAccounts, &BackgroundAccounts::cameOnScreen, &conversations,
+                     &ConversationListModel::takeAccount);
+    const auto showUnread = [&conversations, &otherAccounts, &notifications]() {
+        notifications.updateUnreadCount(conversations.totalUnread() + otherAccounts.totalUnread());
+    };
+    QObject::connect(&otherAccounts, &BackgroundAccounts::changed, &notifications, showUnread);
 
     // Incoming call detection
     QObject::connect(&conversations, &ConversationListModel::incomingCallDetected,
@@ -1668,13 +1752,12 @@ int main(int argc, char *argv[])
     QObject::connect(&auth, &AuthManager::userInfoChanged, &conversations,
                      [&conversations, &auth]() { conversations.setSelfUserId(auth.userId()); });
     QObject::connect(&notifications, &NotificationManager::countMutedChatsChanged, &conversations,
-                     [&conversations, &notifications]() {
+                     [&conversations, &otherAccounts, &notifications]() {
         conversations.setCountMutedChats(notifications.countMutedChats());
+        otherAccounts.setCountMutedChats(notifications.countMutedChats());
     });
     QObject::connect(&conversations, &ConversationListModel::totalUnreadChanged,
-                     &notifications, [&conversations, &notifications]() {
-        notifications.updateUnreadCount(conversations.totalUnread());
-    });
+                     &notifications, showUnread);
 
     // bug 9 — a topic (thread) created by another member must appear LIVE in
     // the open room's TopicTabBar, not only after a manual room switch. The

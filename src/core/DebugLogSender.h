@@ -13,6 +13,8 @@
 // (else the send fails), and the file built off the GUI thread and sent through
 // MessageListModel::sendFileQuietly, the composer's own upload and share.
 
+#include "core/DebugLogLogic.h"
+
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -43,6 +45,9 @@ public:
     void send(const QString &note = QString());
     // The last send ended with the file in the room (the note can be cleared).
     bool lastSent() const { return m_lastSent; }
+
+    // Which room of this account is its own debug log, and so is not shown or announced.
+    static talq::debuglog::HideRule hideRuleFor(const QString &server, const QString &userId);
 
 signals:
     // available(), isSending() or statusText() may have changed.

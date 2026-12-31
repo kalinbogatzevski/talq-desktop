@@ -74,6 +74,8 @@ public:
     int conversationType() const { return m_conversationType; }
     Q_INVOKABLE void setConversationType(int type) { m_conversationType = type; }
     void setCache(MessageCache *cache);
+    // The account whose seen points and hidden topics are read and written (core/Accounts.h; "" is the first).
+    void setAccount(const QString &slot) { m_account = slot.isEmpty() ? QString() : slot + QLatin1Char('/'); }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void markTopicRead(int threadId);
@@ -221,6 +223,7 @@ private:
     QString m_token;
     bool m_loading = false;
     MessageCache *m_cache = nullptr;
+    QString m_account;
     int m_selectedThreadId = -1;
     int m_conversationType = 0;
     int m_roomLastReadId = 0;

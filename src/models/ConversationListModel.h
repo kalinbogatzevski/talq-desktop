@@ -96,6 +96,14 @@ public:
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void startAutoRefresh();
+    // Nobody is signed in any more, or another account comes: nothing of this one's list is compared with
+    // the next, which would announce every unread chat and ring for calls already running.
+    void forgetAccount();
+    // Another account comes on screen: its list as it was kept in the background (null: nobody kept one), so it
+    // shows at once and what has arrived since is told as new.
+    void takeAccount(const ConversationListModel *from);
+    // The list has been here once: an empty one means there are no chats.
+    bool loadedOnce() const { return m_callStateSeeded; }
     Q_INVOKABLE void stopAutoRefresh();
     // Force-refresh the user_status map outside the 60 s poll. MainWindow
     // calls this on window-activate so the sidebar dots update as soon as
@@ -196,6 +204,8 @@ public:
     bool isSensitiveForToken(const QString &token) const;
     // The user's notification level for this room (0 default .. 3 never); 0 if unknown.
     int notificationLevelForToken(const QString &token) const;
+    // Whether a call in this chat is told at all: a group's can be switched off, and one set to Never does not ring.
+    bool callRingsForToken(const QString &token) const;
     // Display name for a token, so a cross-conversation search hit can say
     // WHICH conversation it is in. Empty for an unknown token.
     Q_INVOKABLE QString displayNameForToken(const QString &token) const;

@@ -59,7 +59,7 @@ UserStatusManager::UserStatusManager(ApiClient *api, AuthManager *auth, QObject 
 {
     // Do Not Disturb as the last run knew it: used until the server answers, so a
     // relaunch (it took ~20 s here before the first answer) starts quiet.
-    m_lastKnownDnd = QSettings().value(kKnownDndKey, false).toBool();
+    m_lastKnownDnd = QSettings().value(own(kKnownDndKey), false).toBool();
     connect(this, &UserStatusManager::statusChanged, this, &UserStatusManager::persistKnownDnd);
 
     m_heartbeat.setInterval(60000);
@@ -94,6 +94,13 @@ UserStatusManager::UserStatusManager(ApiClient *api, AuthManager *auth, QObject 
     m_idlePoll.setInterval(30000);
     connect(&m_idlePoll, &QTimer::timeout, this, &UserStatusManager::onIdleTick);
 
+}
+
+// One per account (core/Accounts.h): what the last run knew of one is nothing about another.
+QString UserStatusManager::own(const QString &key) const
+{
+    const QString slot = m_auth ? m_auth->slot() : QString();
+    return slot.isEmpty() ? key : key + QLatin1Char('-') + slot;
 }
 
 QString UserStatusManager::statusKey(Status s)
@@ -196,7 +203,7 @@ void UserStatusManager::onLoggedOut()
     m_sinceOnlineSaid.invalidate();
     m_sinceMeetingCheck.invalidate();
     ++m_meetingCheck;
-    QSettings().remove(kKnownDndKey);
+    QSettings().remove(own(kKnownDndKey));
     m_status = Status::Offline;
     m_message.clear();
     m_icon.clear();
@@ -681,8 +688,8 @@ void UserStatusManager::persistKnownDnd()
         return;
     m_lastKnownDnd = dnd;
     QSettings s;
-    if (dnd) s.setValue(kKnownDndKey, true);
-    else     s.remove(kKnownDndKey);
+    if (dnd) s.setValue(own(kKnownDndKey), true);
+    else     s.remove(own(kKnownDndKey));
 }
 
 void UserStatusManager::persistAutoAway(bool on)
@@ -690,8 +697,8 @@ void UserStatusManager::persistAutoAway(bool on)
     if (on == m_autoAwayPersisted) return;
     m_autoAwayPersisted = on;
     QSettings s;
-    if (on) s.setValue(kAutoAwayKey, true);
-    else    s.remove(kAutoAwayKey);
+    if (on) s.setValue(own(kAutoAwayKey), true);
+    else    s.remove(own(kAutoAwayKey));
 }
 
 void UserStatusManager::revertStuckCall()
@@ -712,7 +719,7 @@ void UserStatusManager::revertStuckCall()
             // user-defined Away forever. Take it back as auto-Away so the
             // first activity restores Online. Only a plain Away with no
             // message qualifies — anything else was set by a person.
-            m_autoAwayPersisted = QSettings().value(kAutoAwayKey, false).toBool();
+            m_autoAwayPersisted = QSettings().value(own(kAutoAwayKey), false).toBool();
             if (m_autoAwayPersisted && m_status == Status::Away && m_messageId.isEmpty()
                 && m_message.isEmpty()) {
                 m_autoAwayActive = true;
@@ -814,8 +821,8 @@ void UserStatusManager::rollback()
         // the real status was still unknown. The write failed: put it back.
         m_lastKnownDnd = m_snapLastKnownDnd;
         QSettings s;
-        if (m_lastKnownDnd) s.setValue(kKnownDndKey, true);
-        else                s.remove(kKnownDndKey);
+        if (m_lastKnownDnd) s.setValue(own(kKnownDndKey), true);
+        else                s.remove(own(kKnownDndKey));
     }
     emit statusChanged();
 }

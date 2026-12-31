@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.15.0 "Surva" — BETA (2026-12-31)
+
+### Added
+* **Several accounts in one TalQ.** Sign in to up to five Nextcloud accounts, on the same server or on different ones. The
+  other accounts stay connected: their messages pop up with the account's name, their calls ring, and Answer or a click on
+  the popup opens the right account. "Add an account…" is under your picture. With one account nothing changes.
+* **Two ways to see them:** a column at the left edge with what is unread in each, or a menu on your picture. The choice is in
+  Settings > Appearance > Accounts, and in a right click on the column. A narrow window always uses the menu.
+* Unsent messages, drafts, status, folders and topics' read marks are kept for each account. The number in the taskbar and the
+  tray counts them all.
+* **A new opening picture**: New Year's morning, with children and survachki as tall as towers. The name of the release on the
+  Home page opens its story, and leads to the Surva festival in Pernik.
+
+### Changed
+* A chat list that is still on its way says "Loading…", not "No conversations yet".
+
+### Fixed
+* When your server could not be reached and you signed in to another address, the new server was sent the app password of the
+  old one. It no longer is.
+* A call started or answered in the first seconds after signing in could be thrown out by the server and had to connect again.
+* While a new call was ringing, the header showed the length of the last one.
+
+### Known in this beta
+* During a call you stay in its account. A missed call to an account that is not on screen is listed once you open that account.
+* ERP pairing, shift status and the sync of settings belong to the first account.
+* Two accounts on the same server have been tried least; tell us if something looks odd.
+
 ## v1.14.10 "Koleda" — STABLE (2026-12-30)
 
 ### Fixed

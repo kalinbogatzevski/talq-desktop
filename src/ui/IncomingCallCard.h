@@ -19,7 +19,9 @@ public:
     explicit IncomingCallCard(QWidget *parent = nullptr);
 
     // `caller`: who started a group call, when it is known and not the group's own name.
-    void ring(const QString &name, const QString &id, bool group, const QString &caller, bool video);
+    // `account`: which of the user's accounts is called, when it is not the one on screen.
+    void ring(const QString &name, const QString &id, bool group, const QString &caller, bool video,
+              const QString &account = QString());
     void setPicture(const QImage &picture);
     void setTheme(PainterTheme::Theme theme);
 

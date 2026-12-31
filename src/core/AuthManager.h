@@ -5,9 +5,12 @@
 #include <QPointer>
 #include <QSettings>
 #include <QTimer>
+#include <optional>
 #include "core/ApiClient.h"
 #include "core/EntryController.h"
 #include "core/ServerCapabilities.h"
+
+class Organisation;
 
 /**
  * Manages Nextcloud Login Flow v2 authentication — no embedded browser needed.
@@ -118,7 +121,30 @@ public:
     Q_INVOKABLE void tryRestore();
     Q_INVOKABLE void startLogin(const QString &serverUrl);
     Q_INVOKABLE void cancelLogin();
+    // Signs out the account on screen and forgets it here. With other accounts signed in
+    // (core/Accounts.h) the first of them follows, and the sign-in page is not shown.
     Q_INVOKABLE void logout();
+
+    // The account on screen (core/Accounts.h; empty: the first one).
+    QString slot() const { return m_slot; }
+    // Shows another signed-in account. The one left stays signed in, and what it had unsent stays its own;
+    // when the other does not answer, this one comes back (accountChangeFailed). False: not possible now.
+    bool changeAccount(const QString &slot);
+    // From the moment one account leaves until the next one is here (or nothing answered).
+    bool isChangingAccount() const { return m_changing; }
+    // While loggedInChanged() says "signed out" for an account that only left the screen.
+    bool keepsSession() const { return m_keepsSession; }
+    // For signing in to one more account beside the one on screen: what startLogin() brings goes into a slot
+    // of its own.
+    void prepareNewAccount();
+    void forgetNewAccount();
+    // The person was in TalQ already, in `slot`: that account gets this sign-in, in case its own no longer works.
+    void handSignInTo(const QString &slot);
+    // For an account that is not on screen (core/BackgroundAccounts.h): tryRestore() signs this one in, and when
+    // that fails says so with accountChangeFailed() and leaves everything as it is.
+    void useInBackground(const QString &slot);
+    // Forgets an account that is not on screen, with what it keeps here. Its server is not asked.
+    void removeAccount(const QString &slot);
 
 signals:
     void loggedInChanged();
@@ -129,6 +155,9 @@ signals:
     void restoringChanged();
     void statusChanged();
     void serverInfoChanged();
+    void accountRemoved(const QString &slot);                    // signed out or removed; "" is the first one
+    void accountChanged();                                       // slot(): before the account signs in
+    void accountChangeFailed(const QString &name, bool refused); // refused: it has to sign in again
 
 private:
     void initiateLoginFlow();
@@ -149,6 +178,12 @@ private:
     void setWaiting(bool v);
     void saveCredentials();
     void clearCredentials();
+    void endSession();
+    void useSlot(const QString &slot);
+    QString accountName() const;
+    QString slotForSignIn(const QString &server, const QString &loginName) const;
+    // The organisation, when this sign-in is on its server. An added account may be on any other one.
+    Organisation *signInOrganisation() const;
 
     ApiClient *m_api;
     QPointer<EntryController> m_entries;
@@ -159,6 +194,14 @@ private:
     bool m_userInfoPending = false;
     int m_userInfoLastStatus = 0;
     QSettings m_settings;
+    QString m_slot;
+    bool m_adding = false;           // prepareNewAccount(): this one only ever touches its own slot
+    bool m_background = false;
+    bool m_changing = false;
+    bool m_keepsSession = false;
+    std::optional<QString> m_returnSlot;
+    QStringList m_tried;             // slots that could not sign in, one after the other (failUserInfo)
+    int m_loginGen = 0;              // answers of a browser sign-in that was given up are for nobody
     QTimer m_pollTimer;
     bool m_loggedIn = false;
     bool m_waitingForBrowser = false;

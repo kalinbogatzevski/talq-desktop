@@ -41,6 +41,8 @@ public:
     // current image until the new one loads). Called on window focus so a
     // changed avatar shows up without a restart.
     void invalidateAvatars() { m_avatarFetchedMs.clear(); update(); }
+    // Another account: a user name there can be somebody else's. An answer still on its way finds its marker gone.
+    void forgetAvatars() { m_avatarCache.clear(); m_avatarPending.clear(); invalidateAvatars(); }
 
     QString peerStatus() const { return m_peerStatus; }
     void setPeerStatus(const QString &state, const QString &message, const QString &icon);

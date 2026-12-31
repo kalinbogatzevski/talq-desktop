@@ -9,6 +9,13 @@
 inline QString codenameBlurb(const QString &verName)
 {
     if (verName.isEmpty()) return QString();
+    if (verName == QStringLiteral("Surva"))
+        return QObject::tr("Codename \"%1\" — Surva (Сурва), the Bulgarian New Year greeting. "
+            "On 1 January children go from house to house with a survachka, a cornel "
+            "branch decorated with popcorn, dried fruit and coloured wool, and tap "
+            "everyone on the back with it, wishing them health and a good year: "
+            "\"Surva, surva godina!\" A name for the first release of 2027, in which "
+            "TalQ too can visit more than one house: several servers, one app.").arg(verName);
     if (verName == QStringLiteral("Koleda"))
         return QObject::tr("Codename \"%1\" — Koleda (Коледа), Bulgarian Christmas, "
             "25 December. In the night before it the koledari, the carol singers, go "

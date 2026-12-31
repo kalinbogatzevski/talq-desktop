@@ -416,6 +416,16 @@ private:
     // session (a Nextcloud that cannot answer that GET must not cost us the
     // session). Consumed by the re-home's own settings step; empty otherwise.
     QJsonObject m_rehomeSettings;
+    // A room asked for before the hello is joined right after it, once. Joining it at once as well
+    // sent participants/active twice at the same time: the one Nextcloud handled last retired the
+    // other's session, sometimes the one the call had just joined with.
+    bool   m_helloDue = false;       // a connection is on its way (start() .. hello, or no server)
+    bool   m_joinDeferred = false;   // m_currentRoom waits for that hello
+    QTimer m_joinDeferTimer;         // ... but not for ever: then it is joined over REST alone, as before
+    void   joinWithoutHello();
+    int    m_joinsSent = 0;          // participants/active requests sent
+    bool m_closingOnPurpose = false;   // stop() closed the socket; its disconnected() is still to come
+    int  m_settingsRun = 0;            // the newest settings fetch; answers of older ones are dropped
 
     QString m_signalingUrl;
     QString m_serverOverride;   // per-instance HPB pin (talq-call-test cross-server)

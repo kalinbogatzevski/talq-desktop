@@ -33,6 +33,9 @@ class ComposerWidget : public QWidget
 public:
     explicit ComposerWidget(QWidget *parent = nullptr);
 
+    // Another account: a user name there can be somebody else's, so the pictures of the @ list are asked for anew.
+    void forgetAccount() { m_mentionAvatarCache.clear(); m_mentionAvatarPending.clear(); }
+
     // Composer font pixel size at zoom 1.0. MainWindow scales this by the
     // zoom factor when building the input font; ComposerWidget derives its
     // box chrome from the same value. Single source of truth so the two

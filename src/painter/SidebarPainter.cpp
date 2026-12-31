@@ -114,7 +114,9 @@ void SidebarPainter::setApi(ApiClient *api)
 void SidebarPainter::setShiftStatus(ShiftStatusService *shiftStatus)
 {
     if (shiftStatus == m_shiftStatus) return;
+    if (m_shiftStatus) disconnect(m_shiftStatus, nullptr, this, nullptr);
     m_shiftStatus = shiftStatus;
+    update();
     // Repaint when a batch lands, so markers appear without waiting for the
     // next model refresh.
     if (m_shiftStatus) {
@@ -1484,7 +1486,9 @@ void SidebarPainter::paintEvent(QPaintEvent *)
             case FilterDirect:    msg = tr("No direct messages"); break;
             case FilterGroups:    msg = tr("No groups"); break;
             case FilterAll:
-            default:              msg = tr("No conversations yet"); break;
+            default:
+                msg = m_model && !m_model->loadedOnce() ? tr("Loading…") : tr("No conversations yet");
+                break;
             }
         }
         p.setPen(m_theme.textSecondary);
@@ -2500,7 +2504,8 @@ void SidebarPainter::requestAvatar(const QString &userId, const QString &token, 
                                      pending != m_avatarPending.constEnd() ? pending.value() : 0,
                                      started))
         return;
-    if (!m_api)
+    // Between two accounts there is nobody to ask as; the failure would be remembered for a minute.
+    if (!m_api || !m_api->isAuthenticated())
         return;
 
     m_avatarPending.insert(key, started);
@@ -2526,8 +2531,10 @@ void SidebarPainter::requestAvatar(const QString &userId, const QString &token, 
         reply->deleteLater();
         // Only the download that owns the marker releases it: one that outlived the
         // give-up window and finishes late must not release a NEWER download's marker.
-        if (m_avatarPending.value(key, -1) == started)
-            m_avatarPending.remove(key);
+        // One without a marker, or with a newer one's, is of no use any more (forgetAvatars).
+        if (m_avatarPending.value(key, -1) != started)
+            return;
+        m_avatarPending.remove(key);
         const qint64 done = QDateTime::currentMSecsSinceEpoch();
 
         // A failed refresh (a timeout is a normal outcome now, so is an offline blip)

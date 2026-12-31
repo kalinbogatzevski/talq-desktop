@@ -64,6 +64,8 @@ std::optional<SettingValue> readNativeKey(QSettings &s, const QString &key)
                 ? std::optional(SettingValue::ofToken(QStringLiteral("icons"))) : std::nullopt;
         return storedId(s, QStringLiteral("Sidebar/listMode"), vocabulary(key), QStringLiteral("topics"));
     }
+    if (key == QLatin1String("account_view"))
+        return storedId(s, QStringLiteral("Accounts/view"), vocabulary(key), QStringLiteral("column"));
     if (key == QLatin1String("topic_view"))
         return storedId(s, QStringLiteral("Topics/view"), vocabulary(key), QStringLiteral("column"));
     if (key == QLatin1String("list_sort"))

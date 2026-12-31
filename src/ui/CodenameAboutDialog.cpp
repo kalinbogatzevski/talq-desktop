@@ -33,7 +33,8 @@
 
 namespace {
 
-// Where the links go. Public pages only: the project's own repository and sites.
+// Where the links go. Public pages only: the project's own repository and sites, and the festival
+// this release is named after.
 constexpr const char *kSourceUrl  = "https://github.com/kalinbogatzevski/talq-desktop";
 constexpr const char *kCreditsUrl = "https://github.com/kalinbogatzevski/talq-desktop/blob/main/THIRD-PARTY-NOTICES.md";
 constexpr const char *kLicenceUrl = "https://github.com/kalinbogatzevski/talq-desktop/blob/main/LICENSE";
@@ -43,6 +44,9 @@ constexpr const char *kRulesLink  = "talq:content-rules";
 constexpr const char *kChangesUrl = "https://github.com/kalinbogatzevski/talq-desktop/releases";
 constexpr const char *kIspcqUrl   = "https://ispcq.com";
 constexpr const char *kUniverseUrl = "https://universe.ispcq.com";
+constexpr const char *kSurvaUrl   = "https://surva.org";
+constexpr const char *kSurovaUnescoUrl =
+    "https://ich.unesco.org/en/RL/surova-folk-feast-in-pernik-region-00968";
 
 // The story reads best at about 65 characters a line.
 constexpr int kTextWidth = 460;
@@ -84,9 +88,13 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         p.drawPixmap(0, 0, m_art);
+        const double t = m_tick.isActive() ? m_clock.elapsed() / 1000.0 : 0.0;
+        p.save();
+        p.scale(double(width()) / talq::kSplashW, double(height()) / talq::kSplashH);
+        talq::drawSplashPair(p, t);
+        p.restore();
         if (!m_tick.isActive())
             return;
-        const double t = m_clock.elapsed() / 1000.0;
         const double w = width(), h = height();
         p.setPen(Qt::NoPen);
         // Snow: each flake has its own speed, size and sway, from a fixed pseudo-random seed.
@@ -169,6 +177,11 @@ CodenameAboutDialog::CodenameAboutDialog(const PainterTheme &theme, QWidget *par
     root->setSpacing(0);
     bodyLayout->addLayout(root);
 
+    auto link = [&](const char *url, const QString &text) {
+        return QStringLiteral("<a href=\"%1\" style=\"color:%2;text-decoration:none;\">%3</a>")
+            .arg(QString::fromLatin1(url), css(theme.accent), text.toHtmlEscaped());
+    };
+
     if (!name.isEmpty()) {
         // The name, large, in the release's warm amber (as the pill that opened this).
         auto *title = new QLabel(name, this);
@@ -197,6 +210,24 @@ CodenameAboutDialog::CodenameAboutDialog(const PainterTheme &theme, QWidget *par
                            .arg(codenameStory(codenameBlurb(name)).toHtmlEscaped()));
         story->setStyleSheet(QStringLiteral("color:%1;font-size:14px;").arg(css(theme.textPrimary)));
         root->addWidget(story, 0, Qt::AlignHCenter);
+        // Where to see the custom itself. UNESCO's list has the feast of the region, not the festival.
+        if (name == QLatin1String("Surva")) {
+            root->addSpacing(10);
+            auto *festival = new QLabel(this);
+            festival->setTextFormat(Qt::RichText);
+            festival->setWordWrap(true);
+            festival->setFixedWidth(kTextWidth);
+            festival->setOpenExternalLinks(true);
+            festival->setTextInteractionFlags(Qt::TextBrowserInteraction);
+            festival->setText(QStringLiteral("<p style=\"line-height:150%;\">%1</p>")
+                .arg(tr("See it with your own eyes: every January thousands of masked dancers with bells "
+                        "fill the streets of Pernik at the %1. The %2 has been on UNESCO's list of the "
+                        "world's intangible cultural heritage since 2015.")
+                         .arg(link(kSurvaUrl, tr("International Festival of Masquerade Games Surva")),
+                              link(kSurovaUnescoUrl, tr("Surova folk feast of the Pernik region")))));
+            festival->setStyleSheet(QStringLiteral("color:%1;font-size:14px;").arg(css(theme.textPrimary)));
+            root->addWidget(festival, 0, Qt::AlignHCenter);
+        }
         root->addSpacing(20);
     }
 
@@ -208,10 +239,6 @@ CodenameAboutDialog::CodenameAboutDialog(const PainterTheme &theme, QWidget *par
     root->addSpacing(12);
 
     // Links, in two short rows: this app, then the family it belongs to.
-    auto link = [&](const char *url, const QString &text) {
-        return QStringLiteral("<a href=\"%1\" style=\"color:%2;text-decoration:none;\">%3</a>")
-            .arg(QString::fromLatin1(url), css(theme.accent), text.toHtmlEscaped());
-    };
     const QString dot = QStringLiteral("&nbsp;&nbsp;·&nbsp;&nbsp;");
     auto addRow = [&](const QStringList &items) {
         auto *row = new QLabel(items.join(dot), this);

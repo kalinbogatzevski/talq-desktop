@@ -244,7 +244,9 @@ public:
 
     // startMuted: join with the mic muted (only "add to call" moving a muted user
     // from a 1:1 call into the new group call passes true).
-    Q_INVOKABLE void startCall(const QString &token, bool withVideo, bool startMuted = false);
+    // answering: the call rang already, on an account that was not on screen (core/BackgroundAccounts.h), so
+    // nobody is called: it connects, as one that is accepted.
+    Q_INVOKABLE void startCall(const QString &token, bool withVideo, bool startMuted = false, bool answering = false);
     // #78 (add-to-call) -- pull the peer who is calling us (from their 1:1
     // conversation callerToken) into our ACTIVE call. Group active call: add
     // them + ring them in. 1:1 active call: promote to a new group with self +
@@ -328,6 +330,9 @@ public:
     // ringing also stops that ring. Calls the user places or is already in are
     // untouched.
     void setDoNotDisturb(bool on);
+    // The ring of a call to an account that is not on screen (core/BackgroundAccounts.h): the sound only, and
+    // nothing while a call of this account is going on.
+    void ringForOtherAccount(bool on);
     // `hook(proceed)` reads the user's status now and must call `proceed` exactly
     // once, soon - after the answer is applied, or at once if it was read moments
     // ago, or after a short cap if the read is slow or fails. Used before a call
@@ -603,6 +608,7 @@ private:
     void teardown(const QString &reason);
     void stopAllPipelines();
     void startRingtone();
+    void playIncomingRing(bool quiet);
     void stopRingtone();
     int videoDeviceIndex() const;
     // Turns the camera's auto-exposure priority off when Settings > Camera >

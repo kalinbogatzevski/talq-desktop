@@ -146,6 +146,7 @@ signals:
     // Both already stored (core/TopicView.h).
     void topicViewChanged();
     void chatListModeChanged();
+    void accountViewChanged();     // already stored (core/Accounts.h)
     void themeIdChanged(int themeId);   // PainterTheme::Theme as int
     // Interface size picked (a step of talq::zoom::kSteps); already stored.
     void interfaceScaleChanged(double scale);
@@ -336,6 +337,8 @@ private:
     QComboBox *m_chatPatternCombo = nullptr;
     QComboBox *m_chatListCombo = nullptr;    // whole, icons, or icons while topics are open
     QComboBox *m_topicViewCombo = nullptr;   // bar or column
+    QComboBox *m_accountViewCombo = nullptr; // column or menu
+    talq::settingsui::Row *m_accountViewRow = nullptr;   // there only with two or more accounts
 
     // Updates tab
     class CtiService *m_cti = nullptr;

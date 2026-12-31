@@ -117,6 +117,9 @@ SignalingClient::SignalingClient(ApiClient *api, QObject *parent)
 
     m_reconnectTimer.setSingleShot(true);
     connect(&m_reconnectTimer, &QTimer::timeout, this, &SignalingClient::start);
+    m_joinDeferTimer.setSingleShot(true);
+    m_joinDeferTimer.setInterval(8000);
+    connect(&m_joinDeferTimer, &QTimer::timeout, this, &SignalingClient::joinWithoutHello);
 
     // Clear typing indicator after 15s (safety net)
     m_typingClearTimer.setSingleShot(true);
@@ -211,8 +214,17 @@ SignalingClient::SignalingClient(ApiClient *api, QObject *parent)
 // socket fast rather than the cold-start exponential backoff.
 static constexpr int kResumeReconnectMs = 250;
 
+void SignalingClient::joinWithoutHello()
+{
+    m_helloDue = false;
+    m_joinDeferTimer.stop();
+    if (std::exchange(m_joinDeferred, false) && !m_currentRoom.isEmpty())
+        joinRoom(m_currentRoom, /*force*/true);
+}
+
 void SignalingClient::start()
 {
+    m_helloDue = true;
     // A1 fast resume: if we hold a resume id AND a cached signaling URL, skip the
     // REST settings fetch (the resume hello only needs m_resumeId — the freshly
     // fetched ticket/auth is pure waste on this path) and go straight to the
@@ -246,7 +258,14 @@ void SignalingClient::stop()
     m_rehome.reset();          // also drops an outstanding probe/verification result
     m_rehome.onCallBusyChanged(sigNow(), m_callBusy);   // a reset must not forget a live call
     sendBye();                 // graceful HPB disconnect (matches upstream)
+    // The close is answered a moment later. That is no lost line: a reconnect scheduled for it
+    // came up in the next account and threw its fresh session out, in the middle of a call.
+    m_closingOnPurpose = m_ws.state() != QAbstractSocket::UnconnectedState;
+    m_helloDue = false;
+    m_joinDeferred = false;
+    m_joinDeferTimer.stop();
     m_ws.close();
+    ++m_settingsRun;           // a settings answer or a probe still out belongs to this account
     m_sessionId.clear();
     m_resumeId.clear();        // bye released the session -- no resume after a deliberate stop
     m_resuming = false;
@@ -254,6 +273,15 @@ void SignalingClient::stop()
     m_resumeViaSettings = false;
     m_roomAckedBeforeDrop = false;
     m_roomAckedTokenBeforeDrop.clear();
+    // Only a sign-out or a change of account stops this: the next hello must not join this account's
+    // last room again as the next one.
+    m_currentRoom.clear();
+    m_roomJoinAcked = false;
+    m_roomJoinPending.invalidate();
+    m_roomJoinWaiters = 0;
+    m_roomLeavePending = false;
+    m_ncSessionToHpbSid.clear();
+    m_participantCallFlags.clear();
     m_sessionEstablished = false;   // A2 — deliberate stop is a clean slate
     m_sessionToUserId.clear(); // 1.0 audit — release the session->userId map on a
                                // deliberate disconnect/logout (no grace after stop)
@@ -274,8 +302,11 @@ void SignalingClient::fetchSettings()
         onSettingsFetched(true, rehomeSettings);
         return;
     }
+    // Only the newest run connects: an older one's answer must not open the socket a second time.
     m_api->get("apps/spreed/api/v3/signaling/settings",
-        [this](bool ok, const QJsonObject &data, int) { onSettingsFetched(ok, data); });
+        [this, run = ++m_settingsRun](bool ok, const QJsonObject &data, int) {
+            if (run == m_settingsRun) onSettingsFetched(ok, data);
+        });
 }
 
 void SignalingClient::onSettingsFetched(bool ok, const QJsonObject &data)
@@ -324,6 +355,7 @@ void SignalingClient::onSettingsFetched(bool ok, const QJsonObject &data)
     }
     if (m_signalingUrl.isEmpty()) {
         qDebug() << "Signaling: no standalone server configured";
+        joinWithoutHello();
         return;
     }
 
@@ -341,6 +373,7 @@ void SignalingClient::onSettingsFetched(bool ok, const QJsonObject &data)
 
     if (m_ticket.isEmpty()) {
         qWarning() << "Signaling: no ticket in settings";
+        joinWithoutHello();
         return;
     }
 
@@ -433,8 +466,9 @@ void SignalingClient::selectNearestHpbAndConnect()
         m_signalingUrl = cands.first();
     if (cands.size() <= 1) { connectWebSocket(); return; } // nothing to choose
 
-    probeHpbPool(cands, [this](const QStringList &urls,
+    probeHpbPool(cands, [this, run = m_settingsRun](const QStringList &urls,
                                const std::vector<talq::HpbProbeSample> &measured) {
+        if (run != m_settingsRun) return;   // stopped, or started again, meanwhile
         // Record what the probe saw (a silent POP is held down once it comes
         // back) and mark held-down candidates, then apply the shared rule.
         std::vector<talq::HpbProbeSample> samples = measured;
@@ -662,6 +696,7 @@ void SignalingClient::onConnected()
     qDebug() << "Signaling: WebSocket connected, waiting for welcome";
     m_connectTimer.stop();
     m_connectTimeouts = 0;
+    m_closingOnPurpose = false;   // a new socket is up: from here a close is a lost line again
     // Remember how long this host took, so the next connect to it is not
     // bounded below what it needs. A reading beyond the cap can only come from
     // a suspend during the connect; it says nothing about the host.
@@ -687,6 +722,8 @@ void SignalingClient::onConnected()
 void SignalingClient::onDisconnected()
 {
     qDebug() << "Signaling: disconnected";
+    // stop() closed it and cleared everything already; a start() since then has its own way.
+    if (std::exchange(m_closingOnPurpose, false)) return;
     m_keepAliveTimer.stop();
     m_pongDeadline.stop();
     m_connectTimer.stop();
@@ -824,9 +861,21 @@ void SignalingClient::onTextMessage(const QString &msg)
             qDebug() << "Signaling: features:" << featureList.join(", ") << "MCU:" << m_hasMcu;
         }
 
+        m_helloDue = false;
+        m_joinDeferTimer.stop();
+        const bool joinWaited = std::exchange(m_joinDeferred, false);
+        // The room is joined below. Whoever wants it on connectedChanged (a call that starts now)
+        // waits for that join instead of sending one of its own.
+        if (!wasResume && !m_currentRoom.isEmpty()) m_roomJoinPending.start();
+        const int joinsBefore = m_joinsSent;
         emit connectedChanged();
+        const bool joinedMeanwhile = m_joinsSent != joinsBefore;   // a call that starts now, in its own room
 
-        if (wasResume) {
+        if (wasResume && joinWaited && !joinedMeanwhile && !m_currentRoom.isEmpty()) {
+            // Resumed, but in the room of before: the one asked for meanwhile is still to be joined.
+            qInfo() << "Signaling: session RESUMED, joining the room asked for meanwhile" << m_currentRoom;
+            joinRoom(m_currentRoom, /*force*/ true);
+        } else if (wasResume) {
             // Resumed: the server kept us in the room/call across the blip,
             // so do NOT re-join (that would be a fresh join and the peers
             // would see us leave+rejoin). The call survives untouched.
@@ -841,7 +890,7 @@ void SignalingClient::onTextMessage(const QString &msg)
             // Fresh session -- re-join room if we had one. force=true: this is
             // the ONE legitimate same-room re-join (the same-room guard in
             // joinRoom would otherwise no-op it and we'd never re-enter).
-            if (!m_currentRoom.isEmpty())
+            if (!m_currentRoom.isEmpty() && !joinedMeanwhile)
                 joinRoom(m_currentRoom, /*force*/ true);
             // A2 — a fresh session that REPLACES a prior in-room session is a
             // reset: the old MCU publisher is dead and the server call-record
@@ -1408,6 +1457,11 @@ void SignalingClient::joinRoom(const QString &token, bool force)
     // correlation (CallManager: "m_sessionToUserId is NOT pruned on leave")
     // must survive a reconnect, so only wipe it when the room actually changes.
     const bool roomChanged = (token != m_currentRoom);
+    // The line dropped for a moment while we were in this very room: a resume brings the membership
+    // back as it was, and a fresh hello joins it again. Nothing to do, and nothing to forget.
+    if (!roomChanged && !m_authenticated && m_helloDue && m_roomAckedBeforeDrop
+        && m_roomAckedTokenBeforeDrop == token)
+        return;
     m_currentRoom = token;
     m_roomJoinAcked = false;   // a join is now in flight; not acked until WS "room"
     m_roomJoinPending.start();
@@ -1428,6 +1482,16 @@ void SignalingClient::joinRoom(const QString &token, bool force)
         m_sessionToUserId.clear();
         m_ncSessionToHpbSid.clear();   // #bug5 — room-scoped, same policy
     }
+
+    if (!m_authenticated && m_helloDue) {
+        m_joinDeferred = true;
+        m_joinDeferTimer.start();
+        qDebug() << "Signaling: room" << token << "is joined once connected";
+        return;
+    }
+    m_joinDeferred = false;
+    m_joinDeferTimer.stop();
+    ++m_joinsSent;
 
     // Join as active participant — the response contains the sessionId
     // which the signaling server needs to verify room access
@@ -1862,6 +1926,7 @@ void SignalingClient::handleControlPayload(const QJsonObject &payload)
 void SignalingClient::reconnect()
 {
     if (m_api->serverUrl().isEmpty()) return;
+    m_helloDue = true;
     // Idle re-home (switchHpbTo): a deliberate move, not a failure, so no
     // backoff and no doubling. It cannot loop: the settings fetch this leads to
     // consumes m_rehomeUrl whatever its outcome.

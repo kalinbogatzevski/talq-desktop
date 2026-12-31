@@ -1,4 +1,5 @@
 #include "LoginWidget.h"
+#include "core/Accounts.h"
 #include "core/AuthManager.h"
 #include "core/Organisation.h"
 #include "ui/OrganisationDialog.h"
@@ -11,9 +12,10 @@
 #include <QPixmap>
 #include <QUrl>
 
-LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
+LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent, bool adding)
     : QWidget(parent)
     , m_auth(auth)
+    , m_adding(adding)
 {
     auto *outerLayout = new QVBoxLayout(this);
     outerLayout->setAlignment(Qt::AlignCenter);
@@ -101,6 +103,14 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     m_orgButton->setCursor(Qt::PointingHandCursor);
     layout->addWidget(m_orgButton, 0, Qt::AlignCenter);
 
+    m_accountsButton = new QPushButton(tr("Your other accounts"), centerWidget);
+    m_accountsButton->setFlat(true);
+    m_accountsButton->setCursor(Qt::PointingHandCursor);
+    layout->addWidget(m_accountsButton, 0, Qt::AlignCenter);
+    connect(m_accountsButton, &QPushButton::clicked, this, [this]() {
+        emit otherAccountsWanted(m_accountsButton->mapToGlobal(QPoint(0, m_accountsButton->height())));
+    });
+
     layout->addSpacing(24);
 
     m_versionLabel = new QLabel("v" + QApplication::applicationVersion(), centerWidget);
@@ -146,17 +156,23 @@ LoginWidget::LoginWidget(AuthManager *auth, QWidget *parent)
     updateState();
 }
 
+Organisation *LoginWidget::activeOrganisation() const
+{
+    Organisation *org = Organisation::instance();
+    return !m_adding && org && org->isActive() ? org : nullptr;
+}
+
 QString LoginWidget::loginServer() const
 {
-    if (Organisation *org = Organisation::instance(); org && org->isActive())
+    if (Organisation *org = activeOrganisation())
         return org->server();
     return m_serverInput->text().trimmed();
 }
 
 void LoginWidget::applyLook()
 {
-    Organisation *org = Organisation::instance();
-    const bool active = org && org->isActive();
+    Organisation *org = activeOrganisation();
+    const bool active = org != nullptr;
     const QPixmap logo = org ? org->logo() : QPixmap(QStringLiteral(":/logo.png"));
     m_logoLabel->setPixmap(logo.scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     m_subLogoLabel->setVisible(active);
@@ -169,6 +185,7 @@ void LoginWidget::applyLook()
     m_fixedServerLabel->setText(active ? tr("Server: %1").arg(QUrl(org->server()).host()) : QString());
     m_fixedServerLabel->setVisible(active);
     m_orgButton->setText(active ? tr("Use without an organisation") : tr("Use with an organisation"));
+    m_orgButton->setVisible(!m_adding);
 }
 
 void LoginWidget::paintEvent(QPaintEvent *)
@@ -184,6 +201,8 @@ void LoginWidget::updateState()
     m_connectBtn->setText(waiting ? tr("Cancel") : tr("Connect"));
     m_serverInput->setEnabled(!waiting);
     m_orgButton->setEnabled(!waiting);
+    const QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+    m_accountsButton->setVisible(!m_adding && !waiting && talq::accounts::list(accounts).size() > 1);
 
     if (!m_auth->statusMessage().isEmpty() && !waiting) {
         m_statusLabel->setText(m_auth->statusMessage());

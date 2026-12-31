@@ -14,6 +14,9 @@
 #include "CodenameAboutDialog.h"
 #include "core/Version.h"
 #include "LoginWidget.h"
+#include "ui/AddAccountDialog.h"
+#include "core/Accounts.h"
+#include "core/BackgroundAccounts.h"
 #include "ComposerWidget.h"
 #include "SelectionBarWidget.h"
 #include "ConversationPickerDialog.h"
@@ -40,6 +43,7 @@
 #include <QImageReader>
 #include <QBuffer>
 #include <QMouseEvent>
+#include <utility>
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
@@ -60,6 +64,7 @@
 #include "core/TopicView.h"
 #include "core/FolderIcons.h"
 #include "ui/ElidedLabel.h"
+#include "ui/AccountStrip.h"
 #include "ui/FolderStrip.h"
 #include "ui/ListFade.h"
 #include "ui/TopicListPanel.h"
@@ -134,6 +139,7 @@
 #include <QToolTip>
 #include <QWidgetAction>
 #include <QMessageBox>
+#include <algorithm>
 #include <QNetworkReply>
 #include <QLabel>
 #include <QFontMetrics>
@@ -768,7 +774,7 @@ MainWindow::MainWindow(
 
     // ── Auth signals ──
     connect(m_auth, &AuthManager::restoringChanged, this, [this]() {
-        if (!m_auth->isRestoringSession()) {
+        if (!m_auth->isRestoringSession() && !m_auth->isChangingAccount()) {
             if (m_auth->isLoggedIn()) {
                 switchToChat();
             } else {
@@ -780,11 +786,48 @@ MainWindow::MainWindow(
     connect(m_auth, &AuthManager::loggedInChanged, this, [this]() {
         if (m_auth->isRestoringSession()) return;
         if (m_auth->isLoggedIn()) {
+            m_composerDrafts = m_parkedDrafts.take(m_auth->slot());   // empty but after a change of account
             switchToChat();
+        } else if (m_auth->isChangingAccount()) {
+            saveWindowState();   // the next account comes into this window
+            closeOpenChat();
         } else {
             saveWindowState();
             switchToLogin();
         }
+    });
+
+    connect(m_auth, &AuthManager::accountChanged, this, [this]() {
+        // Drafts of an account that was signed out go with it.
+        QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+        for (const QString &slot : m_parkedDrafts.keys()) {
+            if (!talq::accounts::isSignedIn(accounts, slot)) m_parkedDrafts.remove(slot);
+        }
+        for (const QString &slot : m_ownPictures.keys()) {
+            if (!talq::accounts::isSignedIn(accounts, slot)) m_ownPictures.remove(slot);
+        }
+        // User names, file and message numbers belong to one server: the next one has others by the same.
+        m_sidebar->forgetAvatars();
+        m_header->forgetAvatars();
+        m_chatPainter->forgetAccount();
+        if (m_home) m_home->forgetPictures();
+        if (m_audio) m_audio->stop();
+        m_audioCache.clear();
+        m_audioFetching.clear();
+        m_audioQuietFetching.clear();
+        m_audioWaiters.clear();
+        m_composer->forgetAccount();
+        closeAccountDialogs();
+        showAccountIdentity();
+        refreshAccounts();
+    });
+    connect(m_auth, &AuthManager::userInfoChanged, this, &MainWindow::refreshAccounts);
+    connect(m_auth, &AuthManager::serverInfoChanged, this, &MainWindow::refreshAccounts);
+    connect(m_auth, &AuthManager::accountChangeFailed, this, [this](const QString &name, bool refused) {
+        m_openAfterChange.clear();
+        m_answerAfterChange.reset();
+        showToastFor(refused ? tr("%1 has to sign in again.").arg(name)
+                             : tr("%1 cannot be reached now.").arg(name), 5000);
     });
 
     // Notify manager
@@ -801,12 +844,13 @@ MainWindow::MainWindow(
 void MainWindow::buildLoginPage()
 {
     m_loginWidget = new LoginWidget(m_auth, m_stack);
+    connect(m_loginWidget, &LoginWidget::otherAccountsWanted, this, &MainWindow::showAccountsMenu);
     m_stack->addWidget(m_loginWidget);
 }
 
 void MainWindow::observeShiftUsers()
 {
-    if (!m_shiftStatus || !m_conversations)
+    if (!m_shiftStatus || !m_conversations || !m_auth->slot().isEmpty())
         return;
 
     QStringList uids;
@@ -842,6 +886,13 @@ void MainWindow::buildChatPage()
     m_folderStrip = new FolderStrip(m_chatPage);
     m_folderStrip->setTheme(m_themeId);
     m_folderStrip->hide();
+    m_accountStrip = new AccountStrip(m_chatPage);
+    m_accountStrip->setTheme(m_themeId);
+    m_accountStrip->hide();
+    mainLayout->addWidget(m_accountStrip);
+    connect(m_accountStrip, &AccountStrip::picked, this, &MainWindow::pickAccount);
+    connect(m_accountStrip, &AccountStrip::addWanted, this, &MainWindow::addAccount, Qt::QueuedConnection);
+    connect(m_accountStrip, &AccountStrip::menuWanted, this, &MainWindow::showAccountsMenu, Qt::QueuedConnection);
     m_peekTimer.setInterval(80);
     connect(&m_peekTimer, &QTimer::timeout, this, &MainWindow::checkListPeek);
     auto *sidebarCol = m_sidebarCol;
@@ -1039,6 +1090,9 @@ void MainWindow::buildChatPage()
     m_statusDot->move(profileAvatar->width() - m_statusDot->width(),
                       profileAvatar->height() - m_statusDot->height());
     m_statusDot->show();
+    m_otherDot = new StatusDot(profileAvatar);
+    m_otherDot->move(profileAvatar->width() - m_otherDot->width(), 0);
+    m_otherDot->hide();
 
     // Home, New chat and Settings: one group, on screen in every form the list has (arrangeHeader).
     m_navBox = new QWidget(profileBar);
@@ -1167,7 +1221,8 @@ void MainWindow::buildChatPage()
     m_sidebar->setModel(m_conversations);
     m_sidebar->setApi(m_api);
     m_sidebar->setSignaling(m_signaling);
-    m_sidebar->setShiftStatus(m_shiftStatus);
+    m_sidebar->setShiftStatus(m_auth->slot().isEmpty() ? m_shiftStatus : nullptr);
+    connect(m_auth, &AuthManager::accountChanged, this, &MainWindow::applyShiftAccount);
     m_sidebar->setTheme(m_themeId);
     sidebarLayout->addWidget(m_sidebar, 1);
     m_callLog = new talq::CallLog(this);
@@ -1732,7 +1787,7 @@ void MainWindow::buildChatPage()
     m_header->setTheme(m_themeId);
     m_header->setApi(m_api);
     m_header->setSignaling(m_signaling);
-    m_header->setShiftStatus(m_shiftStatus);
+    m_header->setShiftStatus(m_auth->slot().isEmpty() ? m_shiftStatus : nullptr);
     chatLayout->addWidget(m_header);
 
     // Topic tabs (compact horizontal strip below the header).
@@ -1833,6 +1888,7 @@ void MainWindow::buildChatPage()
     m_home->onPictureNeeded = [this](const QString &token) {
         const QString path = talq::avatarpaths::roomPath(token, QDateTime::currentSecsSinceEpoch());
         if (path.isEmpty()) return;
+        if (!m_api->isAuthenticated()) { m_home->pictureFailed(token); return; }   // between two accounts
         QNetworkReply *reply = m_api->getAbsoluteUrl(path, 20'000);
         connect(reply, &QNetworkReply::finished, this, [this, reply, token]() {
             reply->deleteLater();
@@ -3400,14 +3456,31 @@ void MainWindow::buildChatPage()
     // MainWindow is the app-lifetime singleton that holds this pointer;
     // it is deleted in ~MainWindow.
     m_callWindow = new CallWindow(m_callManager, m_api, nullptr);
-    m_callWindow->setShiftStatus(m_shiftStatus);
+    m_callWindow->setShiftStatus(m_auth->slot().isEmpty() ? m_shiftStatus : nullptr);
     // While a call rings only this small card is up; the call window opens on the answer.
     m_ringCard = new IncomingCallCard;
     m_ringCard->setTheme(m_themeId);
     connect(m_callManager, &CallManager::stateChanged, this, &MainWindow::followRing);
-    connect(m_ringCard, &IncomingCallCard::answered, m_callManager, &CallManager::acceptCall);
-    connect(m_ringCard, &IncomingCallCard::declined, this, [this]() { m_callLog->declined(m_callManager->callToken()); });   // first: declineCall() lets go of the token
-    connect(m_ringCard, &IncomingCallCard::declined, m_callManager, &CallManager::declineCall);
+    connect(m_ringCard, &IncomingCallCard::answered, this, [this](bool withVideo) {
+        if (!m_otherRing) {
+            m_callManager->acceptCall(withVideo);
+            return;
+        }
+        const OtherRing ring = *m_otherRing;
+        m_otherAccounts->stopRinging();
+        endOtherRing();
+        m_answerAfterChange = withVideo;
+        if (!changeAccount(ring.slot, ring.token)) m_answerAfterChange.reset();
+    });
+    connect(m_ringCard, &IncomingCallCard::declined, this, [this]() {
+        if (m_otherRing) {
+            m_otherAccounts->stopRinging();
+            endOtherRing();
+            return;
+        }
+        m_callLog->declined(m_callManager->callToken());   // first: declineCall() lets go of the token
+        m_callManager->declineCall();
+    });
 
     // 0.40.15 — "Open background settings…" entry on the in-call
     // BACKGROUND dropdown jumps to Settings → Audio & Video (tab 0,
@@ -3441,14 +3514,14 @@ void MainWindow::buildChatPage()
                 // Voice cards' bars were measured from files this account fetched.
                 m_chatPainter->waveforms()->clear();
             }
-            m_composerDrafts.clear();
+            m_composerDrafts.clear();   // of an account that only left the screen: parked by changeAccount()
             m_scheduledReplyQuotes.clear();   // another account's message text and author name
             if (m_composer) m_composer->clearText();
             // Sent-but-unconfirmed messages are the same kind of thing: still the
             // session's. Left alone they would be probed and re-POSTed with the NEXT
             // account's credentials, or redrawn in its window as its own message.
             // clearOutbox also deletes the copy kept on disk.
-            if (m_messages) m_messages->clearOutbox();
+            if (m_messages && !m_auth->keepsSession()) m_messages->clearOutbox();
             // A voice message still being recorded is the session's as well. Left running it kept
             // the microphone open and the automatic install held, and stopping it later would
             // send it into a room of whoever signs in next. Nothing of it is kept.
@@ -3470,6 +3543,13 @@ void MainWindow::buildChatPage()
         // conversation list is here (once per login; MessageListModel::restoreOutbox).
         if (m_messages && m_auth && m_auth->isLoggedIn())
             m_messages->restoreOutbox();
+        // The chat a change of account was for.
+        if (!m_openAfterChange.isEmpty() && m_auth->isLoggedIn() && m_conversations->rowCount() > 0)
+            QTimer::singleShot(0, this, [this, token = std::exchange(m_openAfterChange, {}),
+                                         answer = std::exchange(m_answerAfterChange, std::nullopt)]() {
+                openConversation(token);
+                if (answer) joinWhenConnected(token, *answer);
+            });
         // A recording whose room has left the list (deleted, left or removed on another device)
         // has nowhere to go. An empty list proves nothing (startRoomPresent), so a glitch cannot
         // throw a recording away.
@@ -4101,7 +4181,13 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     }
     // Avatar click -> open the status picker (Settings lives on the gear).
     if (obj == m_profileAvatarLabel && event->type() == QEvent::MouseButtonRelease) {
-        openStatusPopover();
+        const auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() == Qt::RightButton) {
+            showAccountsMenu(mouse->globalPosition().toPoint());
+            return true;
+        }
+        if (accountsInMenu()) showAccountsMenu(m_profileAvatarLabel->mapToGlobal(QPoint(0, m_profileAvatarLabel->height() + 6)));
+        else                  openStatusPopover();
         return true;
     }
     return QMainWindow::eventFilter(obj, event);
@@ -4306,7 +4392,7 @@ void MainWindow::arrangeHeader()
     put(top, m_railBtn);
     m_listFoot->setVisible(m_sidebarSqueezed && !m_stripOn);
     const PainterTheme t(m_themeId);
-    m_statusDot->setRingColor(m_stripOn ? t.bgPrimary : t.bgSidebar);
+    for (StatusDot *dot : { m_statusDot, m_otherDot }) dot->setRingColor(m_stripOn ? t.bgPrimary : t.bgSidebar);
 }
 
 void MainWindow::nameChatList(bool rail)
@@ -5121,12 +5207,337 @@ void MainWindow::updateTopicMode(bool active)
     }
 }
 
+void MainWindow::closeOpenChat()
+{
+    if (m_sidebar) emit m_sidebar->homeRequested();
+}
+
+// The lights say who of the paired ERP's staff is on shift, by their name on the first account's server.
+// The same name on another server is somebody else.
+void MainWindow::applyShiftAccount()
+{
+    ShiftStatusService *shift = m_auth->slot().isEmpty() ? m_shiftStatus : nullptr;
+    if (m_sidebar)    m_sidebar->setShiftStatus(shift);
+    if (m_header)     m_header->setShiftStatus(shift);
+    if (m_callWindow) m_callWindow->setShiftStatus(shift);
+    if (m_personCard) m_personCard->setShiftStatus(shift);
+}
+
+// Another signed-in account into this window. What this one has unsent stays with it.
+bool MainWindow::changeAccount(const QString &slot, const QString &openToken)
+{
+    if (slot == m_auth->slot()) {
+        openConversation(openToken);
+        return true;
+    }
+    if (m_auth->isChangingAccount() || m_auth->isRestoringSession()) return false;
+    if (m_callManager->state() != CallManager::Idle) {
+        showToastFor(tr("You are in a call. Change the account after it."), 4000);
+        return false;
+    }
+    if (m_recorder && m_recorder->isRecording()) {
+        showToastFor(tr("Finish the voice message first."), 4000);
+        return false;
+    }
+    if (m_messages->hasQueuedUploads()) {
+        showToastFor(tr("A file is still being sent. Change the account after it."), 4000);
+        return false;
+    }
+    if (!m_answerAfterChange) {      // a call that was answered goes first
+        for (QDialog *d : findChildren<QDialog *>(Qt::FindDirectChildrenOnly)) {
+            if (d->isVisible() && (qobject_cast<PollComposerDialog *>(d) || qobject_cast<NewChatDialog *>(d))) {
+                showToastFor(tr("Finish or close the open window first."), 4000);
+                return false;
+            }
+        }
+    }
+    closeOpenChat();   // what is in the composer becomes the chat's draft
+    if (!m_messages->parkOutbox()) {
+        showToastFor(tr("Your unsent messages could not be saved, so the account was not changed."), 4000);
+        return false;
+    }
+    const QString left = m_auth->slot();
+    const QHash<QString, QString> drafts = m_composerDrafts;
+    if (!drafts.isEmpty()) m_parkedDrafts.insert(left, drafts);
+    m_openAfterChange = openToken;
+    if (!m_auth->changeAccount(slot)) {
+        m_parkedDrafts.remove(left);
+        m_openAfterChange.clear();
+        m_messages->restoreOutbox();
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::setBackgroundAccounts(BackgroundAccounts *accounts)
+{
+    m_otherAccounts = accounts;
+    connect(accounts, &BackgroundAccounts::ringing, this, &MainWindow::ringFromOther);
+    connect(accounts, &BackgroundAccounts::ringEnded, this, &MainWindow::endOtherRing);
+    connect(accounts, &BackgroundAccounts::changed, this, &MainWindow::refreshAccounts);
+    refreshAccounts();
+}
+
+// A call to an account that is not on screen. It rings like any other; Answer changes to the account and joins.
+void MainWindow::ringFromOther(const QString &slot, const QString &account, const QString &token, const QString &name,
+                               bool group, bool video)
+{
+    if (m_callManager->state() != CallManager::Idle) {
+        m_notifications->notifyOtherAccount(name, tr("is calling you on %1").arg(account), QString());
+        return;
+    }
+    m_otherRing = OtherRing{ slot, token };
+    m_ringCard->ring(name, token, group, name, video, account);
+    m_callManager->ringForOtherAccount(true);
+    if (!isActiveWindow()) QApplication::alert(this);
+}
+
+// Right after a change of account the connection calls run over is still being made.
+void MainWindow::joinWhenConnected(const QString &token, bool withVideo)
+{
+    const auto join = [this, token, withVideo, slot = m_auth->slot()]() {
+        if (m_auth->slot() != slot || m_callManager->state() != CallManager::Idle) return;
+        Conversation c;   // the call window says who it is
+        if (m_conversations->conversationForToken(token, &c))
+            m_callManager->setRemotePeerInfo(c.displayName, c.type == Conversation::OneToOne ? c.name : QString());
+        m_callManager->startCall(token, withVideo, /*startMuted*/false, /*answering*/true);
+    };
+    if (m_signaling->isConnected()) {
+        join();
+        return;
+    }
+    auto *wait = new QTimer(this);
+    wait->setSingleShot(true);
+    connect(wait, &QTimer::timeout, this, [this, wait, slot = m_auth->slot()]() {
+        wait->deleteLater();
+        if (m_auth->slot() == slot) showToastFor(tr("The call could not be joined: no connection for calls yet."), 5000);
+    });
+    connect(m_signaling, &SignalingClient::connectedChanged, wait, [this, wait, join]() {
+        if (!m_signaling->isConnected() || !wait->isActive()) return;
+        wait->stop();
+        wait->deleteLater();
+        join();
+    });
+    wait->start(15'000);
+}
+
+void MainWindow::endOtherRing()
+{
+    if (!m_otherRing) return;
+    m_otherRing.reset();
+    m_callManager->ringForOtherAccount(false);
+    followRing();
+}
+
+void MainWindow::addAccount()
+{
+    QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+    if (talq::accounts::list(accounts).size() >= talq::accounts::kMax) {
+        showToastFor(tr("TalQ holds up to %1 accounts.").arg(talq::accounts::kMax), 4000);
+        return;
+    }
+    signInAccount(false);
+}
+
+// `again`: somebody who is in TalQ already and was refused; the new sign-in goes to the place they have.
+void MainWindow::signInAccount(bool again)
+{
+    QString slot;                  // empty is a place too: the first account's
+    bool any = false, known = false;
+    {
+        AddAccountDialog dlg(this);
+        if (dlg.exec() == QDialog::Accepted) {
+            any = true;
+            slot = dlg.slot();
+            known = dlg.wasKnown();
+        }
+    }
+    QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+    if (any && !known && talq::accounts::list(accounts).size() > talq::accounts::kMax) {
+        m_auth->removeAccount(slot);         // signed in as somebody else, with every place taken
+        showToastFor(tr("TalQ holds up to %1 accounts.").arg(talq::accounts::kMax), 4000);
+        any = false;
+    }
+    if (known && !again) showToastFor(tr("That account is in TalQ already."), 4000);
+    if (any && changeAccount(slot)) return;
+    // Not on screen (a call, or it was given up): what runs in the background is brought up to date.
+    if (!m_otherAccounts) return;
+    if (known) m_otherAccounts->restart(slot);
+    else       m_otherAccounts->sync();
+    refreshAccounts();
+}
+
+void MainWindow::pickAccount(const QString &slot)
+{
+    if (m_otherAccounts && m_otherAccounts->needsSignIn(slot))
+        QTimer::singleShot(0, this, [this, slot]() { offerSignInAgain(slot); });
+    else if (slot != m_auth->slot())
+        changeAccount(slot);
+    else if (!m_auth->isLoggedIn() && !m_auth->isRestoringSession())
+        m_auth->tryRestore();       // from the sign-in page: its server did not answer before
+}
+
+void MainWindow::offerSignInAgain(const QString &slot)
+{
+    QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+    const QVector<talq::accounts::Account> all = talq::accounts::list(accounts);
+    const auto it = std::find_if(all.cbegin(), all.cend(), [&](const auto &a) { return a.slot == slot; });
+    if (it == all.cend()) return;
+    QMessageBox ask(QMessageBox::Question, tr("Accounts"),
+                    tr("%1 no longer accepts the sign-in of %2.").arg(talq::accounts::title(*it, all), talq::accounts::person(*it)),
+                    QMessageBox::Cancel, this);
+    ask.setTextFormat(Qt::PlainText);
+    ask.setInformativeText(tr("Sign in again, or remove the account from this computer. Removing it deletes its "
+                              "unsent messages here; nothing on the server changes."));
+    auto *again = ask.addButton(tr("Sign in again"), QMessageBox::AcceptRole);
+    auto *remove = ask.addButton(tr("Remove"), QMessageBox::DestructiveRole);
+    ask.setDefaultButton(again);
+    ask.exec();
+    if (ask.clickedButton() == again) {
+        signInAccount(true);
+    } else if (ask.clickedButton() == remove && slot != m_auth->slot()) {
+        m_auth->removeAccount(slot);
+        m_parkedDrafts.remove(slot);
+        m_ownPictures.remove(slot);
+        if (m_otherAccounts) m_otherAccounts->sync();
+        refreshAccounts();
+    }
+}
+
+// What is open over the window belongs to the account that is leaving: its chat, its server.
+void MainWindow::closeAccountDialogs()
+{
+    for (QDialog *d : findChildren<QDialog *>(Qt::FindDirectChildrenOnly)) {
+        if (d->isVisible() && d != m_settingsDialog && d != m_statusPopover) d->reject();
+    }
+    if (m_imageViewer) m_imageViewer->close();
+}
+
+void MainWindow::showAccountsMenu(const QPoint &globalPos)
+{
+    QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+    const QVector<talq::accounts::Account> all = talq::accounts::list(accounts);
+    const PainterTheme theme(m_themeId);
+    QMenu menu(this);
+    menu.setStyleSheet(QStringLiteral("QMenu{icon-size:32px;}"));
+    const auto plain = [](QString s) { return s.simplified().replace(QLatin1Char('&'), QLatin1String("&&")); };
+    for (int i = 0; i < all.size(); ++i) {
+        const talq::accounts::Account &a = all[i];
+        AccountStrip::Item item{ a.slot, talq::accounts::letters(a, all), {}, 0, false, a.slot == m_auth->slot() };
+        QString label = plain(talq::accounts::title(a, all)) + QStringLiteral("  \u00B7  ") + plain(talq::accounts::person(a));
+        if (m_otherAccounts && m_otherAccounts->needsSignIn(a.slot))
+            label += QLatin1Char('\t') + tr("sign in again");
+        else if (const int unread = m_otherAccounts ? m_otherAccounts->unreadOf(a.slot) : 0; unread > 0)
+            label += QLatin1Char('\t') + (unread > 99 ? QStringLiteral("99+") : QString::number(unread));
+        QAction *act = menu.addAction(QIcon(AccountStrip::mark(item, i, theme, 32, devicePixelRatioF())), label);
+        if (item.shown) {
+            QFont bold = act->font();
+            bold.setWeight(QFont::DemiBold);
+            act->setFont(bold);
+        }
+        connect(act, &QAction::triggered, this, [this, slot = a.slot]() { pickAccount(slot); });
+    }
+    if (!all.isEmpty()) menu.addSeparator();
+    if (m_chatMode) {
+        // The picture is where the status was; in a menu of accounts it has to stay in reach.
+        if (accountsInMenu()) connect(menu.addAction(tr("Set your status…")), &QAction::triggered, this,
+                                      &MainWindow::openStatusPopover, Qt::QueuedConnection);
+        using talq::accounts::View;
+        const View now = talq::accounts::view(m_settings);
+        if (all.size() > 1 && now == View::Menu)
+            connect(menu.addAction(tr("Show the accounts in a column")), &QAction::triggered, this,
+                    [this]() { setAccountView(View::Column); });
+        else if (all.size() > 1 && !accountsInMenu())
+            connect(menu.addAction(tr("Show the accounts in a menu on your picture")), &QAction::triggered, this,
+                    [this]() { setAccountView(View::Menu); });
+    }
+    QAction *add = menu.addAction(tr("Add an account…"));
+    add->setEnabled(all.size() < talq::accounts::kMax);
+    // After the menu has closed: the sign-in is a window of its own.
+    connect(add, &QAction::triggered, this, &MainWindow::addAccount, Qt::QueuedConnection);
+    menu.exec(globalPos);
+}
+
+bool MainWindow::accountsInMenu() const
+{
+    return m_accountCount > 1 && m_accountStrip->isHidden();
+}
+
+void MainWindow::setAccountView(talq::accounts::View view)
+{
+    m_settings.setValue(talq::accounts::viewKey(), talq::accounts::id(view));
+    placeAccounts();
+    noteSettingsChange("account_view");
+    if (m_settingsDialog) m_settingsDialog->reloadSyncedSettings();
+}
+
+void MainWindow::refreshAccounts()
+{
+    if (!m_accountStrip) return;
+    QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+    const QVector<talq::accounts::Account> all = talq::accounts::list(accounts);
+    m_accountCount = int(all.size());
+    QVector<AccountStrip::Item> items;
+    for (const talq::accounts::Account &a : all) {
+        AccountStrip::Item it{ a.slot, talq::accounts::letters(a, all), {}, 0, false, a.slot == m_auth->slot() };
+        it.tip = talq::accounts::title(a, all) + QLatin1Char('\n') + talq::accounts::person(a);
+        if (talq::accounts::title(a, all) != talq::accounts::host(a))
+            it.tip += QStringLiteral("  \u00B7  ") + talq::accounts::host(a);
+        if (m_otherAccounts) {
+            it.unread = m_otherAccounts->unreadOf(a.slot);
+            it.refused = m_otherAccounts->needsSignIn(a.slot);
+            if (it.refused) it.tip += QLatin1Char('\n') + tr("Has to sign in again");
+        }
+        items.append(it);
+    }
+    m_accountStrip->setItems(items, all.size() < talq::accounts::kMax);
+    placeAccounts();
+}
+
+void MainWindow::placeAccounts()
+{
+    if (!m_accountStrip || !m_splitter) return;
+    const bool fits = m_chatPage->width() - AccountStrip::kWidth
+        >= talq::topicview::kListMin + talq::topicview::kChatMin;
+    const bool column = m_accountCount > 1 && fits
+        && talq::accounts::view(m_settings) == talq::accounts::View::Column;
+    if (column == m_accountStrip->isHidden()) {
+        m_accountStrip->setVisible(column);
+        // The list and the folders lie over the splitter by its place in the window, which has just moved.
+        m_chatPage->layout()->activate();
+        placeSidebar();
+        QTimer::singleShot(0, this, &MainWindow::applyTopicView);
+    }
+    m_otherDot->setVisible(accountsInMenu() && m_otherAccounts && m_otherAccounts->totalUnread() > 0);
+}
+
+// At once, before the server has answered: from what was saved at the last sign-in.
+void MainWindow::showAccountIdentity()
+{
+    QSettings accounts(QStringLiteral("TalkQt"), QStringLiteral("TalkQt"));
+    const talq::accounts::Account a = talq::accounts::read(accounts, m_auth->slot());
+    m_profileNameLabel->setText(talq::accounts::person(a));
+    const QPixmap picture = m_ownPictures.value(a.slot);
+    if (!picture.isNull()) {
+        m_profileAvatarLabel->setPixmap(picture);
+        m_profileAvatarLabel->setStyleSheet(QString());
+    } else {
+        m_profileAvatarLabel->clear();
+        m_profileAvatarLabel->setStyleSheet(QStringLiteral("border-radius:18px;background:%1;")
+            .arg(PainterTheme(m_themeId).accentText.name(QColor::HexRgb)));
+    }
+}
+
 void MainWindow::switchToChat()
 {
+    const bool here = m_chatMode && m_stack->currentWidget() == m_chatPage;   // another account, same window
     m_chatMode = true;
     m_stack->setCurrentWidget(m_chatPage);
-    restoreChatGeometry();
-    QTimer::singleShot(0, this, &MainWindow::applyTopicView);   // the window has its size now
+    if (!here) restoreChatGeometry();
+    QTimer::singleShot(0, this, [this]() {   // the window has its size now
+        placeAccounts();
+        applyTopicView();
+    });
     m_conversations->refresh();
 
     // Show the Mission Control home (rebuilds only if a theme change happened
@@ -5887,7 +6298,8 @@ void MainWindow::restyleChrome()
         QPalette ground = palette();
         ground.setColor(QPalette::Window, t.bgSidebar);
         m_sidebarCol->setPalette(ground);
-        m_statusDot->setRingColor(m_stripOn ? t.bgPrimary : t.bgSidebar);
+        for (StatusDot *dot : { m_statusDot, m_otherDot }) dot->setRingColor(m_stripOn ? t.bgPrimary : t.bgSidebar);
+        m_otherDot->setColor(t.accent);
         if (auto *av = m_profileAvatarLabel)
             av->setStyleSheet(QString("border-radius:18px;background:%1;")
                                   .arg(hx(t.accentText)));
@@ -6222,6 +6634,12 @@ void MainWindow::restoreFromTray()
 
 void MainWindow::followRing()
 {
+    if (m_otherRing) {
+        if (m_callManager->state() == CallManager::Idle) return;
+        m_otherRing.reset();      // a call of this account takes the card
+        m_otherAccounts->stopRinging();
+        m_ringCard->hide();
+    }
     if (m_callManager->state() != CallManager::Incoming) {
         m_ringCard->hide();
         return;
@@ -6456,6 +6874,7 @@ void MainWindow::applyThemeId(PainterTheme::Theme t, bool fromSync)
     m_topicColumn->setTheme(t);
     nameChatList(m_sidebarSqueezed && !m_listOpen);
     m_folderStrip->setTheme(t);
+    m_accountStrip->setTheme(t);
     m_topicPopup->setTheme(t);
     if (m_callWindow) m_callWindow->setTheme(t);
     if (m_ringCard) m_ringCard->setTheme(t);
@@ -6533,7 +6952,7 @@ void MainWindow::showPersonCard(const QString &actorId, const QString &actorName
     {
         m_personCard = new PersonCardPopup(owner);
         m_personCard->setAttribute(Qt::WA_DeleteOnClose);
-        m_personCard->setShiftStatus(m_shiftStatus);
+        m_personCard->setShiftStatus(m_auth->slot().isEmpty() ? m_shiftStatus : nullptr);
 
         connect(m_personCard, &PersonCardPopup::cardNeeded, this,
                 [this](const QString &id) {
@@ -6681,8 +7100,9 @@ void MainWindow::fetchPersonCardAvatar(const QString &actorId)
 void MainWindow::loadProfileAvatar(QLabel *avatarLabel)
 {
     auto *reply = m_api->getAbsoluteUrl("/index.php/avatar/" + m_auth->userId() + "/64");
-    connect(reply, &QNetworkReply::finished, this, [reply, avatarLabel]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, avatarLabel, slot = m_auth->slot()]() {
         reply->deleteLater();
+        if (slot != m_auth->slot()) return;     // another account came on screen meanwhile
         if (reply->error() != QNetworkReply::NoError) {
             int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             qWarning() << "loadProfileAvatar: HTTP" << status << reply->errorString();
@@ -6693,8 +7113,9 @@ void MainWindow::loadProfileAvatar(QLabel *avatarLabel)
             qWarning() << "loadProfileAvatar: failed to decode avatar payload";
             return;
         }
-        QImage circle = PainterTheme::cropToCircle(img, 36);
-        avatarLabel->setPixmap(QPixmap::fromImage(circle));
+        const QPixmap circle = QPixmap::fromImage(PainterTheme::cropToCircle(img, 36));
+        m_ownPictures.insert(slot, circle);
+        avatarLabel->setPixmap(circle);
         avatarLabel->setStyleSheet("");
     });
 }
@@ -6706,6 +7127,8 @@ void MainWindow::openStatusPopover()
         m_statusPopover->addCommand(tr("Home screen"), true, [this]() { emit m_sidebar->homeRequested(); });
         m_statusPopover->addCommand(tr("Change theme") + QStringLiteral("   Ctrl+D"), false,
                                     [this]() { applyThemeId(PainterTheme::cycle(m_themeId)); });
+        m_statusPopover->addCommand(tr("Add an account…"), true,
+                                    [this]() { QTimer::singleShot(0, this, &MainWindow::addAccount); });
     }
     if (m_stripOn) {
         m_statusPopover->popupNear(QRect(m_profileAvatarLabel->mapToGlobal(QPoint(0, 0)), m_profileAvatarLabel->size()));
@@ -6764,7 +7187,11 @@ void MainWindow::resizeEvent(QResizeEvent *e)
     // After the layout has given the splitter its new width.
     if (!m_topicViewPending) {
         m_topicViewPending = true;
-        QTimer::singleShot(0, this, [this]() { m_topicViewPending = false; applyTopicView(); });
+        QTimer::singleShot(0, this, [this]() {
+            m_topicViewPending = false;
+            placeAccounts();
+            applyTopicView();
+        });
     }
 }
 
@@ -7151,6 +7578,11 @@ talq::InstallGateInputs MainWindow::installGateInputs()
     // restart its count.
     if (m_composer && talq::isUnsentText(m_composer->currentText()))
         items.append({QStringLiteral("text:") + m_activeConvToken, talq::HoldKind::Text, m_activeConvToken});
+    // Drafts of the accounts not on screen are only in memory too.
+    for (const auto &parked : std::as_const(m_parkedDrafts)) {
+        for (const QString &room : talq::roomsWithUnsentDrafts(parked, QString()))
+            items.append({QStringLiteral("text:") + room, talq::HoldKind::Text, room});
+    }
     for (const QString &room : talq::roomsWithUnsentDrafts(m_composerDrafts, m_activeConvToken))
         items.append({QStringLiteral("text:") + room, talq::HoldKind::Text, room});
     // Sent text the server has not confirmed -- a given-up message too, whose bubble still offers
@@ -7542,18 +7974,18 @@ void MainWindow::playAudioAttachment(int fileId, const QString &fileName,
     // connected BEFORE the call, which can fail synchronously.
     struct FetchWait { QMetaObject::Connection saved, failed; };
     auto *wait = new FetchWait;
-    const auto finish = [this, wait, fileId](const QString &path) {
+    const auto finish = [this, wait, fileId, slot = m_auth->slot()](const QString &path) {
         disconnect(wait->saved);
         disconnect(wait->failed);
         delete wait;
-        finishAudioFetch(fileId, path);
+        if (slot == m_auth->slot()) finishAudioFetch(fileId, path);   // else the number is another file's now
     };
     wait->saved = connect(m_messages, &MessageListModel::fileSavedAs, this,
-                          [this, finish, fileId, dest, start](const QString &savePath) {
+                          [this, finish, fileId, dest, start, slot = m_auth->slot()](const QString &savePath) {
         if (savePath != dest)
             return;                       // some other save finished first
         finish(savePath);
-        m_audio->play(fileId, savePath, start);
+        if (slot == m_auth->slot()) m_audio->play(fileId, savePath, start);
     });
     wait->failed = connect(m_messages, &MessageListModel::fileSaveFailed, this,
                            [finish, dest](const QString &destPath) {
@@ -7755,7 +8187,8 @@ void MainWindow::fetchAudioQuietly(int fileId, const QString &fileName, qint64 m
     m_audioWaiters[fileId].append(std::move(done));
     const QString dest = audioCachePath(fileId, fileName);
     m_messages->fetchFileBytes(fileId, maxBytes, this,
-        [this, fileId, dest](const QByteArray &bytes, const QString &error) {
+        [this, fileId, dest, slot = m_auth->slot()](const QByteArray &bytes, const QString &error) {
+        if (slot != m_auth->slot()) return;     // the number is another file's now
         QString path;
         if (error.isEmpty() && !bytes.isEmpty() && QDir().mkpath(QFileInfo(dest).absolutePath())) {
             // Whole or not at all: the player must never open half a file.
@@ -8347,7 +8780,7 @@ void MainWindow::detachFolders()
     // Settings sync, as a sign-out: nothing is sent (logout() has cleared the credentials) and the
     // sidecar is forgotten, so the next sign-in is a first contact where the file wins (S12).
     if (m_settingsSync)
-        m_settingsSync->detach(/*forgetSidecar*/ true);
+        m_settingsSync->detach(/*forgetSidecar*/ !m_auth->keepsSession());
     m_settingsSyncScope.clear();
     // The chats' own sounds: forgotten in memory only, the stored value comes back at the next sign-in.
     if (m_notifications)
@@ -8516,6 +8949,8 @@ void MainWindow::attachSettingsSync(const QString &scopeKey)
 {
     if (!m_settingsSync)
         return;
+    if (!m_auth->slot().isEmpty())
+        return;   // the look of the app follows the first account only
     if (m_settingsSync->isAttached() && m_settingsSyncScope == scopeKey)
         return;   // already this account's
     m_settingsSyncScope = scopeKey;
@@ -8649,6 +9084,9 @@ void MainWindow::applySyncedSettings(const talq::settingssync::LocalMap &values)
             m_settings.remove(QStringLiteral("Sidebar/pinnedFromTopics"));
             m_listByHand.reset();
             applyTopicView();
+        } else if (key == QLatin1String("account_view")) {
+            m_settings.setValue(talq::accounts::viewKey(), v.token);
+            placeAccounts();
         } else if (key == QLatin1String("topic_view")) {
             m_settings.setValue(talq::topicview::defaultKey(), v.token);
             applyTopicView();
@@ -9324,7 +9762,7 @@ void MainWindow::openConversationInfo()
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     // Must be set BEFORE the participant fetch returns — populateParticipants
     // reads it while building each row.
-    dlg->setShiftStatus(m_shiftStatus);
+    dlg->setShiftStatus(m_auth->slot().isEmpty() ? m_shiftStatus : nullptr);
     connect(dlg, &ConversationInfoDialog::personCardRequested,
             this, &MainWindow::showPersonCard);
     // Dial-in details, if this room has SIP. Nothing shows on a server with no
@@ -9428,6 +9866,10 @@ void MainWindow::ensureSettingsDialog()
     connect(m_settingsDialog, &SettingsDialog::topicViewChanged, this, [this]() {
         applyTopicView();
         noteSettingsChange("topic_view");
+    });
+    connect(m_settingsDialog, &SettingsDialog::accountViewChanged, this, [this]() {
+        placeAccounts();
+        noteSettingsChange("account_view");
     });
     connect(m_settingsDialog, &SettingsDialog::chatListModeChanged, this, [this]() {
         m_listByHand.reset();

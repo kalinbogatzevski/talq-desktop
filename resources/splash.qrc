@@ -3,6 +3,10 @@
     <!-- One background per release codename line (the name in TALQ_VERSION_NAME,
          lower case, spaces as dashes). 1520x1120 JPEG: the 380x280 splash at 4x. -->
     <file alias="koleda.jpg">splash/koleda.jpg</file>
+    <file alias="surva.jpg">splash/surva.jpg</file>
+    <!-- Two small figures that go up and down under the version (drawSplashPair). -->
+    <file alias="surva-left.png">splash/surva-left.png</file>
+    <file alias="surva-right.png">splash/surva-right.png</file>
     <file alias="s-levski-do-kraia.jpg">splash/s-levski-do-kraia.jpg</file>
   </qresource>
 </RCC>

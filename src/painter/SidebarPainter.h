@@ -113,6 +113,8 @@ public:
     // current image stays visible until the new one loads). Called on window
     // focus so a changed group/user avatar shows up without a restart.
     void invalidateAvatars() { m_avatarFetchedMs.clear(); update(); }
+    // Another account: a user name there can be somebody else's. An answer still on its way finds its marker gone.
+    void forgetAvatars() { m_avatarCache.clear(); m_avatarPending.clear(); invalidateAvatars(); }
 
     // Cache stats (for DebugMonitor)
     int avatarCacheCount() const { return m_avatarCache.size(); }

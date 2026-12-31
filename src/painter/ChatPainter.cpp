@@ -236,6 +236,21 @@ void ChatPainter::setAudioPlayer(AudioPlayer *player)
     update();
 }
 
+void ChatPainter::forgetAccount()
+{
+    ++m_accountGen;
+    m_avatarCache.clear();
+    m_avatarPending.clear();
+    m_previewCache.clear();
+    m_previewPending.clear();
+    m_previewAttempts.clear();
+    m_previewAspect.clear();
+    m_albumAspect.clear();
+    m_tileImages.clear();
+    clearLayoutCaches();
+    invalidateAvatars();
+}
+
 void ChatPainter::setVoiceAccount(const QString &scope)
 {
     m_played.setAccount(scope);
@@ -5298,7 +5313,7 @@ void ChatPainter::requestAvatar(const QString &userId)
                                      pending != m_avatarPending.constEnd() ? pending.value() : 0,
                                      started))
         return;
-    if (!m_model || !m_model->api())
+    if (!m_model || !m_model->api() || !m_model->api()->isAuthenticated())
         return;
 
     m_avatarPending.insert(userId, started);
@@ -5312,8 +5327,10 @@ void ChatPainter::requestAvatar(const QString &userId)
     connect(reply, &QNetworkReply::finished, this, [this, reply, userId, started]() {
         reply->deleteLater();
         // Only the download that owns the marker releases it.
-        if (m_avatarPending.value(userId, -1) == started)
-            m_avatarPending.remove(userId);
+        // One without a marker, or with a newer one's, is of no use any more (forgetAccount).
+        if (m_avatarPending.value(userId, -1) != started)
+            return;
+        m_avatarPending.remove(userId);
         const qint64 done = QDateTime::currentMSecsSinceEpoch();
 
         // A failed refresh never blanks a picture we already hold; it is asked for
@@ -5388,8 +5405,9 @@ void ChatPainter::requestFilePreview(int fileId, bool isRetry)
         .arg(fileId);
     QNetworkReply *reply = api->getAbsoluteUrl(path);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, fileId]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, fileId, account = m_accountGen]() {
         reply->deleteLater();
+        if (account != m_accountGen) return;   // the same number is another file there
 
         if (reply->error() != QNetworkReply::NoError) {
             // Don't cache on failure — NC's preview service often 404s the
@@ -5405,8 +5423,8 @@ void ChatPainter::requestFilePreview(int fileId, bool isRetry)
                 // success. If it were cleared here, a repaint landing during
                 // the wait could call fetchFilePreview() -> requestFilePreview()
                 // and start a second, parallel request chain for the same file.
-                QTimer::singleShot(delayMs, this, [this, fileId]() {
-                    requestFilePreview(fileId, /*isRetry=*/true);
+                QTimer::singleShot(delayMs, this, [this, fileId, account]() {
+                    if (account == m_accountGen) requestFilePreview(fileId, /*isRetry=*/true);
                 });
             } else {
                 // Terminal state: the tombstone below makes fetchFilePreview()

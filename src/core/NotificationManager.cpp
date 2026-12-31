@@ -14,6 +14,7 @@
 #include <QFont>
 #include <QFontMetrics>
 #include <QSettings>
+#include <QScopedValueRollback>
 #include <QVector>
 #include <QDebug>
 
@@ -252,6 +253,13 @@ void NotificationManager::notify(const QString &title, const QString &message, b
                                  const QString &token, const QString &soundId)
 {
     deliver(title, message, alwaysSound, token, /*feedback=*/false, soundId);
+}
+
+void NotificationManager::notifyOtherAccount(const QString &title, const QString &message, const QString &token,
+                                             const QString &soundId)
+{
+    const QScopedValueRollback<bool> own(m_doNotDisturb, false);
+    deliver(title, message, /*alwaysSound=*/true, token, /*feedback=*/false, soundId);
 }
 
 void NotificationManager::notifyFeedback(const QString &title, const QString &message, bool alwaysSound, const QString &token)

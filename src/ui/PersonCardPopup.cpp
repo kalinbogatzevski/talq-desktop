@@ -182,6 +182,7 @@ void PersonCardPopup::setShiftStatus(ShiftStatusService *svc)
 {
     if (m_shiftStatus == svc)
         return;
+    if (m_shiftStatus) disconnect(m_shiftStatus, nullptr, this, nullptr);
     m_shiftStatus = svc;
     if (!m_shiftStatus)
         return;

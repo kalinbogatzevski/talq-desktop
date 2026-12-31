@@ -67,6 +67,7 @@ public:
     static QColor colorFor(Status s);
     static QString label(Status s);
     static QString statusKey(Status s);          // "online"/"away"/...
+    QString own(const QString &key) const;       // a settings key of this account
     static Status  statusFromKey(const QString &k);
 
 public slots:

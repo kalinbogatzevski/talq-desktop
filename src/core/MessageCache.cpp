@@ -27,14 +27,25 @@ MessageCache::~MessageCache()
     m_workerThread.wait();  // block until worker finishes — no timeout, prevents dangling lambdas
 }
 
+void MessageCache::setAccount(const QString &slot)
+{
+    m_scope = slot.isEmpty() ? QString() : slot + QLatin1Char('/');
+}
+
+void MessageCache::forgetAccount(const QString &slot)
+{
+    if (!slot.isEmpty())
+        QMetaObject::invokeMethod(m_worker, [w = m_worker, slot]() { w->doForgetAccount(slot); }, Qt::QueuedConnection);
+}
+
 void MessageCache::loadMessages(const QString &token, int limit)
 {
     // Fully async — result comes via messagesLoaded signal
-    QMetaObject::invokeMethod(m_worker, [this, token, limit]() {
-        auto result = m_worker->doLoadMessages(token, limit);
+    QMetaObject::invokeMethod(m_worker, [this, token, limit, scope = m_scope]() {
+        auto result = m_worker->doLoadMessages(scope + token, limit);
         // Emit back on the main thread (MessageCache lives on main thread)
-        QMetaObject::invokeMethod(this, [this, token, result]() {
-            emit messagesLoaded(token, result);
+        QMetaObject::invokeMethod(this, [this, token, result, scope]() {
+            if (scope == m_scope) emit messagesLoaded(token, result);
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
@@ -42,21 +53,21 @@ void MessageCache::loadMessages(const QString &token, int limit)
 void MessageCache::saveMessages(const QString &token, const QVector<Message> &messages)
 {
     QMetaObject::invokeMethod(m_worker, "doSaveMessages", Qt::QueuedConnection,
-        Q_ARG(QString, token), Q_ARG(QVector<Message>, messages));
+        Q_ARG(QString, m_scope + token), Q_ARG(QVector<Message>, messages));
 }
 
 void MessageCache::saveThreadIndex(const QString &token, const QVector<QJsonObject> &threads)
 {
     QMetaObject::invokeMethod(m_worker, "doSaveThreadIndex", Qt::QueuedConnection,
-        Q_ARG(QString, token), Q_ARG(QVector<QJsonObject>, threads));
+        Q_ARG(QString, m_scope + token), Q_ARG(QVector<QJsonObject>, threads));
 }
 
 void MessageCache::loadThreadIndex(const QString &token)
 {
-    QMetaObject::invokeMethod(m_worker, [this, token]() {
-        auto result = m_worker->doLoadThreadIndex(token);
-        QMetaObject::invokeMethod(this, [this, token, result]() {
-            emit threadIndexLoaded(token, result);
+    QMetaObject::invokeMethod(m_worker, [this, token, scope = m_scope]() {
+        auto result = m_worker->doLoadThreadIndex(scope + token);
+        QMetaObject::invokeMethod(this, [this, token, result, scope]() {
+            if (scope == m_scope) emit threadIndexLoaded(token, result);
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
@@ -64,16 +75,16 @@ void MessageCache::loadThreadIndex(const QString &token)
 void MessageCache::saveLastCommonRead(const QString &token, int messageId)
 {
     QMetaObject::invokeMethod(m_worker, "doSaveLastCommonRead", Qt::QueuedConnection,
-        Q_ARG(QString, token), Q_ARG(int, messageId));
+        Q_ARG(QString, m_scope + token), Q_ARG(int, messageId));
 }
 
 void MessageCache::loadLastCommonRead(const QString &token)
 {
     // Async — result emitted via lastCommonReadLoaded signal
-    QMetaObject::invokeMethod(m_worker, [this, token]() {
-        int result = m_worker->doLoadLastCommonRead(token);
-        QMetaObject::invokeMethod(this, [this, token, result]() {
-            emit lastCommonReadLoaded(token, result);
+    QMetaObject::invokeMethod(m_worker, [this, token, scope = m_scope]() {
+        int result = m_worker->doLoadLastCommonRead(scope + token);
+        QMetaObject::invokeMethod(this, [this, token, result, scope]() {
+            if (scope == m_scope) emit lastCommonReadLoaded(token, result);
         }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
@@ -81,7 +92,7 @@ void MessageCache::loadLastCommonRead(const QString &token)
 void MessageCache::clearConversation(const QString &token)
 {
     QMetaObject::invokeMethod(m_worker, "doClearConversation", Qt::QueuedConnection,
-        Q_ARG(QString, token));
+        Q_ARG(QString, m_scope + token));
 }
 
 void MessageCache::deleteMessage(const QString &token, int messageId)
@@ -89,7 +100,7 @@ void MessageCache::deleteMessage(const QString &token, int messageId)
     if (token.isEmpty() || messageId <= 0)
         return;
     QMetaObject::invokeMethod(m_worker, "doDeleteMessage", Qt::QueuedConnection,
-        Q_ARG(QString, token), Q_ARG(int, messageId));
+        Q_ARG(QString, m_scope + token), Q_ARG(int, messageId));
 }
 
 void MessageCache::clearAll()
@@ -278,6 +289,19 @@ void MessageCacheWorker::doClearConversation(const QString &token)
     q2.prepare("DELETE FROM thread_index WHERE token = ?");
     q2.addBindValue(token);
     q2.exec();
+}
+
+void MessageCacheWorker::doForgetAccount(const QString &slot)
+{
+    // A slot is eight of 0-9a-f (core/Accounts.h): nothing in it means anything to LIKE.
+    QSqlQuery q(m_db);
+    for (const char *sql : { "DELETE FROM messages WHERE token LIKE ?", "DELETE FROM thread_index WHERE token LIKE ?",
+                             "DELETE FROM cache_meta WHERE key LIKE ?" }) {
+        q.prepare(QLatin1String(sql));
+        q.addBindValue((QByteArray(sql).contains("cache_meta") ? QStringLiteral("lastCommonRead_") : QString())
+                       + slot + QStringLiteral("/%"));
+        q.exec();
+    }
 }
 
 void MessageCacheWorker::doClearAll()

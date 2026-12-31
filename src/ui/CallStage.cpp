@@ -1465,7 +1465,9 @@ void CallStage::paintHandNotice(QPainter &p, const PainterTheme &th, qreal by)
 void CallStage::setShiftStatus(ShiftStatusService *shiftStatus)
 {
     if (shiftStatus == m_shiftStatus) return;
+    if (m_shiftStatus) disconnect(m_shiftStatus, nullptr, this, nullptr);
     m_shiftStatus = shiftStatus;
+    update();
     if (m_shiftStatus) {
         connect(m_shiftStatus, &ShiftStatusService::statusesChanged,
                 this, qOverload<>(&QWidget::update));

@@ -3,6 +3,7 @@
 #include <QMainWindow>
 #include <optional>
 #include <QVector>
+#include <QPixmap>
 #include <QPointer>
 #include <functional>
 #include <QSet>
@@ -15,6 +16,7 @@
 #include <QSplitter>
 #include <QElapsedTimer>
 #include <QTimer>
+#include "core/Accounts.h"
 #include "core/ConversationTagLogic.h"
 #include "core/FolderLogic.h"
 #include "core/FolderSyncNotices.h"
@@ -109,6 +111,10 @@ public:
     ~MainWindow() override;
 
     void restoreFromTray();
+    // Another signed-in account into this window (core/Accounts.h). openToken: the chat to open there.
+    // False: not now, and the user was told why.
+    bool changeAccount(const QString &slot, const QString &openToken = {});
+    void setBackgroundAccounts(class BackgroundAccounts *accounts);
     void openConversation(const QString &token);
     // The ways in to the server (#185; core/EntryController.h), owned by main(): the
     // Home screen's SERVER tile names the door in use and lists every way in in its
@@ -231,6 +237,19 @@ private:
     void buildLoginPage();
     void switchToChat();
     void switchToLogin();
+    void addAccount();
+    void showAccountsMenu(const QPoint &globalPos);
+    void pickAccount(const QString &slot);
+    void signInAccount(bool again);
+    void offerSignInAgain(const QString &slot);
+    void closeAccountDialogs();
+    void refreshAccounts();                  // who there is and what is unread: the column, the dot on the own picture
+    void placeAccounts();                    // the column, or the menu: the choice, and whether it fits
+    bool accountsInMenu() const;             // two or more, and no column
+    void setAccountView(talq::accounts::View view);
+    void showAccountIdentity();              // the name and picture of the account that is being changed to
+    void applyShiftAccount();
+    void closeOpenChat();
     void onConversationSelected(const QString &token, const QString &name,
                                  const QString &userId, int convType,
                                  const QString &userStatus,
@@ -519,6 +538,10 @@ private:
     QLabel *m_profileAvatarLabel = nullptr;
     QPushButton *m_statusPill = nullptr;     // glanceable "● Online ▾" readout
     StatusDot *m_statusDot = nullptr;        // overlay on own avatar
+    StatusDot *m_otherDot = nullptr;         // on it too: something unread in an account that is in the menu
+    class AccountStrip *m_accountStrip = nullptr;
+    int m_accountCount = 0;
+    QHash<QString, QPixmap> m_ownPictures;   // by account slot
     StatusPopover *m_statusPopover = nullptr;
     QWidget *m_navBox = nullptr;             // Calls, Home, New chat, Settings
     QWidget *m_profileBar = nullptr;
@@ -851,6 +874,16 @@ private:
     // rooms no longer carries a half-typed message into the wrong one.
     // In-memory by design: see the note at the save/restore site.
     QHash<QString, QString> m_composerDrafts;
+    QHash<QString, QHash<QString, QString>> m_parkedDrafts;   // of the accounts not on screen, by their slot
+    QString m_openAfterChange;
+    class BackgroundAccounts *m_otherAccounts = nullptr;
+    struct OtherRing { QString slot, token; };
+    std::optional<OtherRing> m_otherRing;        // the ring card is a call to an account that is not on screen
+    std::optional<bool> m_answerAfterChange;     // with video: join the call of m_openAfterChange there
+    void endOtherRing();
+    void joinWhenConnected(const QString &token, bool withVideo);
+    void ringFromOther(const QString &slot, const QString &account, const QString &token, const QString &name,
+                       bool group, bool video);
     // Talk 24 voice rooms: tokens we have already auto-joined this session.
     // onConversationSelected() re-runs on every sidebar refresh and reselect,
     // so without this latch hanging up would be impossible — the next poll

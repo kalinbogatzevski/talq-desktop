@@ -1699,19 +1699,50 @@ MessageListModel::ToastFacts MessageListModel::toastFactsAt(int row) const
     return f;
 }
 
+QString MessageListModel::outboxPath() const
+{
+    return m_outboxDir.isEmpty() ? talq::outboxstore::defaultPath() : m_outboxDir + QStringLiteral("/unsent_messages.json");
+}
+
+void MessageListModel::setOutboxDir(const QString &dir)
+{
+    if (dir == m_outboxDir) return;
+    m_outboxDir = dir;
+    m_outboxLoadedFor.clear();
+    m_outboxSavedBytes.clear();
+}
+
+bool MessageListModel::parkOutbox()
+{
+    if (!m_outbox.isEmpty()) {
+        persistOutbox();
+        if (outboxOwner() != m_outboxLoadedFor || m_outboxSavedBytes.isEmpty())
+            return false;
+        qInfo().nospace() << "SendOutbox: " << m_outbox.size() << " unsent message(s) kept for when the account is back";
+    }
+    dropOutboxFromMemory();
+    return true;
+}
+
 void MessageListModel::clearOutbox()
 {
     clearFileQueue();   // files still waiting to upload belong to the session that just ended
     // The file goes whatever is in memory: it may hold messages not restored yet (logout before
     // the conversation list loaded). One file of one account, so the owner, which the logout has
     // already cleared from ApiClient, is not needed to find it.
-    if (!talq::outboxstore::remove(talq::outboxstore::defaultPath()))
+    if (!talq::outboxstore::remove(outboxPath()))
         qWarning() << "SendOutbox: could not delete the unsent messages kept on disk";
+    if (!m_outbox.isEmpty())
+        qInfo().nospace() << "SendOutbox: cleared (" << m_outbox.size()
+                          << " unsent message(s) dropped -- session ended)";
+    dropOutboxFromMemory();
+}
+
+void MessageListModel::dropOutboxFromMemory()
+{
     m_outboxLoadedFor.clear();
     m_outboxSavedBytes.clear();
     if (m_outbox.isEmpty() && m_sendQueue.isEmpty()) return;
-    qInfo().nospace() << "SendOutbox: cleared (" << m_outbox.size()
-                      << " unsent message(s) dropped -- session ended)";
     // Their rows go too, or a dead row would stay on screen with nothing behind it.
     QVector<int> temps;
     for (const auto &e : m_outbox) temps.append(e.tempId);
@@ -1757,7 +1788,7 @@ void MessageListModel::persistOutbox()
     const QByteArray bytes = records.isEmpty() ? QByteArray()
                                                : talq::outboxstore::encode(owner, records);
     if (bytes == m_outboxSavedBytes && !m_outboxSavedBytes.isNull()) return;
-    if (talq::outboxstore::save(talq::outboxstore::defaultPath(), owner, records)) {
+    if (talq::outboxstore::save(outboxPath(), owner, records)) {
         // An empty outbox is remembered as "" (not null), so the next empty one is skipped too.
         m_outboxSavedBytes = bytes.isNull() ? QByteArray("") : bytes;
     } else {
@@ -1774,7 +1805,7 @@ void MessageListModel::restoreOutbox()
     const QString owner = outboxOwner();
     if (owner == m_outboxLoadedFor) return;
 
-    const QString path = talq::outboxstore::defaultPath();
+    const QString path = outboxPath();
     bool otherOwner = false, unreadable = false;
     const QVector<talq::outboxstore::Record> kept =
         talq::outboxstore::load(path, owner, &otherOwner, &unreadable);

@@ -165,6 +165,12 @@ public:
     // the loggedInChanged handler in MainWindow) -- it must not be re-sent as, or shown to, the
     // next account that signs in on this machine.
     void clearOutbox();
+    // The account leaves the screen but stays signed in: its unsent messages are written down and dropped
+    // from memory, and restoreOutbox() takes them up when it is back. False, with nothing dropped, when they
+    // could not be written.
+    bool parkOutbox();
+    // Where the unsent messages of the account on screen are kept (core/Accounts.h).
+    void setOutboxDir(const QString &dir);
     // Take up what an earlier run left unsent (core/OutboxStore.h): every kept message of the
     // account signed in now goes back into its room's outbox. Its first attempt is UNKNOWN (the
     // process may have ended with the POST on its way), so it is only ever sent again through the
@@ -761,6 +767,7 @@ private:
     // when it is empty. Called after every change of an entry and before every POST. Does nothing
     // until restoreOutbox() has read that account's file.
     void persistOutbox();
+    void dropOutboxFromMemory();
     // The newest / oldest SERVER id in the list, or 0 when only pending temps
     // (negative ids) are there. The poll cursor and the scroll-back cursor must
     // never be seeded from a temp.
@@ -771,6 +778,8 @@ private:
     QVector<OutboxEntry> m_outbox;            // send order, oldest first
     QHash<QString, QList<int>> m_sendQueue;   // per room: tempIds cleared to POST, in order
     QSet<QString> m_probing;                  // rooms with a history probe in flight
+    QString m_outboxDir;                      // empty: TalQ's own data folder
+    QString outboxPath() const;
     QTimer m_outboxTimer;                     // 2 s tick while any entry is still active
     quint64 m_attemptCounter = 0;
     QString m_outboxLoadedFor;                // the owner whose outbox file has been read (restoreOutbox)

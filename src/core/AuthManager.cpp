@@ -1,6 +1,6 @@
 #include "core/AuthManager.h"
+#include "core/Accounts.h"
 #include "core/EntryController.h"
-#include "core/InstanceProfile.h"
 #include "core/Organisation.h"
 #include "core/org/OrgLogin.h"
 #include <QDesktopServices>
@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QDebug>
+#include <string>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -19,31 +20,32 @@
 
 // --- Secure credential storage via Windows Credential Manager ---
 
-// A side-by-side test build keeps its own target (core/InstanceProfile.h).
-static const wchar_t *CRED_TARGET = talq::profile::kSideBySide
-    ? L"TalQ-SideBySide/NextcloudAppPassword" : L"TalQ/NextcloudAppPassword";
+// One entry per account (core/Accounts.h); a side-by-side test build keeps its own.
 
-static void savePasswordSecure(const QString &password)
+static void savePasswordSecure(const QString &slot, const QString &password)
 {
 #ifdef Q_OS_WIN
     QByteArray utf8 = password.toUtf8();
+    std::wstring target = talq::accounts::credentialTarget(slot).toStdWString();
     CREDENTIALW cred = {};
     cred.Type = CRED_TYPE_GENERIC;
-    cred.TargetName = const_cast<LPWSTR>(CRED_TARGET);
+    cred.TargetName = target.data();
     cred.CredentialBlobSize = static_cast<DWORD>(utf8.size());
     cred.CredentialBlob = reinterpret_cast<LPBYTE>(utf8.data());
     cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
     CredWriteW(&cred, 0);
 #else
+    Q_UNUSED(slot)
     Q_UNUSED(password)
 #endif
 }
 
-static QString loadPasswordSecure()
+static QString loadPasswordSecure(const QString &slot)
 {
 #ifdef Q_OS_WIN
+    const std::wstring target = talq::accounts::credentialTarget(slot).toStdWString();
     PCREDENTIALW cred = nullptr;
-    if (CredReadW(CRED_TARGET, CRED_TYPE_GENERIC, 0, &cred)) {
+    if (CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &cred)) {
         QString pw = QString::fromUtf8(
             reinterpret_cast<const char *>(cred->CredentialBlob),
             static_cast<int>(cred->CredentialBlobSize));
@@ -54,10 +56,10 @@ static QString loadPasswordSecure()
     return {};
 }
 
-static void deletePasswordSecure()
+static void deletePasswordSecure(const QString &slot)
 {
 #ifdef Q_OS_WIN
-    CredDeleteW(CRED_TARGET, CRED_TYPE_GENERIC, 0);
+    CredDeleteW(talq::accounts::credentialTarget(slot).toStdWString().c_str(), CRED_TYPE_GENERIC, 0);
 #endif
 }
 
@@ -65,6 +67,7 @@ AuthManager::AuthManager(ApiClient *api, QObject *parent)
     : QObject(parent)
     , m_api(api)
     , m_settings("TalkQt", "TalkQt")
+    , m_slot(talq::accounts::active(m_settings))
 {
     m_pollTimer.setInterval(2000);
     connect(&m_pollTimer, &QTimer::timeout, this, &AuthManager::pollForCredentials);
@@ -104,17 +107,18 @@ void AuthManager::setEntryController(EntryController *entries)
 
 void AuthManager::tryRestore()
 {
-    QString server = m_settings.value("auth/serverUrl").toString();
-    QString user = m_settings.value("auth/user").toString();
+    const talq::accounts::Account account = talq::accounts::read(m_settings, m_slot);
+    const QString server = account.serverUrl;
+    const QString user = account.loginName;
 
     // Load password from secure storage (Windows Credential Manager)
-    QString password = loadPasswordSecure();
+    QString password = loadPasswordSecure(m_slot);
 
     // Migration: if password was in QSettings (old format), migrate to secure storage
-    if (password.isEmpty()) {
+    if (password.isEmpty() && m_slot.isEmpty()) {
         password = m_settings.value("auth/password").toString();
         if (!password.isEmpty()) {
-            savePasswordSecure(password);
+            savePasswordSecure(m_slot, password);
             m_settings.remove("auth/password");  // remove from plaintext registry
             qDebug() << "Migrated password from QSettings to Credential Manager";
         }
@@ -122,6 +126,12 @@ void AuthManager::tryRestore()
 
     if (server.isEmpty() || user.isEmpty() || password.isEmpty()) {
         qDebug() << "No saved credentials";
+        if (m_changing || m_background
+            || (talq::accounts::isSignedIn(m_settings, m_slot) && talq::accounts::list(m_settings).size() > 1)) {
+            m_restoringSession = true;     // as a sign-in that failed: back to the account it came from
+            failUserInfo(401);
+            return;
+        }
         // MainWindow is shown only via switchToChat()/switchToLogin(), both
         // driven by these signals. Without an emit here the no-credentials
         // path (e.g. right after logout) leaves the window never shown — it
@@ -160,12 +170,19 @@ void AuthManager::startLogin(const QString &serverUrl)
     if (url.startsWith("http://"))
         qWarning() << "AuthManager: WARNING — using unencrypted HTTP connection. Credentials will be sent in cleartext.";
 
+    // The connection may still hold the account whose server did not answer: its password is not for this one.
+    m_userInfoPending = false;
+    ++m_userInfoGen;
+    const int gen = ++m_loginGen;
+    m_api->cancelAll();
+    m_api->setCredentials({}, {});
     m_serverUrl = url;
     m_api->setServerUrl(url);
     emit serverUrlChanged();
 
     // Step 1: Verify the server has Talk installed
-    m_api->get("cloud/capabilities", [this](bool ok, const QJsonObject &data, int) {
+    m_api->get("cloud/capabilities", [this, gen](bool ok, const QJsonObject &data, int) {
+        if (gen != m_loginGen) return;
         if (!ok) {
             setError("Could not connect to server. Check the URL and try again.");
             setStatus({});
@@ -198,9 +215,10 @@ void AuthManager::initiateLoginFlow()
     auto *nam = new QNetworkAccessManager(this);
     auto *reply = nam->post(req, QByteArray());
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, nam]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, gen = m_loginGen]() {
         reply->deleteLater();
         nam->deleteLater();
+        if (gen != m_loginGen) return;      // given up, or another account is on screen: not for that one
 
         if (reply->error() != QNetworkReply::NoError) {
             setError("Failed to start login flow: " + reply->errorString());
@@ -223,8 +241,8 @@ void AuthManager::initiateLoginFlow()
         }
 
         // With an organisation, every address of the flow stays on its server.
-        Organisation *org = Organisation::instance();
-        if (org && org->isActive() && !talq::org::orgFlowAllowed(org->server(), loginUrl, m_pollEndpoint)) {
+        Organisation *org = signInOrganisation();
+        if (org && !talq::org::orgFlowAllowed(org->server(), loginUrl, m_pollEndpoint)) {
             m_pollToken.clear();
             m_pollEndpoint.clear();
             setError("This server does not belong to the organisation.");
@@ -269,9 +287,10 @@ void AuthManager::pollForCredentials()
     QByteArray body = "token=" + QUrl::toPercentEncoding(m_pollToken);
     auto *reply = nam->post(req, body);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, nam]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, gen = m_loginGen]() {
         reply->deleteLater();
         nam->deleteLater();
+        if (gen != m_loginGen) return;
 
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
 
@@ -301,7 +320,7 @@ void AuthManager::pollForCredentials()
             setStatus({});
             return;
         }
-        if (Organisation *org = Organisation::instance(); org && org->isActive()) {
+        if (Organisation *org = signInOrganisation()) {
             // L3 (#185): a "server" on one of the organisation's accepted doors is
             // stored as the organisation's own server. The account's address stays
             // canonical; the door is only ever a way in, never the account.
@@ -326,6 +345,9 @@ void AuthManager::pollForCredentials()
         }
 
         // Store and apply credentials
+        ++m_loginGen;        // one answer is enough
+        if (const QString slot = slotForSignIn(server, loginName); slot != m_slot)
+            useSlot(slot);
         m_serverUrl = server;
         m_user = loginName;
         m_password = appPassword;
@@ -340,8 +362,25 @@ void AuthManager::pollForCredentials()
     });
 }
 
+// Signed in from the sign-in page while the account that belongs there only could not be reached: it stays, and
+// somebody else gets a place of their own.
+QString AuthManager::slotForSignIn(const QString &server, const QString &loginName) const
+{
+    if (m_adding) return m_slot;
+    const QVector<talq::accounts::Account> all = talq::accounts::list(m_settings);
+    for (const talq::accounts::Account &a : all) {
+        if (talq::org::sameServer(a.serverUrl, server) && a.loginName.compare(loginName, Qt::CaseInsensitive) == 0)
+            return a.slot;
+    }
+    // With one account it is as it always was: the new sign-in takes its place.
+    if (all.size() < 2 || all.size() >= talq::accounts::kMax || !talq::accounts::isSignedIn(m_settings, m_slot))
+        return m_slot;
+    return talq::accounts::newSlot(m_settings);
+}
+
 void AuthManager::cancelLogin()
 {
+    ++m_loginGen;
     m_pollTimer.stop();
     m_pollToken.clear();
     m_pollEndpoint.clear();
@@ -421,6 +460,51 @@ void AuthManager::resolveDeferredUserInfo()
 
 void AuthManager::failUserInfo(int statusCode)
 {
+    if (m_background) {   // nothing is given up or changed to: who runs it says so and tries again
+        m_restoringSession = false;
+        emit restoringChanged();
+        emit accountChangeFailed(accountName(), statusCode == 401 || statusCode == 403);
+        return;
+    }
+    // The account changed to does not answer: back to the one it came from, which is still signed in.
+    // Only its password goes when the server refused it; the account stays in the list, to sign in again.
+    if (m_changing && m_returnSlot) {
+        const QString name = accountName();
+        const bool refused = statusCode == 401 || statusCode == 403;
+        if (refused)
+            deletePasswordSecure(m_slot);
+        m_restoringSession = false;
+        useSlot(*m_returnSlot);
+        m_returnSlot.reset();
+        emit accountChangeFailed(name, refused);
+        tryRestore();
+        return;
+    }
+    // Nobody to go back to (at the start, or after a sign-out): the next account that has not been tried, so one
+    // server that is down or says no does not close the others. Each account stays: a password goes only when its
+    // server refused it (401; a 403 can come from any gateway on the way).
+    const bool refused = statusCode == 401 || statusCode == 403;
+    const QVector<talq::accounts::Account> all = talq::accounts::list(m_settings);
+    if (m_restoringSession && !m_adding && all.size() > 1) {
+        if (statusCode == 401) deletePasswordSecure(m_slot);
+        m_tried.append(m_slot);
+        for (const talq::accounts::Account &a : all) {
+            if (m_tried.contains(a.slot)) continue;
+            const QString name = accountName();
+            m_changing = true;
+            m_restoringSession = false;
+            useSlot(a.slot);
+            emit accountChangeFailed(name, statusCode == 401);
+            tryRestore();
+            return;
+        }
+        // None of them: the sign-in page, for the one it began with.
+        if (m_tried.first() != m_slot) useSlot(m_tried.first());
+    } else if (refused) {
+        clearCredentials();
+    }
+    m_tried.clear();
+    m_changing = false;
     m_restoringSession = false;
     emit restoringChanged();
 
@@ -429,7 +513,6 @@ void AuthManager::failUserInfo(int statusCode)
         setError("Cannot connect to server. Check your network.");
     } else if (statusCode == 401 || statusCode == 403) {
         setError("Authentication failed. Please log in again.");
-        clearCredentials();
     } else {
         setError("Server error (" + QString::number(statusCode) + "). Try again later.");
     }
@@ -451,9 +534,13 @@ void AuthManager::finishUserInfo(const QJsonObject &data)
     m_displayName = data["displayname"].toString();
     if (m_displayName.isEmpty())
         m_displayName = m_userId;
+    talq::accounts::saveIdentity(m_settings, m_slot, m_userId, m_displayName);
 
     emit userInfoChanged();
     setLoggedIn(true);
+    m_changing = false;
+    m_returnSlot.reset();
+    m_tried.clear();
     setStatus({});
     qDebug() << "Logged in as" << m_displayName << "(" << m_userId << ")";
 
@@ -489,6 +576,8 @@ void AuthManager::fetchServerInfo()
             return;
         }
         m_capabilityRetries = 0;
+        talq::accounts::saveServerName(m_settings, m_slot, data["capabilities"].toObject()["theming"].toObject()
+                                                               ["name"].toString());
 
         // Nextcloud version
         auto version = data["version"].toObject();
@@ -611,10 +700,102 @@ QString AuthManager::configString(const QString &section, const QString &key,
     return v.isUndefined() ? fallback : v.toString(fallback);
 }
 
+Organisation *AuthManager::signInOrganisation() const
+{
+    Organisation *org = Organisation::instance();
+    if (!org || !org->isActive())
+        return nullptr;
+    // The first account's place is the organisation's, unless it is free and somebody is being added there.
+    return (m_slot.isEmpty() && !m_adding) || talq::org::sameServer(org->server(), m_serverUrl) ? org : nullptr;
+}
+
+QString AuthManager::accountName() const
+{
+    const talq::accounts::Account a = talq::accounts::read(m_settings, m_slot);
+    const QString who = a.displayName.isEmpty() ? a.loginName : a.displayName;
+    return who + QStringLiteral(" (") + QUrl(a.serverUrl).host() + QLatin1Char(')');
+}
+
+void AuthManager::useSlot(const QString &slot)
+{
+    m_slot = slot;
+    talq::accounts::setActive(m_settings, slot);
+    emit accountChanged();
+}
+
+void AuthManager::prepareNewAccount()
+{
+    m_adding = true;
+    m_slot = talq::accounts::newSlot(m_settings);
+}
+
+void AuthManager::handSignInTo(const QString &slot)
+{
+    if (!m_adding || slot == m_slot) return;
+    talq::accounts::save(m_settings, { slot, m_serverUrl, m_user, {}, {} });
+    savePasswordSecure(slot, m_password);
+}
+
+void AuthManager::useInBackground(const QString &slot)
+{
+    m_background = true;
+    m_slot = slot;
+}
+
+void AuthManager::forgetNewAccount()
+{
+    if (m_adding) clearCredentials();
+}
+
+void AuthManager::removeAccount(const QString &slot)
+{
+    if (slot == m_slot || !talq::accounts::isSlot(slot)) return;
+    talq::accounts::remove(m_settings, slot);
+    deletePasswordSecure(slot);
+    talq::accounts::removeDataDir(slot);
+    emit accountRemoved(slot);
+}
+
+bool AuthManager::changeAccount(const QString &slot)
+{
+    if (slot == m_slot || m_adding || m_background || m_changing || m_restoringSession || m_waitingForBrowser
+        || !talq::accounts::isSignedIn(m_settings, slot))
+        return false;
+    qInfo() << "Accounts: changing to another account";
+    if (m_loggedIn) m_returnSlot = m_slot;
+    else            m_returnSlot.reset();
+    m_changing = true;
+    m_keepsSession = true;
+    endSession();
+    m_keepsSession = false;
+    useSlot(slot);
+    tryRestore();
+    return true;
+}
+
 void AuthManager::logout()
 {
+    const QString left = m_slot;
     cancelLogin();
     clearCredentials();
+    const QVector<talq::accounts::Account> others = talq::accounts::list(m_settings);
+    m_returnSlot.reset();
+    m_changing = !others.isEmpty();   // another account follows, not the sign-in page
+    endSession();
+    talq::accounts::removeDataDir(left);
+    emit accountRemoved(left);
+    if (m_changing) {
+        useSlot(others.first().slot);
+        tryRestore();
+    } else {
+        useSlot(QString());
+    }
+}
+
+// What ends with the account on screen, whether it was signed out or another one is shown now.
+void AuthManager::endSession()
+{
+    cancelLogin();
     m_api->cancelAll();
     // Whatever cloud/user was still undecided has just ended with cancelAll, as before.
     // Nothing may ask it again for the account that is leaving (#185: the entry list
@@ -673,17 +854,15 @@ void AuthManager::setWaiting(bool v)
 
 void AuthManager::saveCredentials()
 {
-    m_settings.setValue("auth/serverUrl", m_serverUrl);
-    m_settings.setValue("auth/user", m_user);
+    talq::accounts::save(m_settings, { m_slot, m_serverUrl, m_user, {}, {} });
+    talq::accounts::saveIdentity(m_settings, m_slot, {}, {});   // the server says who it is in a moment
     // Password goes to Windows Credential Manager, NOT QSettings
-    savePasswordSecure(m_password);
+    savePasswordSecure(m_slot, m_password);
     m_settings.remove("auth/password");  // ensure no plaintext copy
 }
 
 void AuthManager::clearCredentials()
 {
-    m_settings.remove("auth/serverUrl");
-    m_settings.remove("auth/user");
-    m_settings.remove("auth/password");  // clean up any legacy
-    deletePasswordSecure();
+    talq::accounts::remove(m_settings, m_slot);
+    deletePasswordSecure(m_slot);
 }
