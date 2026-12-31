@@ -62,9 +62,15 @@ eventually you rebuild the part that's between you and the work.
 - **Conversation list** — unread badges, mentions, favorites grouped on
   top, plus sort (recent / unread / name) and filter (all / unread /
   favorites / direct / groups).
+- **Several accounts** *(beta, 1.15)* — up to five, on one Nextcloud server or on
+  different ones, all signed in at once: messages of every account pop up and their
+  calls ring, and a click or Answer opens the right one. See them as a column at the
+  left edge, as a menu on your picture, or with all chats in one list, each with a
+  small tag of its account.
 - **Topics** — they stand in a column beside the chat list, with
   the last message, the unread number and a search (Ctrl+T), while the chat list
-  shrinks to icons and counters to make room. Or choose a bar above the messages.
+  shrinks to icons and counters to make room. Or choose a bar above the messages, or
+  the topics under their chat in the list.
   An emoji at the start of a topic's name is its icon.
 - **Messaging** — message bubbles, threads, replies with quoted context,
   reactions, read receipts, date separators, in-conversation search.
@@ -72,6 +78,10 @@ eventually you rebuild the part that's between you and the work.
   per-conversation "shared files" view. A run of photos from one person is
   drawn as one **album**; videos show a still with a play mark and
   play right in the message, without downloading first. **Forward** always delivers the file, even one somebody else sent you.
+- **Stickers** — a few sets come with TalQ, more are one click away in the
+  [public collection](https://github.com/kalinbogatzevski/talq-stickers), where you can
+  offer your own; an administrator can add sets for everybody on a server. A sticker
+  travels as a normal message, so other Talk apps show its emoji.
 - **Polls** — ask a question from the button beside the message box, vote, and
   see the result as bars with the votes and percentages. The card
   in the chat shows how the poll stands.
@@ -106,6 +116,8 @@ eventually you rebuild the part that's between you and the work.
   going to reply. **Every other row on that card is defined by your own
   server**, so a job title, a team or a desk extension appears without
   anyone shipping a new TalQ build. See *Cards from your own systems*.
+- **Your calls** — a list of the calls made, answered and missed with your account, on
+  any device, by day; a button calls back.
 - **Report a message** — right-click somebody's message, pick a
   reason, and TalQ prepares an e-mail to its developer in your own mail program.
   Nothing is sent until you send it. The [content rules](CONTENT-RULES.md) say
@@ -289,7 +301,8 @@ is not in the public repo.
 
 Launch TalQ, sign in through your Nextcloud server's browser login
 (Login Flow v2 — no embedded browser, no password stored), and your
-conversations appear. The funnel control in the search row sorts and
+conversations appear. To add another account *(beta, 1.15)*, click the line under your
+name and choose "Add an account…". The funnel control in the search row sorts and
 filters the list; Settings → Audio & Video selects devices and toggles
 noise suppression.
 

@@ -12,7 +12,9 @@ your messages, calls, contacts, account details, or usage statistics.
 ## What data TalQ handles, and where it goes
 
 - **Your Nextcloud server.** TalQ connects only to the Nextcloud server address
-  you enter at sign-in. Your messages, calls, files, and account information are
+  you enter at sign-in. With several accounts (1.15 and newer) that is each account's
+  own server: TalQ stays signed in to all of them, and none is told about the others.
+  A sign-in and what belongs to an account go only to that account's server. Your messages, calls, files, and account information are
   exchanged with **that server**, and are governed by **that server's** privacy
   policy and your agreement with whoever operates it — not by TalQ. The TalQ
   developers never see this traffic.
@@ -58,7 +60,8 @@ your messages, calls, contacts, account details, or usage statistics.
   other computers and phones with the same switch on can use them. The file
   holds only these: your theme, chat background, conversation list order and
   filter, how the chat list and topics are shown, message sound, call ringtone,
-  "Count muted chats and topics", call background, and the public sticker sets
+  "Count muted chats and topics", call background, how several accounts are shown
+  (column, menu or one list; not which accounts you have), and the public sticker sets
   you added or removed (their short names), each with the time it was last changed and a random id that TalQ
   made for this computer, used only to tell its changes from other devices' in
   that one file. The id is not made from anything about your computer, your
@@ -70,6 +73,7 @@ your messages, calls, contacts, account details, or usage statistics.
   and every ten minutes while one of its windows is active, and writes it after
   you change one of those settings. On your computer, sync keeps that random id
   and a note of what it last agreed with the file, both for that account only.
+  With several accounts only the first one's Files are used.
   Turning sync off, or signing out, stops syncing and leaves the file in your
   Files; the random id and the note on your computer go. Your server's trash
   or file versions may keep copies of the file. To remove it, turn sync off on
@@ -109,10 +113,21 @@ your messages, calls, contacts, account details, or usage statistics.
   cached chat history and avatars, and the local debug log (`talq_debug.log`)
   are stored **on your computer**. They are never uploaded by TalQ (the
   exceptions are opt-in, and go only to your own Nextcloud Files: your chat-list
-  folders when you turn on folder sync, and the seven settings listed above when
-  you turn on settings sync). The optional
+  folders when you turn on folder sync, and the settings listed above when
+  you turn on settings sync). The app password your server gave TalQ is kept in the
+  Windows Credential Manager, one for each account. The optional
   "Collect diagnostics" feature writes a `.txt` file locally for you to inspect
   or share manually — TalQ does not transmit it anywhere on its own.
+
+## Signing out
+
+Signing out of an account deletes its sign-in, its messages that were not sent yet and its
+list of calls from this computer, and from 1.15.1 on its saved messages too. (Up to 1.15.1
+the list of calls stays when the account you remove is not the one on screen.) The other
+accounts stay as they are. Your chat-list folders, which topics
+you hid and the settings of the app itself stay, and so does everything on your server.
+To be sure that TalQ's access is gone there as well, remove it under *Security, Devices &
+sessions* in your Nextcloud.
 
 ## What TalQ does NOT do
 
