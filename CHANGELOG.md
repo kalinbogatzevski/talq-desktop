@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.15.3 "Surva" — BETA (2027-01-02)
+
+### Fixed
+* **Your phone is told again of messages in the chat that is open on the computer.** As long as a chat was open in TalQ, the
+  server took you for reading it and sent nothing to your phone or tablet, also when you were in another topic or had walked
+  away. Now only a chat that is on the screen of a computer in use counts as read there, and a chat with topics never does: the
+  server cannot tell one topic from another. So your phone may also announce a message of the topic you are just reading here;
+  it goes away there once it is read.
+* Notifications of a chat went away on all your devices when a message arrived in it while it was open on the computer, read or
+  not, and reading one topic took those of the other topics with it. Only what you have seen goes now.
+
 ## v1.15.2 "Surva" — BETA (2026-12-31)
 
 ### Fixed

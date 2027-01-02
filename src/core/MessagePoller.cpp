@@ -64,6 +64,9 @@ void MessagePoller::poll()
     // MessageListModel::markAsRead). Polling here merely fetches new
     // messages; an open room in the background stays unread.
     params.addQueryItem("setReadMarker", "false");
+    // Nor the notifications: that switch is separate and on by default. Each new poll (one follows
+    // every message) took the room's notifications away from all of the user's devices, seen or not.
+    params.addQueryItem("markNotificationsAsRead", "0");
     params.addQueryItem("includeLastKnown", "0");
 
     if (m_lastKnownMessageId > 0)

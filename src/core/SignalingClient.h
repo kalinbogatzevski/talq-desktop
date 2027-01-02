@@ -65,6 +65,15 @@ public:
     // message is untouched.
     // Used only by CallManager's one-shot recovery from a call-join 404.
     void leaveRoom();
+
+    // Which conversation the user is really looking at ("" = none), for the server's session state
+    // (PUT participants/state, capability session-state). Talk sends NO message notification to any
+    // device of somebody with an active session in the conversation, and a join always starts one: a
+    // chat left open here kept the same person's phones quiet. The state is per conversation, Talk
+    // knows no topics, so a chat with topics is never "looked at" (MainWindow::updateWatchedRoom
+    // decides). Nothing is sent before the first call. Call it again at will: only a change goes out,
+    // and one that failed goes again. It decides message notifications only, no calls and no live events.
+    void setWatchedRoom(const QString &token);
     Q_INVOKABLE void sendStartedTyping();
     Q_INVOKABLE void sendStoppedTyping();
 
@@ -424,6 +433,11 @@ private:
     QTimer m_joinDeferTimer;         // ... but not for ever: then it is joined over REST alone, as before
     void   joinWithoutHello();
     int    m_joinsSent = 0;          // participants/active requests sent
+    void   sendRoomState();
+    bool    m_tellsRoomState = false;   // setWatchedRoom() has been called
+    QString m_watchedRoom;
+    QString m_stateRoom;             // the room whose participants/active succeeded last; "" while a join runs
+    int     m_stateSent = -1;        // what the server has for it: 1 active, 0 not, -1 unknown
     bool m_closingOnPurpose = false;   // stop() closed the socket; its disconnected() is still to come
     int  m_settingsRun = 0;            // the newest settings fetch; answers of older ones are dropped
 

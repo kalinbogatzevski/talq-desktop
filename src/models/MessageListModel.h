@@ -546,7 +546,7 @@ private:
         QHash<int, QString> titles;
         int pages = 0;
     };
-    void requestReadPage(const ReadRun &run, int from, bool dismiss);
+    void requestReadPage(const ReadRun &run, int from);
     void onReadWindow(QNetworkReply *reply, ReadRun run);
     // Before a POST: the server's marker now (the room list's can be 30 s old), then the POST.
     void confirmAndPostRead(const ReadRun &run, int target, bool more,
@@ -566,9 +566,10 @@ private:
                         int floorId, int marker, int windowEnd);
     // The open view still is the one `run` was started for.
     bool runViewStillOpen(const ReadRun &run) const;
-    // GET with markNotificationsAsRead=1 that moves no marker: clears the room's chat
-    // notifications (Talk's markMentionNotificationsRead) when no read request would carry it.
-    void dismissChatNotifications(const QString &token, int lastKnownId);
+    // The notifications of the messages the open view shows go, on all of the user's devices;
+    // those of the room's other topics stay. Never Talk's own way (markNotificationsAsRead=1), which
+    // clears the whole room's. `readUpTo`: everything in the room up to this message is read too.
+    void dismissSeenNotifications(const QString &token, int readUpTo = 0);
     bool isTopicView() const { return m_threadId > 0 || m_hideThreadMessages; }
     // A topic or General view is about to load: the divider goes above what that view has not
     // shown yet (the room marker, or the view's own seen point when it is newer).

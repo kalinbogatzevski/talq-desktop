@@ -400,6 +400,10 @@ private:
     // Passes the application's edges of "a TalQ window is active" to the controller (its pull, push
     // and poll); moving between TalQ's own windows is no edge.
     void checkSettingsSyncFront();
+    // Is the open chat really being read? (SignalingClient::setWatchedRoom)
+    void updateWatchedRoom();
+    QTimer m_watchTick;
+    QElapsedTimer m_awaySince;   // TalQ is not the app in front; invalid while it is
     void pushSettingsSyncUi();
     // "Send debug log" (#193): what the Settings row shows, from m_debugLog.
     void pushDebugLogUi();

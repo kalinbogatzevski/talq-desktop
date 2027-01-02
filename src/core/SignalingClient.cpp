@@ -1492,6 +1492,7 @@ void SignalingClient::joinRoom(const QString &token, bool force)
     m_joinDeferred = false;
     m_joinDeferTimer.stop();
     ++m_joinsSent;
+    m_stateRoom.clear();
 
     // Join as active participant — the response contains the sessionId
     // which the signaling server needs to verify room access
@@ -1514,6 +1515,11 @@ void SignalingClient::joinRoom(const QString &token, bool force)
                     joinRoom(token, /*force*/true);
                     return;
                 }
+            }
+            if (ok && m_currentRoom == token) {
+                m_stateRoom = token;
+                m_stateSent = 1;   // a new session is active until told otherwise
+                sendRoomState();
             }
             if (!ok || m_currentRoom != token || !m_authenticated) return;
 
@@ -1540,6 +1546,30 @@ void SignalingClient::joinRoom(const QString &token, bool force)
             // caches (e.g. they joined the room while we were on the
             // pre-upgrade build) eventually heal.
             m_talqClientReannounce.start();
+        });
+}
+
+void SignalingClient::setWatchedRoom(const QString &token)
+{
+    m_tellsRoomState = true;
+    m_watchedRoom = token;
+    sendRoomState();
+}
+
+void SignalingClient::sendRoomState()
+{
+    if (!m_tellsRoomState || m_stateRoom.isEmpty() || m_stateRoom != m_currentRoom) return;
+    const int state = m_watchedRoom == m_stateRoom ? 1 : 0;
+    if (state == m_stateSent) return;
+    m_stateSent = state;
+    const int join = m_joinsSent;
+    QJsonObject body;
+    body["state"] = state;
+    m_api->put("apps/spreed/api/v4/room/" + m_stateRoom + "/participants/state", body,
+        [this, join, state](bool ok, const QJsonObject &, int status) {
+            qInfo() << "Signaling: session state" << state << "ok=" << ok << "status" << status;
+            // Of a later join, or overtaken by the next change: not this answer's business.
+            if (!ok && join == m_joinsSent && m_stateSent == state) m_stateSent = -1;
         });
 }
 

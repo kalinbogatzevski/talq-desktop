@@ -5019,7 +5019,8 @@ void MessageListModel::markAsReadImpl(bool onlyHiddenRows, bool keepDivider)
             // request to carry that, one request does it alone.
             if (m_readSyncDismiss) {
                 m_readSyncDismiss = false;
-                dismissChatNotifications(m_token, newestKnown);
+                // Up to the marker, not "all": a message may have come that is not known here yet.
+                dismissSeenNotifications(m_token, newestKnown);
             }
             return;
         }
@@ -5140,12 +5141,12 @@ void MessageListModel::syncReadMarker(const QString &token)
         run.seenView = inFront && m_readSyncSeenView;
         run.moveDivider = m_readSyncMoveDivider;
     }
-    // A visible read since the last run, with TalQ in front: this request also dismisses the
-    // room's chat notifications (mentions, replies, and every message in a room set to all
-    // messages). A POST /read dismisses them only when it sets the marker to the room's last
-    // message, and a held marker stops short of it, so a mention read here would stay in the
-    // notification list and on other devices. Like the read on open that this replaced, it also
-    // dismisses those of topics not seen yet: the server clears all of the room's at once.
+    // A visible read since the last run, with TalQ in front: the notifications of what this view
+    // shows go (mentions, replies, and every message in a room set to all messages). A POST /read
+    // dismisses them only when it sets the marker to the room's last message, and a held marker
+    // stops short of it, so a mention read here would stay in the notification list and on other
+    // devices. One by one: the server's own way (markNotificationsAsRead) clears all of the room's
+    // at once, also of a topic nobody has looked at, and the phone then never told of it.
     const bool dismiss = open && inFront && m_readSyncDismiss;
 
     // Request volume: a forward run that could only find what the last one found is not sent.
@@ -5174,7 +5175,7 @@ void MessageListModel::syncReadMarker(const QString &token)
             }
             if (dismiss) {
                 m_readSyncDismiss = false;
-                dismissChatNotifications(token, newestKnown);
+                dismissSeenNotifications(token);
             }
             return;
         }
@@ -5187,14 +5188,16 @@ void MessageListModel::syncReadMarker(const QString &token)
     if (open) {
         m_readSyncSeenView = false;
         m_readSyncMoveDivider = false;
-        if (dismiss)
+        if (dismiss) {
             m_readSyncDismiss = false;
+            dismissSeenNotifications(token);
+        }
     }
 
-    requestReadPage(run, run.floorId, dismiss);
+    requestReadPage(run, run.floorId);
 }
 
-void MessageListModel::requestReadPage(const ReadRun &run, int from, bool dismiss)
+void MessageListModel::requestReadPage(const ReadRun &run, int from)
 {
     // The room's messages after `from`, oldest first: at once (timeout 0), and without
     // moving the marker or touching the user's status. No threadId: every view counts.
@@ -5205,7 +5208,7 @@ void MessageListModel::requestReadPage(const ReadRun &run, int from, bool dismis
     params.addQueryItem("timeout", "0");
     params.addQueryItem("includeLastKnown", "0");
     params.addQueryItem("setReadMarker", "0");
-    params.addQueryItem("markNotificationsAsRead", dismiss ? QStringLiteral("1") : QStringLiteral("0"));
+    params.addQueryItem("markNotificationsAsRead", "0");
     params.addQueryItem("noStatusUpdate", "1");
     QNetworkReply *reply = m_api->getRaw("apps/spreed/api/v1/chat/" + run.token, params);
     connect(reply, &QNetworkReply::finished, this, [this, reply, run]() { onReadWindow(reply, run); });
@@ -5311,7 +5314,7 @@ void MessageListModel::onReadWindow(QNetworkReply *reply, ReadRun run)
     if (m_threadsModel
         && talq::readNeedsNextPage(after, run.floorId, m_threadsModel->seenFloors(run.token), full, run.pages)) {
         after.swap(run.entries);
-        requestReadPage(run, run.entries.back().id, false);
+        requestReadPage(run, run.entries.back().id);
         return;
     }
 
@@ -5586,25 +5589,37 @@ void MessageListModel::noteUnreadHere(const QString &token, const std::vector<ta
                                     u.unseen, u.muted, !u.mention);
 }
 
-void MessageListModel::dismissChatNotifications(const QString &token, int lastKnownId)
+void MessageListModel::dismissSeenNotifications(const QString &token, int readUpTo)
 {
-    if (token.isEmpty() || lastKnownId <= 0 || m_dismissInFlight.contains(token)) return;
+    if (token.isEmpty() || m_dismissInFlight.contains(token)) return;
+    // What the view shows now; another view may be open when the answer comes.
+    QSet<int> seen;
+    for (const Message &m : m_messages)
+        if (m.id > 0) seen.insert(m.id);
+    if (seen.isEmpty()) return;
     m_dismissInFlight.insert(token);
-    // Nothing after the newest message is asked for, at once, and no marker moves; the server
-    // clears the room's chat notifications for any such request (markNotificationsAsRead=1).
-    QUrlQuery params;
-    params.addQueryItem("lookIntoFuture", "1");
-    params.addQueryItem("lastKnownMessageId", QString::number(lastKnownId));
-    params.addQueryItem("limit", "1");
-    params.addQueryItem("timeout", "0");
-    params.addQueryItem("includeLastKnown", "0");
-    params.addQueryItem("setReadMarker", "0");
-    params.addQueryItem("markNotificationsAsRead", "1");
-    params.addQueryItem("noStatusUpdate", "1");
-    QNetworkReply *reply = m_api->getRaw("apps/spreed/api/v1/chat/" + token, params);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, token]() {
-        reply->deleteLater();
-        m_dismissInFlight.remove(token);
+    // The server stores a message before it makes its notification: a moment later it is there.
+    QTimer::singleShot(1500, this, [this, token, seen, readUpTo]() {
+        QNetworkReply *reply = m_api->getRaw("apps/notifications/api/v2/notifications", QUrlQuery());
+        connect(reply, &QNetworkReply::finished, this, [this, reply, token, seen, readUpTo]() {
+            reply->deleteLater();
+            m_dismissInFlight.remove(token);
+            if (reply->error() != QNetworkReply::NoError) return;
+            const QJsonArray all = QJsonDocument::fromJson(reply->readAll()).object()
+                .value(QStringLiteral("ocs")).toObject().value(QStringLiteral("data")).toArray();
+            for (const QJsonValue &v : all) {
+                const QJsonObject n = v.toObject();
+                // Of a chat message: "token/message", with "/topic" after it or not.
+                const QStringList of = n.value(QStringLiteral("object_id")).toString().split(QLatin1Char('/'));
+                const int id = n.value(QStringLiteral("notification_id")).toInt();
+                if (id > 0 && n.value(QStringLiteral("app")).toString() == QLatin1String("spreed")
+                    && n.value(QStringLiteral("object_type")).toString() == QLatin1String("chat")
+                    && of.size() >= 2 && of.at(0) == token
+                    && (seen.contains(of.at(1).toInt()) || (of.at(1).toInt() > 0 && of.at(1).toInt() <= readUpTo)))
+                    m_api->del(QStringLiteral("apps/notifications/api/v2/notifications/%1").arg(id),
+                               [](bool, const QJsonObject &, int) {});
+            }
+        });
     });
 }
 

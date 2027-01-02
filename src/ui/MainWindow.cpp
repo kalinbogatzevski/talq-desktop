@@ -652,6 +652,10 @@ MainWindow::MainWindow(
     // every change of the focused window, not on this window's own activation, so leaving TalQ from
     // Settings or the call window stops the poll too (checkSettingsSyncFront). Cut in ~MainWindow.
     connect(qApp, &QGuiApplication::focusWindowChanged, this, [this]() { checkSettingsSyncFront(); });
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState) { updateWatchedRoom(); });
+    m_watchTick.setInterval(5000);
+    connect(&m_watchTick, &QTimer::timeout, this, &MainWindow::updateWatchedRoom);
+    m_watchTick.start();
     // The message sound's writers (Settings and the tray's Sound submenu) and "Count muted chats"
     // all end in NotificationManager's setters.
     if (m_notifications) {
@@ -3343,6 +3347,8 @@ void MainWindow::buildChatPage()
     // #182: the first scan of a room opened from the chat list decides where it opens.
     connect(m_threads, &ThreadListModel::topicsScanned, this, &MainWindow::maybeOpenUnreadTopic);
     connect(m_threads, &ThreadListModel::loadingChanged, this, &MainWindow::applyTopicView);
+    connect(m_threads, &ThreadListModel::loadingChanged, this, &MainWindow::updateWatchedRoom);
+    connect(m_threads, &ThreadListModel::hasTopicsChanged, this, &MainWindow::updateWatchedRoom);
     connect(m_threads, &QAbstractItemModel::modelReset, this, &MainWindow::pushTopicsToList);
     connect(m_threads, &QAbstractItemModel::dataChanged, this, &MainWindow::pushTopicsToList);
     connect(m_threads, &QAbstractItemModel::rowsInserted, this, &MainWindow::pushTopicsToList);
@@ -5204,6 +5210,35 @@ void MainWindow::maybeOpenUnreadTopic(const QString &token, bool scanOk)
     // No room or topic name in the log: what someone reads is not for a log file.
     qInfo() << "topics: opening on the topic with the oldest unread message";
     openThread(threadId, m_threads->titleForThread(threadId));
+}
+
+// Talk keeps all of a person's devices quiet about a conversation while one of their sessions in it is
+// "active", so that is only said while the chat is on the screen and somebody is there: TalQ in front (or
+// left less than 10 s ago) and the computer used in the last 2 minutes (a lock counts as leaving). Never
+// for a chat with topics: a message in another topic is not being read, and Talk cannot tell them apart.
+void MainWindow::updateWatchedRoom()
+{
+    if (!m_signaling || !m_auth || !m_auth->hasCapability(QStringLiteral("session-state"))) return;
+    bool front = QGuiApplication::applicationState() == Qt::ApplicationActive;
+#ifdef Q_OS_WIN
+    // Asked of Windows too: Qt can go on calling itself active while another app has the foreground.
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    front = front && pid == GetCurrentProcessId();
+#endif
+    if (front) m_awaySince.invalidate();
+    else if (!m_awaySince.isValid()) m_awaySince.start();
+    bool there = !m_awaySince.isValid() || m_awaySince.elapsed() < 10000;
+#ifdef Q_OS_WIN
+    LASTINPUTINFO used{};
+    used.cbSize = sizeof(used);
+    if (GetLastInputInfo(&used) && DWORD(GetTickCount() - used.dwTime) >= 120000) there = false;
+#endif
+    const bool read = there && m_chatPainter && m_chatPainter->isVisible()
+        && m_threads && !m_threads->hasTopics();
+    // Topics not known yet (a chat just opened), or being read again: as it was until they are.
+    if (read && m_threads->isLoading()) return;
+    m_signaling->setWatchedRoom(read ? m_activeConvToken : QString());
 }
 
 bool MainWindow::topicsInList() const
